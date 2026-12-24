@@ -653,7 +653,6 @@ impl Reader<'_> {
     /// The words of Compass's `working` status of the review, empty when it has
     /// none; None when Compass reports no work under way. Of a review that is
     /// over, the status is the one its files hold.
-    #[allow(dead_code)]
     pub fn working_text(&mut self, name: &str) -> Option<String> {
         let shown =
             if self.has_ended(name) { self.read_held(name).map(Shown::Held) } else { self.judge_status(name).0 };
@@ -728,7 +727,6 @@ fn cut_words(text: &str) -> String {
 
 /// What a page says of a `shown` status that waits on the human, from `words`,
 /// the object of `words.json`; None for any other status.
-#[allow(dead_code)]
 pub fn word_status(shown: &Value, words: &Value) -> Option<String> {
     let state = shown.get("state")?.as_str()?;
     let words = words.get("waiting_states")?.get(state)?.as_str()?;

@@ -116,7 +116,7 @@ fn send_page(call: &mut Call<'_>) -> Result<Served, Answer> {
     let notes = Notes::read(&review.join(beside(&name, &format!(".notes.{position}.json"))));
     // The wait for the notes is long enough for the other files to change.
     let listing = if notes.waited { files.list_folder() } else { listing };
-    let mut reader = files.read(&listing).in_any_case();
+    let mut reader = files.read(&listing).in_any_case().for_one();
     let has_ended = reader.has_ended(&name);
     let session = (!has_ended).then(|| {
         let mut page = Page::new(notes.text.as_deref(), notes.body.as_ref());

@@ -378,6 +378,8 @@ struct Cache {
     requests: HashMap<String, (Meta, Arc<Request>)>,
     objects: HashMap<String, (Meta, Arc<Value>)>,
     pages: HashMap<PathBuf, (Meta, Arc<Vec<String>>)>,
+    /// Whether a request was replaced since `pages` was held against them.
+    is_replaced: bool,
 }
 
 /// The reviews that are not over, as `(id, ends)`, and the latest end of a
@@ -572,6 +574,7 @@ impl Project {
             obsidian: OnceCell::new(),
             resolver: Resolver::default(),
             any_case: false,
+            is_for_one: false,
             later: None,
             opened: None,
             turns: Turns::default(),
@@ -745,7 +748,7 @@ impl Project {
     /// documents.
     pub fn open_page(&mut self, id: &str, position: &str) -> Result<Option<PathBuf>, NoPage> {
         let listing = self.list_folder();
-        let mut reader = self.read(&listing).in_any_case();
+        let mut reader = self.read(&listing).in_any_case().for_one();
         let (name, request) = reader.find(id).ok_or(NoPage::Unknown)?;
         if reader.has_ended(&name) {
             return Err(NoPage::Over);
@@ -811,6 +814,8 @@ pub struct Reader<'a> {
     /// glob of `has_ended` finds it; `list_waiting_reviews` searches a listing
     /// by the exact name.
     any_case: bool,
+    /// Whether `later` holds only the documents asked for.
+    is_for_one: bool,
     /// The requests after a stamp, by the documents they list, with that stamp.
     later: Option<(Vec<u32>, HashMap<OsString, Later>)>,
     /// The answers, notes and pages looked at, where they are asked for.
@@ -839,6 +844,13 @@ impl<'a> Reader<'a> {
         self
     }
 
+    /// This reading, for the state of one review or a few: a review asked for after
+    /// another has the requests looked through again.
+    pub fn for_one(mut self) -> Self {
+        self.is_for_one = true;
+        self
+    }
+
     /// The files looked at since the last call of this.
     fn take_opened(&mut self) -> Files {
         self.opened.as_mut().map(std::mem::take).unwrap_or_default()
@@ -858,7 +870,8 @@ impl<'a> Reader<'a> {
             return held.map(|(_, request)| Arc::clone(request));
         };
         let request = Arc::new(Request::parse(body?));
-        self.cache.requests.insert(name.to_string(), (meta, Arc::clone(&request)));
+        let former = self.cache.requests.insert(name.to_string(), (meta, Arc::clone(&request)));
+        self.cache.is_replaced |= former.is_some();
         Some(request)
     }
 
@@ -885,11 +898,23 @@ impl<'a> Reader<'a> {
         Some(value)
     }
 
-    /// Drops what was read from the files that are gone.
+    /// Drops what was read from the files that are gone, and from the pages that no
+    /// request names.
     pub fn forget_removed(&mut self) {
         let listing = self.listing;
+        let held = self.cache.requests.len();
         self.cache.requests.retain(|name, _| listing.has(name));
         self.cache.objects.retain(|name, _| listing.has(name));
+        let is_replaced = std::mem::take(&mut self.cache.is_replaced) || self.cache.requests.len() < held;
+        if is_replaced && !self.cache.pages.is_empty() {
+            let mut named: Vec<PathBuf> = Vec::new();
+            for (_, request) in self.cache.requests.values() {
+                let pages = (0..request.files.len()).filter(|&at| request.is_page(at));
+                named.extend(pages.filter_map(|at| self.resolve(request.surface, &request.files[at])));
+            }
+            order::sort(&mut named);
+            self.cache.pages.retain(|path, _| named.binary_search(path).is_ok());
+        }
     }
 
     // Where a listed document is.
@@ -1157,12 +1182,20 @@ impl<'a> Reader<'a> {
 
     // Newer reviews of the same documents.
 
-    /// The requests that a review with the stamp `stamp` has to be held against,
-    /// by the documents they list. The index holds those after the lowest stamp
-    /// asked for, so no older request is read for it.
-    fn later_index(&mut self, stamp: &[u32]) -> &HashMap<OsString, Later> {
-        if self.later.as_ref().is_none_or(|(floor, _)| floor.as_slice() > stamp) {
-            let mut index: HashMap<OsString, Later> = HashMap::new();
+    /// The requests that a review with the stamp `stamp` and the documents `keys`
+    /// has to be held against, by the documents they list. The index holds those
+    /// after the lowest stamp asked for, so no older request is read for it, and
+    /// `for_one` only the documents asked for.
+    fn later_index(&mut self, stamp: &[u32], keys: &[Option<OsString>]) -> &HashMap<OsString, Later> {
+        let is_for_one = self.is_for_one;
+        let is_held = self.later.as_ref().is_some_and(|(floor, index)| {
+            floor.as_slice() <= stamp && (!is_for_one || keys.iter().flatten().all(|key| index.contains_key(key)))
+        });
+        if !is_held {
+            let (floor, former) = self.later.take().unwrap_or_else(|| (stamp.to_vec(), HashMap::new()));
+            let floor = floor.min(stamp.to_vec());
+            let asked = former.into_keys().chain(keys.iter().flatten().cloned()).filter(|_| is_for_one);
+            let mut index: HashMap<OsString, Later> = asked.map(|key| (key, Later::default())).collect();
             let listing = self.listing;
             let (any_case, folded) = (self.any_case, fold(REQUEST));
             let requests = listing
@@ -1171,21 +1204,26 @@ impl<'a> Reader<'a> {
                 .filter(|e| if any_case { e.fold.ends_with(folded.as_ref()) } else { e.name.ends_with(REQUEST) });
             for Entry { name, .. } in requests {
                 let own = stamp_of(name);
-                if own.as_slice() <= stamp {
+                if own <= floor {
                     continue;
                 }
                 let Some(request) = self.request(name) else {
                     continue;
                 };
                 for key in self.keys(&request).iter().flatten() {
-                    let later = index.entry(key.clone()).or_default();
+                    if !is_for_one && !index.contains_key(key) {
+                        index.insert(key.clone(), Later::default());
+                    }
+                    let Some(later) = index.get_mut(key) else {
+                        continue;
+                    };
                     later.any = std::mem::take(&mut later.any).max(own.clone());
                     if !request.read_only {
                         later.asking = later.asking.take().max(Some(own.clone()));
                     }
                 }
             }
-            self.later = Some((stamp.to_vec(), index));
+            self.later = Some((floor, index));
         }
         &self.later.get_or_insert_default().1
     }
@@ -1195,7 +1233,7 @@ impl<'a> Reader<'a> {
     fn listed_later(&mut self, name: &str, request: &Request, positions: &[usize]) -> bool {
         let keys = self.keys(request);
         let stamp = stamp_of(name);
-        let later = self.later_index(&stamp);
+        let later = self.later_index(&stamp, &keys);
         positions.iter().filter_map(|&i| keys[i].as_ref()).filter_map(|key| later.get(key)).any(|held| {
             let newest = if request.read_only { Some(&held.any) } else { held.asking.as_ref() };
             newest.is_some_and(|newest| *newest > stamp)
@@ -1482,6 +1520,59 @@ pub mod tests {
         assert!(!read(&mut Project::open(&vault)).1, "notes never read");
         drop(held);
         assert_eq!(read(&mut project), (0, true));
+        fs::remove_dir_all(vault.parent().unwrap()).unwrap();
+    }
+
+    /// Reviews that share documents, asked for in both orders by one reading.
+    #[test]
+    fn a_reading_for_one_review_finds_the_same_newer_reviews() {
+        let vault = make_vault("one");
+        let lists = [["a", "b"], ["b", "c"], ["a", "d"], ["b", "e"], ["c", "f"]];
+        let name = |at: usize| format!("20261110T09000{at}-abc001{REQUEST}");
+        for (at, [first, second]) in lists.iter().enumerate() {
+            let files = format!(r#"[{{"file": "specs/{first}.md"}}, {{"file": "specs/{second}.md"}}]"#);
+            write(&vault, &format!("tmp/review/{}", name(at)), &format!(r#"{{"surface": "web", "files": {files}}}"#));
+        }
+        let mut project = Project::open(&vault);
+        let listing = project.list_folder();
+        let find = |reader: &mut Reader, at: usize| {
+            let request = reader.request(&name(at)).unwrap();
+            (reader.taken_over(&name(at), &request), reader.is_replaced(&name(at), &request))
+        };
+        let expected = [(vec![true, true], true), (vec![true, true], true)];
+        let expected = expected.into_iter().chain((0..3).map(|_| (vec![false, false], false)));
+        let expected: Vec<(Vec<bool>, bool)> = expected.collect();
+        for order in [vec![0, 1, 2, 3, 4], vec![4, 3, 2, 1, 0], vec![2, 0, 4, 1, 3]] {
+            let mut one = project.read(&listing).for_one();
+            assert!(order.iter().all(|&at| find(&mut one, at) == expected[at]), "{order:?}");
+            let documents = one.later.as_ref().map_or(0, |(_, index)| index.len());
+            assert_eq!(documents, 6);
+            let mut every = project.read(&listing);
+            assert!(order.iter().all(|&at| find(&mut every, at) == expected[at]), "{order:?}");
+        }
+        let mut one = project.read(&listing).for_one();
+        find(&mut one, 0);
+        assert_eq!(one.later.map(|(_, index)| index.len()), Some(2), "the documents of one review");
+        fs::remove_dir_all(vault.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_page_is_held_while_a_request_names_it() {
+        let vault = make_vault("pages");
+        write(&vault, "specs/a.html", PAGE);
+        write(&vault, "specs/b.html", PAGE);
+        write(&vault, &format!("tmp/review/{ID}.verdict.json"), &format!(r#"{{"id": "{ID}", "verdict": "approved"}}"#));
+        let mut project = Project::open(&vault);
+        let mut read = |file: &str| {
+            let text = format!(r#"{{"id": "{ID}", "surface": "web", "file": "specs/{file}", "revisable": true}}"#);
+            write(&vault, &format!("tmp/review/{ID}{REQUEST}"), &text);
+            project.read_waiting();
+            let pages = project.cache.pages.keys();
+            pages.map(|path| path.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(read("a.html"), ["a.html"]);
+        assert_eq!(read("b.html"), ["b.html"]);
+        assert!(read("longer-name.md").is_empty());
         fs::remove_dir_all(vault.parent().unwrap()).unwrap();
     }
 

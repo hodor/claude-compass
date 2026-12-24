@@ -27,7 +27,6 @@ pub struct Folder(PathBuf);
 /// The names of the files that a bar loads. The two styles and the two scripts
 /// are told apart by their sizes: the style of the band and the note layer are
 /// in the longer ones alone.
-#[allow(dead_code)]
 pub struct BarFiles {
     pub style: String,
     /// The style of a bar that shows the band of a review at work.
@@ -96,7 +95,6 @@ impl Folder {
     }
 
     /// The names of the files that a bar loads.
-    #[allow(dead_code)]
     pub fn list_bar_files(&self) -> io::Result<BarFiles> {
         fault::tick();
         let (mut styles, mut scripts) = (Vec::new(), Vec::new());

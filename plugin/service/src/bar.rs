@@ -10,6 +10,7 @@ use std::mem;
 use std::path::Path;
 
 use crate::fault;
+use crate::pages::channel_key;
 use crate::project::Memory;
 use crate::proof::review_token;
 use crate::pytext::unescape;
@@ -78,7 +79,9 @@ fn open_bar(call: &mut Call<'_>) -> Result<Served, Answer> {
             return Err(Answer::refusal_with(403, "this address answers a browser's navigation only"));
         }
         let id = &call.address.id;
-        let target = read_review_id(target).filter(|target| leads_to(&mut call.ground.memory.files, id, target));
+        let memory = &mut *call.ground.memory;
+        memory.files.forget(memory.changed.iter().map(String::as_str));
+        let target = read_review_id(target).filter(|target| leads_to(&mut memory.files, id, target));
         let target = target.as_ref().unwrap_or(id);
         let headers = format!("Location: /r/{target}/{}\r\n", review_token(&call.ground.project.secret, target));
         return Ok(Served::Answer(Answer { headers, ..Answer::refusal(303) }));
@@ -92,7 +95,7 @@ fn open_bar(call: &mut Call<'_>) -> Result<Served, Answer> {
 /// or the next version of `id`.
 fn leads_to(files: &mut Project, id: &str, target: &str) -> bool {
     let listing = files.list_folder();
-    let mut reader = files.read(&listing);
+    let mut reader = files.read(&listing).in_any_case().for_one();
     let name = format!("{target}{REQUEST}");
     if reader.request(&name).is_none() {
         return false;
@@ -200,7 +203,7 @@ fn make_bar(call: &mut Call<'_>) -> Result<String, Answer> {
     let changed = mem::take(changed);
     let (listing, is_news) = list.list_again(files, changed.iter().map(String::as_str));
     call.ground.wakes |= is_news;
-    let mut reader = files.read(&listing);
+    let mut reader = files.read(&listing).in_any_case().for_one();
     let (name, request) = reader.find(id).ok_or_else(|| Answer::refusal_with(404, "no such review"))?;
     if !reader.is_located(&request) {
         return Err(Answer::refusal_with(404, "the review's documents cannot be placed"));
@@ -280,7 +283,7 @@ fn make_bar(call: &mut Call<'_>) -> Result<String, Answer> {
     draw_waiting(&mut sheet, list, id, others);
     for (at, tab) in tabs.iter().enumerate() {
         if let Some(page) = tab.page.filter(|_| !is_reading) {
-            sheet.set("key", &make_channel_key(&project.secret, id, page));
+            sheet.set("key", &channel_key(&project.secret, id, page));
         }
         draw_panel(&mut sheet, tab, at == 0, is_reading, is_finished);
     }
@@ -780,10 +783,4 @@ fn draw_panel(sheet: &mut Sheet<'_>, tab: &Tab, is_selected: bool, is_reading: b
         r#"<button type="button" data-action="close-record" data-document="{position}">Close</button>"#,
         r#"<p class="editor-state" role="status" aria-live="polite"></p></div></div></section>"#,
     ));
-}
-
-/// The key that the bar's frame of the page at `position` and the page in it
-/// share, as `make_channel_key` of `reviewserve.py` makes it.
-pub fn make_channel_key(secret: &str, id: &str, position: usize) -> String {
-    review_token(secret, &format!("channel\0{id}\0{position}"))
 }

@@ -140,7 +140,6 @@ impl Reader<'_> {
 
 /// The sentence that tells how many questions are open, from `words`, the
 /// object of `words.json`.
-#[allow(dead_code)]
 pub fn word_open_questions(count: usize, words: &Value) -> Option<String> {
     let key = if count == 1 { "open_question" } else { "open_questions" };
     Some(words.get(key)?.as_str()?.replace("{n}", &count.to_string()))
