@@ -85,7 +85,7 @@ impl Assets {
 }
 
 impl Folder {
-    fn open_file(&self, name: &str) -> io::Result<File> {
+    pub fn open_file(&self, name: &str) -> io::Result<File> {
         fault::tick();
         if is_file_name(name) { File::open(self.0.join(name)) } else { Err(not_found()) }
     }

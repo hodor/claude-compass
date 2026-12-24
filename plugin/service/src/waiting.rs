@@ -1255,7 +1255,7 @@ pub fn stamp_of(name: &str) -> Vec<u32> {
 }
 
 /// Whether Python's `str.isspace` takes `c`.
-fn is_space(c: char) -> bool {
+pub fn is_space(c: char) -> bool {
     c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
 }
 
