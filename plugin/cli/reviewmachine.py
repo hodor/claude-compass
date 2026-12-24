@@ -683,11 +683,14 @@ def _give_back(vault, attached, python):
 
 
 def _was_replaced(service):
-    """Whether the service `service` names has handed over, ended or given its
-    place to another."""
-    record = _read_record()
-    return (record is None or record["pid"] != service["pid"] or record["handing_over"]
-            or not proctree.is_running(service["pid"]))
+    """Whether the service `service` names has handed over or given its place
+    to another, as the record says once a replacement under way is over."""
+    import reviewserve
+
+    with contextlib.suppress(OSError), reviewserve.hold_file_lock(find_compass_home() / LOCK_NAME, LOCK_SECONDS):
+        record = _read_record()
+        return record is not None and (record["pid"] != service["pid"] or record["handing_over"])
+    return False
 
 
 def _attach(vault, on_silent):

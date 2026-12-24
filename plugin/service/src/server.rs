@@ -16,7 +16,7 @@
 //! waits.
 //!
 //! A project whose `serve.json` names another live service is left to it: an
-//! attach of it is answered 409, and a reading of its reviews releases it.
+//! attach of it is answered 409, and its release or age timer releases it.
 //! `/handover` on the main port ends the process for a successor: it takes no
 //! further attach, waits for the answers it is making, names its projects in the
 //! machine record, and releases them all. The service that starts next attaches
@@ -456,8 +456,8 @@ impl Server {
                 match connection.stream.read(&mut chunk) {
                     Ok(0) => {
                         // An attach that waits for its turn is not started.
-                        // One that runs is answered, since the client may only
-                        // have shut its sending side.
+                        // One that runs is answered: its thread keeps no
+                        // project when this comes before its write.
                         connection.ended = true;
                         if !self.attaches.forget(token) {
                             return self.watch_socket(token, Interest::READABLE, false);
@@ -754,7 +754,7 @@ impl Server {
             && project.clock.has_no_page()
         {
             project.clock.start_release(Instant::now(), self.times);
-            project.worker.push(Job::Reading);
+            project.worker.push(Job::Reading { timer: false });
             self.pump(port);
         }
     }
@@ -772,7 +772,7 @@ impl Server {
         }
         if project.clock.needs_reading(now) {
             project.clock.await_reading();
-            project.worker.push(Job::Reading);
+            project.worker.push(Job::Reading { timer: true });
             self.pump(port);
         }
     }
@@ -900,7 +900,6 @@ impl Server {
             }
             self.release(port);
         }
-        self.used = true;
     }
 
     fn stop(&mut self, port: u16, secret: &str, request: &Request) -> Answer {
@@ -991,6 +990,8 @@ impl Server {
                 continue;
             };
             let answer = match outcome {
+                // An ending process serves nothing more.
+                Outcome::Attached(_) if self.end_by.is_some() => Answer::unreachable(),
                 Outcome::Attached(attached) => self.add_project(attached),
                 Outcome::Known(key) => {
                     let port = self.table.lock().served.get(&key).map(|held| held.port);
@@ -1080,16 +1081,15 @@ impl Server {
             }
             self.start_attaches();
         }
-        if self.end_by.is_none() && self.handover.is_some_and(|by| by <= now || !self.is_answering()) {
-            self.hand_over();
-        }
-        if self.end_by.is_none() && self.used && self.projects.is_empty() && !self.attaches.is_waiting() {
-            self.end_by = Some(now + END_WAIT);
-            // The connections the main port still holds are taken, so that their
-            // requests are answered.
-            self.accept(MAIN);
-            self.unlisten(self.main_port);
-            self.retire(|_| true, "the service is ending");
+        if self.end_by.is_none() {
+            if self.handover.is_some_and(|by| by <= now || !self.is_answering()) {
+                // Ends whatever is still being attached, whose client sends it
+                // again to the successor.
+                self.hand_over();
+                self.end(now);
+            } else if self.used && self.projects.is_empty() && !self.attaches.is_waiting() {
+                self.end(now);
+            }
         }
         let late: Vec<Token> = self
             .connections
@@ -1116,6 +1116,17 @@ impl Server {
             .chain(self.end_by)
             .min();
         due.map(|at| at.saturating_duration_since(now))
+    }
+
+    /// Takes no further connection, and ends the process once the answers are
+    /// read.
+    fn end(&mut self, now: Instant) {
+        self.end_by = Some(now + END_WAIT);
+        // The connections the main port still holds are taken, so that their
+        // requests are answered.
+        self.accept(MAIN);
+        self.unlisten(self.main_port);
+        self.retire(|_| true, "the service is ending");
     }
 
     fn has_ended(&self) -> bool {

@@ -631,8 +631,9 @@ impl Attaches {
 
 /// What the worker of a project is asked to do.
 pub enum Job {
-    /// Reads which reviews are open.
-    Reading,
+    /// Reads which reviews are open. With `timer`, a timer of the project is
+    /// due, and `serve.json` is looked at first for another live service.
+    Reading { timer: bool },
     /// Takes the page request of `token` for the review `id`: its event stream
     /// with the place of its document, else its live request.
     Page { token: Token, id: String, position: Option<String> },
@@ -688,9 +689,16 @@ pub struct Worker {
 impl Worker {
     /// Adds `job`; one reading in the queue serves every wish for one.
     pub fn push(&mut self, job: Job) {
-        if !matches!(job, Job::Reading) || !self.queue.iter().any(|held| matches!(held, Job::Reading)) {
-            self.queue.push_back(job);
+        if let Job::Reading { timer } = job
+            && let Some(held) = self.queue.iter_mut().find_map(|held| match held {
+                Job::Reading { timer } => Some(timer),
+                Job::Page { .. } => None,
+            })
+        {
+            *held |= timer;
+            return;
         }
+        self.queue.push_back(job);
     }
 
     /// Starts the next job when none runs. The error is the connection that
@@ -704,7 +712,7 @@ impl Worker {
             return Ok(());
         };
         let (token, is_page) = match &job {
-            Job::Reading => (None, false),
+            Job::Reading { .. } => (None, false),
             Job::Page { token, .. } => (Some(*token), true),
         };
         let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
@@ -755,7 +763,7 @@ impl Worker {
                 tokens.push(*token);
                 false
             }
-            Job::Reading => true,
+            Job::Reading { .. } => true,
         });
         tokens
     }
@@ -765,8 +773,8 @@ impl Worker {
 /// it is held watched.
 fn do_job(job: Job, vault: &Path, review: Option<PathBuf>, table: &Table) -> Done {
     match job {
-        Job::Reading if is_taken_by_another(vault, table) => Done::Taken,
-        Job::Reading => {
+        Job::Reading { timer: true } if is_taken_by_another(vault, table) => Done::Taken,
+        Job::Reading { .. } => {
             let (reviews, last_aged) = Project::open(vault).list_open();
             Done::Reading(Open::of(&reviews, last_aged))
         }
