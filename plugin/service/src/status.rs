@@ -415,13 +415,14 @@ impl Reader<'_> {
         turn
     }
 
-    fn load_turn(&self, session: &str) -> Option<Turn> {
+    fn load_turn(&mut self, session: &str) -> Option<Turn> {
         let is_plain = session.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte));
         if !is_plain || !(1..=100).contains(&session.len()) {
             return None;
         }
-        let path = self.review.parent()?.join("turns").join(format!("{session}.json"));
-        let body = read_object(&path).ok()??;
+        let name = format!("{session}.json");
+        let path = self.review.parent()?.join("turns").join(&name);
+        let body = self.read_settled(&name, false, &|| read_object(&path)).ok()??;
         let at = read_seconds(body.get("at"))?;
         let state = body.get("state").and_then(Value::as_str);
         let is_dead =

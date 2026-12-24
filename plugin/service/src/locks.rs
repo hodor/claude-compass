@@ -63,9 +63,9 @@ pub fn refusal(status: u16, words: &str) -> Fault {
 }
 
 /// Whether another program keeps the file from being opened, moved or removed.
-fn is_held(error: &io::Error) -> bool {
-    // 32 is the sharing violation of Windows.
-    error.kind() == io::ErrorKind::PermissionDenied || (cfg!(windows) && error.raw_os_error() == Some(32))
+pub fn is_held(error: &io::Error) -> bool {
+    // 32 is the sharing violation of Windows, 33 that of a locked part.
+    error.kind() == io::ErrorKind::PermissionDenied || (cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33)))
 }
 
 /// Runs `action` again while another program holds its file, `TRIES` times at

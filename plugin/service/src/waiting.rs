@@ -22,6 +22,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fs, io};
 
 use crate::fault;
+use crate::locks::{REST, TRIES, is_held};
 use crate::order;
 use crate::pypath::{self, Resolver, plain};
 use crate::pytext::{parse_iso, read_number};
@@ -305,6 +306,17 @@ pub fn read_object(path: &Path) -> io::Result<Option<Value>> {
     Ok(text.ok().and_then(pyvalue::loads).filter(|value| matches!(value, Value::Dict(_))))
 }
 
+/// Whether `name` is `<id>.notes.<i>.json`.
+fn is_notes_file(name: &str) -> bool {
+    let numbered = name.strip_suffix(".json").and_then(|name| name.rsplit_once(".notes."));
+    numbered.is_some_and(|(_, number)| read_number(number).is_some())
+}
+
+/// Whether `body` is what a notes file holds, an object with a `notes` list.
+pub fn holds_notes(body: &Value) -> bool {
+    body.get("notes").and_then(Value::as_list).is_some()
+}
+
 #[derive(Default)]
 struct Cache {
     requests: HashMap<String, (Meta, Arc<Request>)>,
@@ -503,6 +515,8 @@ impl Project {
             opened: None,
             turns: Turns::default(),
             is_whole: true,
+            is_deciding: false,
+            unread: None,
         }
     }
 
@@ -781,6 +795,11 @@ pub struct Reader<'a> {
     pub turns: Turns,
     /// Whether every file asked for could be read.
     is_whole: bool,
+    /// Whether what is read is for a decision: a file that is held, or a notes
+    /// file that is not whole, is then read again for a second.
+    pub is_deciding: bool,
+    /// Why a file could not be read for the decision, None while each could.
+    pub unread: Option<String>,
 }
 
 /// The newest stamps of the requests that list one document.
@@ -798,6 +817,35 @@ impl<'a> Reader<'a> {
         self.opened.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
+    /// What `read` finds in the file `name`, None for one that is not there or not
+    /// whole. For a decision it is asked again for a second while the file is held
+    /// or, with `is_needed`, while it finds nothing; `unread` then says so.
+    pub fn read_settled<T>(
+        &mut self,
+        name: &str,
+        is_needed: bool,
+        read: &dyn Fn() -> io::Result<Option<T>>,
+    ) -> io::Result<Option<T>> {
+        // One such file is enough to decide nothing.
+        let mut left = if self.is_deciding && self.unread.is_none() { TRIES } else { 1 };
+        loop {
+            let found = read();
+            let why = match &found {
+                Err(_) | Ok(None) if is_needed => "is absent or not yet whole",
+                Err(error) if is_held(error) => "is held open by another process",
+                _ => return found,
+            };
+            left -= 1;
+            if left == 0 {
+                if self.is_deciding {
+                    self.unread.get_or_insert_with(|| format!("{name} {why}"));
+                }
+                return found;
+            }
+            fault::rest(REST);
+        }
+    }
+
     /// The request in the file `name`, None for one that is not there or is not a
     /// whole JSON object. While another process keeps the file from being read,
     /// it is the request as it was read before.
@@ -807,9 +855,10 @@ impl<'a> Reader<'a> {
         if let Some((_, request)) = held.filter(|(held, _)| *held == meta) {
             return Some(Arc::clone(request));
         }
-        let Ok(body) = read_object(&self.review.join(to_os(name))) else {
+        let path = self.review.join(to_os(name));
+        let Ok(body) = self.read_settled(name, false, &|| read_object(&path)) else {
             self.is_whole = false;
-            return held.map(|(_, request)| Arc::clone(request));
+            return self.cache.requests.get(name).map(|(_, request)| Arc::clone(request));
         };
         let request = Arc::new(Request::parse(body?));
         self.cache.requests.insert(name.to_string(), (meta, Arc::clone(&request)));
@@ -826,13 +875,16 @@ impl<'a> Reader<'a> {
                 opened.push((path, Some(meta)));
             }
         }
+        let is_notes = self.is_deciding && is_notes_file(name);
         let held = self.cache.objects.get(name);
-        if let Some((_, value)) = held.filter(|(held, _)| *held == meta) {
+        if let Some((_, value)) = held.filter(|(held, value)| *held == meta && (!is_notes || holds_notes(value))) {
             return Some(Arc::clone(value));
         }
-        let Ok(value) = read_object(&self.review.join(to_os(name))) else {
+        let path = self.review.join(to_os(name));
+        let read = || read_object(&path).map(|body| body.filter(|body| !is_notes || holds_notes(body)));
+        let Ok(value) = self.read_settled(name, is_notes, &read) else {
             self.is_whole = false;
-            return held.map(|(_, value)| Arc::clone(value));
+            return self.cache.objects.get(name).map(|(_, value)| Arc::clone(value));
         };
         let value = Arc::new(value?);
         self.cache.objects.insert(name.to_string(), (meta, Arc::clone(&value)));
@@ -1244,11 +1296,19 @@ impl<'a> Reader<'a> {
         if let Some((_, ids)) = held.filter(|(held, _)| *held == meta) {
             return Some(Arc::clone(ids));
         }
-        fault::tick();
-        let Ok(bytes) = fs::read(&path) else {
-            // A folder of that name is no page, now or later.
-            self.is_whole &= path.is_dir();
-            return held.map(|(_, ids)| Arc::clone(ids));
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let read = || {
+            fault::tick();
+            match fs::read(&path) {
+                // A folder of that name is no page, now or later.
+                Err(_) if path.is_dir() => Ok(None),
+                read => read.map(Some),
+            }
+        };
+        let found = self.read_settled(&name, false, &read);
+        self.is_whole &= found.is_ok();
+        let Ok(Some(bytes)) = found else {
+            return self.cache.pages.get(&path).map(|(_, ids)| Arc::clone(ids));
         };
         let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n").replace('\r', "\n");
         let ids = Arc::new(list_answer_ids(&text));
