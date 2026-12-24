@@ -225,21 +225,57 @@ fn link(target: &Path, link: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        /// The process is given no window.
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        if std::os::windows::fs::symlink_dir(target, link).is_ok() {
-            return Ok(());
-        }
-        let mut command = std::process::Command::new("cmd");
-        command.args(["/c", "mklink", "/J"]).arg(link).arg(target).creation_flags(CREATE_NO_WINDOW);
-        let made = command.output()?;
-        if made.status.success() {
-            Ok(())
-        } else {
-            Err(io::Error::other(String::from_utf8_lossy(&made.stderr).trim().to_string()))
-        }
+        std::os::windows::fs::symlink_dir(target, link).or_else(|_| junction(target, link))
     }
+}
+
+/// Makes `link` a junction to the folder `target`, an absolute path on a local
+/// drive. Making a junction needs no right.
+#[cfg(windows)]
+fn junction(target: &Path, link: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT};
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
+    use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_MOUNT_POINT;
+
+    // The mount point form of `REPARSE_DATA_BUFFER`: the tag, the length of
+    // what follows the first eight bytes, a reserved zero, the offset and length
+    // of the substitute name and of the print name, then the two names, each
+    // ended by a zero.
+    let print: Vec<u16> = target.as_os_str().encode_wide().collect();
+    let substitute: Vec<u16> = r"\??\".encode_utf16().chain(print.iter().copied()).collect();
+    let (substitute_bytes, print_bytes) = ((substitute.len() * 2) as u16, (print.len() * 2) as u16);
+    let length = 8 + substitute_bytes + 2 + print_bytes + 2;
+    let fields = [length, 0, 0, substitute_bytes, substitute_bytes + 2, print_bytes];
+    let names = substitute.iter().chain([&0]).chain(&print).chain([&0]);
+    let mut data = IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes().to_vec();
+    data.extend(fields.iter().chain(names).flat_map(|unit| unit.to_le_bytes()));
+
+    fs::create_dir(link)?;
+    let folder = fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(link)?;
+    let mut returned = 0;
+    // SAFETY: the handle is open for the call, which reads `data` and writes
+    // only `returned`.
+    let set = unsafe {
+        DeviceIoControl(
+            folder.as_raw_handle(),
+            FSCTL_SET_REPARSE_POINT,
+            data.as_ptr().cast(),
+            data.len() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if set == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
 fn case_link(root: &Path) -> Result<(), String> {

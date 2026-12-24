@@ -571,7 +571,7 @@ mod portable {
     use std::io;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
+    use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, channel, sync_channel};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
     use std::thread::{self, JoinHandle};
     use std::time::Instant;
@@ -793,6 +793,9 @@ mod portable {
         thread: JoinHandle<()>,
         /// Set when the system's watcher has ended.
         gone: Arc<AtomicBool>,
+        /// The end of the latest removal that was not over when `remove`
+        /// returned.
+        late: Option<Receiver<()>>,
     }
 
     impl Watcher {
@@ -814,8 +817,15 @@ mod portable {
             // the `Teller`, which reports the folders lost.
             let thread = thread::Builder::new().name("watch".into()).spawn(move || {
                 fault::guard(Context::Service, || system.serve(&command_queue));
+                // A watch still asked for is never put in place.
+                for command in command_queue.try_iter() {
+                    if let Command::Add { index, .. } = command {
+                        let _ = system.changes.send((index, Change::Lost));
+                    }
+                }
+                let _ = system.waker.wake();
             })?;
-            Ok(Self { commands, changes, thread, gone })
+            Ok(Self { commands, changes, thread, gone, late: None })
         }
 
         /// Watches `folder`, and waits until `by` at most for the watch to be in
@@ -839,12 +849,18 @@ mod portable {
             self.add_by(index, folder, Instant::now() + ADD_WAIT)
         }
 
-        /// Stops the watch of `index`, and waits up to `ADD_WAIT` for it to
-        /// have ended, so that a change made next to another folder is told.
+        /// Stops the watch of `index`. On macOS, where that starts the one
+        /// stream of all the folders anew, it waits up to `ADD_WAIT` for the
+        /// watch to have ended, so that a change made next to another folder is
+        /// told. A thread still busy with an earlier removal is not waited for.
         pub fn remove(&mut self, index: usize) {
             let (done, ended) = sync_channel(1);
-            if self.commands.send(Command::Remove { index, done }).is_ok() {
-                let _ = ended.recv_timeout(ADD_WAIT);
+            if self.commands.send(Command::Remove { index, done }).is_err() || !cfg!(target_os = "macos") {
+                return;
+            }
+            let busy = self.late.take().is_some_and(|late| late.try_recv() == Err(TryRecvError::Empty));
+            if busy || ended.recv_timeout(ADD_WAIT) == Err(RecvTimeoutError::Timeout) {
+                self.late = Some(ended);
             }
         }
 
