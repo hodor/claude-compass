@@ -2556,6 +2556,656 @@
           ]
         }
       ]
+    },
+    {
+      "id_map": {},
+      "frame_base": {},
+      "name": "a page's note stored under another id is found again when the page's renamed ids are forgotten",
+      "why": "The host that kept the renamed ids was replaced; the first message tells which note is the page's.",
+      "file_before": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-a",
+            "card": "Findings",
+            "quote": "a"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "theirs"
+            }
+          ]
+        },
+        {
+          "id": "n2",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-b",
+            "card": "Findings",
+            "quote": "b"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:01:00.000+00:00",
+              "text": "mine"
+            },
+            {
+              "author": "compass",
+              "at": "2026-03-04T10:02:00.000+00:00",
+              "text": "a reply"
+            }
+          ]
+        }
+      ],
+      "page_notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-b",
+            "card": "Findings",
+            "quote": "b"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:01:00.000+00:00",
+              "text": "mine"
+            },
+            {
+              "author": "human",
+              "at": "2026-03-04T10:03:00.000+00:00",
+              "text": "more"
+            }
+          ]
+        }
+      ],
+      "file_after": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-a",
+            "card": "Findings",
+            "quote": "a"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "theirs"
+            }
+          ]
+        },
+        {
+          "id": "n2",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-b",
+            "card": "Findings",
+            "quote": "b"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:01:00.000+00:00",
+              "text": "mine"
+            },
+            {
+              "author": "compass",
+              "at": "2026-03-04T10:02:00.000+00:00",
+              "text": "a reply"
+            },
+            {
+              "author": "human",
+              "at": "2026-03-04T10:03:00.000+00:00",
+              "text": "more"
+            }
+          ]
+        }
+      ],
+      "id_map_after": {
+        "n1": "n2"
+      },
+      "frame_view": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-b",
+            "card": "Findings",
+            "quote": "b"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:01:00.000+00:00",
+              "text": "mine"
+            },
+            {
+              "author": "compass",
+              "at": "2026-03-04T10:02:00.000+00:00",
+              "text": "a reply"
+            },
+            {
+              "author": "human",
+              "at": "2026-03-04T10:03:00.000+00:00",
+              "text": "more"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id_map": {},
+      "frame_base": {},
+      "name": "a mark with no words is found again by its whole anchor",
+      "why": "Two marks on one card differ by the area drawn; the place on the slide, worked out at each save, does not count.",
+      "file_before": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-a",
+            "card": "Findings",
+            "quote": "a"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "theirs"
+            }
+          ]
+        },
+        {
+          "id": "n2",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-b",
+            "card": "Findings",
+            "quote": "",
+            "share": {
+              "x": 0.6,
+              "y": 0.1,
+              "w": 0.2,
+              "h": 0.2
+            },
+            "spot": {
+              "y": 0.1,
+              "x": 0.6
+            }
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        },
+        {
+          "id": "n3",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-b",
+            "card": "Findings",
+            "quote": "",
+            "share": {
+              "x": 0.1,
+              "y": 0.1,
+              "w": 0.2,
+              "h": 0.2
+            },
+            "spot": {
+              "y": 0.1,
+              "x": 0.1
+            }
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        }
+      ],
+      "page_notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-b",
+            "card": "Findings",
+            "quote": "",
+            "share": {
+              "x": 0.1,
+              "y": 0.1,
+              "w": 0.2,
+              "h": 0.2
+            },
+            "spot": {
+              "y": 0.4,
+              "x": 0.1
+            }
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        }
+      ],
+      "file_after": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-a",
+            "card": "Findings",
+            "quote": "a"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "theirs"
+            }
+          ]
+        },
+        {
+          "id": "n2",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-b",
+            "card": "Findings",
+            "quote": "",
+            "share": {
+              "x": 0.6,
+              "y": 0.1,
+              "w": 0.2,
+              "h": 0.2
+            },
+            "spot": {
+              "y": 0.1,
+              "x": 0.6
+            }
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        },
+        {
+          "id": "n3",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-b",
+            "card": "Findings",
+            "quote": "",
+            "share": {
+              "x": 0.1,
+              "y": 0.1,
+              "w": 0.2,
+              "h": 0.2
+            },
+            "spot": {
+              "y": 0.4,
+              "x": 0.1
+            }
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        }
+      ],
+      "id_map_after": {
+        "n1": "n3"
+      }
+    },
+    {
+      "id_map": {},
+      "frame_base": {},
+      "name": "two notes of one page are never stored under one id",
+      "why": "The page's first note is renamed to n2, the id its second note has on the page.",
+      "file_before": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-a",
+            "card": "Findings",
+            "quote": "a"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "theirs"
+            }
+          ]
+        },
+        {
+          "id": "n2",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-b",
+            "card": "Findings",
+            "quote": "b"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:01:00.000+00:00",
+              "text": "mine"
+            }
+          ]
+        }
+      ],
+      "page_notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-b",
+            "card": "Findings",
+            "quote": "b"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:01:00.000+00:00",
+              "text": "mine"
+            }
+          ]
+        },
+        {
+          "id": "n2",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-c",
+            "card": "Findings",
+            "quote": "c"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:05:00.000+00:00",
+              "text": "second"
+            }
+          ]
+        }
+      ],
+      "file_after": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-a",
+            "card": "Findings",
+            "quote": "a"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "theirs"
+            }
+          ]
+        },
+        {
+          "id": "n2",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-b",
+            "card": "Findings",
+            "quote": "b"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:01:00.000+00:00",
+              "text": "mine"
+            }
+          ]
+        },
+        {
+          "id": "n3",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-c",
+            "card": "Findings",
+            "quote": "c"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:05:00.000+00:00",
+              "text": "second"
+            }
+          ]
+        }
+      ],
+      "id_map_after": {
+        "n1": "n2",
+        "n2": "n3"
+      }
+    },
+    {
+      "id_map": {},
+      "frame_base": {},
+      "name": "a mark with no words gives way to the stored note that holds the page's words",
+      "why": "A mark at the same place holds the page's id, but another note of the file starts with the page's first message.",
+      "file_before": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-b",
+            "card": "Findings",
+            "quote": "b"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        },
+        {
+          "id": "n2",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-b",
+            "card": "Findings",
+            "quote": "b"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:01:00.000+00:00",
+              "text": "mine"
+            }
+          ]
+        }
+      ],
+      "page_notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-b",
+            "card": "Findings",
+            "quote": "b"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:01:00.000+00:00",
+              "text": "mine"
+            }
+          ]
+        }
+      ],
+      "file_after": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-b",
+            "card": "Findings",
+            "quote": "b"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        },
+        {
+          "id": "n2",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-b",
+            "card": "Findings",
+            "quote": "b"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:01:00.000+00:00",
+              "text": "mine"
+            }
+          ]
+        }
+      ],
+      "id_map_after": {
+        "n1": "n2"
+      }
+    },
+    {
+      "id_map": {},
+      "frame_base": {},
+      "name": "a deleted mark is not taken for a new mark at the same place",
+      "why": "A note the human draws where an earlier one was deleted is a new note.",
+      "file_before": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-a",
+            "card": "Findings",
+            "quote": "a"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "theirs"
+            }
+          ]
+        },
+        {
+          "id": "n2",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-b",
+            "card": "Findings",
+            "quote": ""
+          },
+          "resolved": false,
+          "deleted": true,
+          "messages": []
+        }
+      ],
+      "page_notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-b",
+            "card": "Findings",
+            "quote": ""
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        }
+      ],
+      "file_after": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-a",
+            "card": "Findings",
+            "quote": "a"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "theirs"
+            }
+          ]
+        },
+        {
+          "id": "n2",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-b",
+            "card": "Findings",
+            "quote": ""
+          },
+          "resolved": false,
+          "deleted": true,
+          "messages": []
+        },
+        {
+          "id": "n3",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-b",
+            "card": "Findings",
+            "quote": ""
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        }
+      ],
+      "id_map_after": {
+        "n1": "n3"
+      }
     }
   ],
   "holds_cases": [
