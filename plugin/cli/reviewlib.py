@@ -1854,11 +1854,12 @@ def holds_work_beside(request_path, request, documents):
     return _has_untaken(_list_answering(request_path, request, answers, left), mine)
 
 
-def waits_on_human(request_path, request, lifecycle=None):
+def waits_on_human(request_path, request, lifecycle=None, held=None):
     """Whether the review waits on the human: a document of it has no answer,
     or, with every document answered and the review not over, a document no
     newer review took over holds an open question. `lifecycle` is its state
-    when the caller has read it. A page to read never waits."""
+    when the caller has read it. A page to read never waits. `held` is that of
+    `open_questions`."""
     if is_read_only(request):
         return False
     if lifecycle is None:
@@ -1867,7 +1868,7 @@ def waits_on_human(request_path, request, lifecycle=None):
         return lifecycle in WAITING_LIFECYCLES
     taken_over = taken_over_positions(request_path, request)
     positions = [i for i in range(len(request_files(request))) if i not in taken_over]
-    return bool(open_questions(vault_of_request(request_path), request_path, request, positions))
+    return bool(open_questions(vault_of_request(request_path), request_path, request, positions, held))
 
 
 def read_review_title(request, review_id):
@@ -3143,12 +3144,15 @@ def _given(answer):
     return (isinstance(choice, str) and choice.strip() not in ("", "-")) or written
 
 
-def open_questions(compass_vault, request_path, request, positions):
+def open_questions(compass_vault, request_path, request, positions, held=None):
     """`{position: [answer id]}` for the documents among `positions` whose
     `.html` page holds a question (a `data-answer-id` fieldset) with no answer
     in the document's notes file, in page order; a document with none is left
     out. An answer is given once it holds a choice or a text, `other` once it
-    holds a text."""
+    holds a text. A page that cannot be read has no question, and a notes file
+    that cannot be read has no answer; the list `held` takes the path of each
+    one that another process keeps from being read."""
+    held = [] if held is None else held
     located = locate(compass_vault, request)
     if located is None:
         return {}
@@ -3159,12 +3163,24 @@ def open_questions(compass_vault, request_path, request, positions):
             continue
         try:
             page_text = Path(path).read_text(encoding="utf-8", errors="replace")
+        except PermissionError:
+            # A folder of that name is no page, now or later.
+            if not os.path.isdir(path):
+                held.append(path)
+            continue
         except OSError:
             continue
-        body = read_json(notes_path(request_path, position))
-        held = body.get("answers") if isinstance(body, dict) else None
-        held = held if isinstance(held, dict) else {}
-        ids = [answer_id for answer_id, _ in page_answers(page_text) if not _given(held.get(answer_id))]
+        notes = notes_path(request_path, position)
+        try:
+            body = json.loads(notes.read_text(encoding="utf-8-sig"))
+        except PermissionError:
+            held.append(notes)
+            body = None
+        except (OSError, ValueError):
+            body = None
+        answers = body.get("answers") if isinstance(body, dict) else None
+        answers = answers if isinstance(answers, dict) else {}
+        ids = [answer_id for answer_id, _ in page_answers(page_text) if not _given(answers.get(answer_id))]
         if ids:
             found[position] = ids
     return found

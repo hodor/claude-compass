@@ -12,7 +12,7 @@ use std::{fs, io};
 
 use crate::project::is_running;
 use crate::proof::hex;
-use crate::pytext::parse_iso;
+use crate::pytext::{parse_iso, parse_time};
 use crate::pyvalue::{self, Form, Members, Value, dumps, to_os, write_string};
 use crate::review::Next;
 use crate::session::{is_true, mark};
@@ -216,11 +216,7 @@ fn read_seconds(value: Option<&Value>) -> Option<f64> {
 fn read_moment(value: Option<&Value>) -> Option<f64> {
     let text = value?.as_str()?;
     let text = text.strip_suffix('Z').map_or(Cow::Borrowed(text), |start| Cow::Owned(format!("{start}+00:00")));
-    // `parse_iso` lets one character stand between the clock and the zone.
-    let zoned = |clock: &str| {
-        parse_iso(&format!("{text}{clock}+00:00")).filter(|_| text.ends_with(|c: char| c.is_ascii_digit()))
-    };
-    parse_iso(&text).or_else(|| zoned("")).or_else(|| zoned("T00:00"))
+    parse_time(&text).map(|(time, _)| time)
 }
 
 /// Whether a note waits on Compass: neither resolved nor deleted, its last
@@ -868,9 +864,21 @@ mod tests {
         assert_eq!(read("2026-12-24T10:00:00"), read("2026-12-24T10:00:00Z"));
         assert_eq!(read("2026-12-24"), read("2026-12-24T00:00:00+00:00"));
         assert_eq!(read("2026-12-24Z"), read("2026-12-24"));
+        assert_eq!(read("2026-12-24T10:00:00.5"), read("2026-12-24T10:00:00.500Z"));
+        assert_eq!(read("2026-12-24T10"), read("2026-12-24T10:00:00Z"));
         assert_eq!(read("2026-12-24T10:00:00+02:00"), read("2026-12-24T08:00:00"));
         assert!(read("2026-12-24").is_some());
-        for text in ["", "soon", "2026-12-24T10:00:00 ", "2026-12-24T10:00:00.", "2026-12-24T10:00:00x"] {
+        for text in [
+            "",
+            "soon",
+            "2026-12-24T10:00:00 ",
+            "2026-12-24T10:00:00.",
+            "2026-12-24T10:00:00x",
+            "2026-12-24T10:20:304",
+            "2026-12-24T10:204",
+            "2026-12-24T",
+            "2026-12-24T102",
+        ] {
             assert_eq!(read(text), None, "{text:?}");
         }
     }
