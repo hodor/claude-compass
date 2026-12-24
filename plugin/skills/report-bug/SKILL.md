@@ -13,7 +13,7 @@ when_to_use: "Use when Compass itself misbehaves in any project. The CLI records
 compass capture-bug "<what you ran, what you expected, what happened>" --command <command-or-skill>
 ```
 
-Stop there, unless the reply offers a public GitHub issue and the user has asked for one. Then:
+Stop there. When the reply offers a public GitHub issue and the user has asked for one:
 
 1. Run `compass file-bugs`, the dry run.
 2. Show the user every text it would post.

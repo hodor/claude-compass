@@ -69,11 +69,11 @@ def _find_issue(slug, fp):
         raise SearchFailed(" ".join(err.split()) or f"gh exited {code}")
     try:
         issues = json.loads(out)
-        if not isinstance(issues, list):
-            raise TypeError
         found = {issue["state"]: issue["url"] for issue in issues if fp in issue["title"]}
     except (ValueError, TypeError, KeyError):
-        raise SearchFailed("the answer of gh is not a list of issues") from None
+        issues = None
+    if not isinstance(issues, list):
+        raise SearchFailed("the answer of gh is not a list of issues")
     for state in ("OPEN", "CLOSED"):
         if state in found:
             return state, found[state]
@@ -84,7 +84,8 @@ def _find_issue(slug, fp):
 
 def _issue_title(bug):
     signature = bugs.scrub(bug.get("signature"))[:80]
-    return f"[compass-bug {bug['fingerprint']}] {bugs.scrub(bug.get('command'))}: {signature}"
+    title = f"[compass-bug {bug['fingerprint']}] {bugs.scrub(bug.get('command'))}: {signature}"
+    return " ".join(title.split())
 
 
 def _issue_body(bug):
@@ -113,10 +114,15 @@ def _describe(findings):
     return ", ".join(sorted({f"line {f.line} {f.kind}" for f in findings}))
 
 
+def _visible(text):
+    """`text` with each character a terminal does not show as its escape."""
+    return "".join(
+        c if c.isprintable() or c in "\n\t" else c.encode("unicode_escape").decode("ascii") for c in text)
+
+
 def _show_issue(heading, title, body):
-    text = f"  {heading}: {title}\n----- issue body -----\n{body}----- end of issue body -----\n"
-    sys.stdout.write("".join(
-        c if c.isprintable() or c in "\n\t" else c.encode("unicode_escape").decode("ascii") for c in text))
+    sys.stdout.write(_visible(
+        f"  {heading}: {title}\n----- issue body -----\n{body}----- end of issue body -----\n"))
 
 
 def _create_issue(slug, title, body):
@@ -147,7 +153,8 @@ def run(args):
         sys.stderr.write(NO_TERMINAL)
         return 1
 
-    new, dup, closed, unchecked, filed, refused = 0, 0, 0, 0, 0, 0
+    new, dup, closed, unchecked, filed, refused, declined, failed = 0, 0, 0, 0, 0, 0, 0, 0
+    unanswered = False
     for bug in pending:
         try:
             state, existing = _find_issue(slug, bug["fingerprint"]) or (None, None)
@@ -177,12 +184,17 @@ def run(args):
             continue
         if asks:
             _show_issue(f"to post {bug['fingerprint']}", title, body)
-            answer = bugswitch.ask("type yes to post this as a public GitHub issue: ")
+            # The question names the issue again, since a report can hold a
+            # line that looks like the end of the body and another title.
+            answer = bugswitch.ask(_visible(
+                f"{title}\ntype yes to post this as a public GitHub issue in {slug}: "))
             if answer is None:
                 sys.stderr.write(NO_TERMINAL)
-                return 1
+                unanswered = True
+                break
             if not answer:
                 sys.stdout.write(f"  not posted {bug['fingerprint']}\n")
+                declined += 1
                 continue
         if apply:
             url, err = _create_issue(slug, title, body)
@@ -192,14 +204,17 @@ def run(args):
                 filed += 1
             else:
                 sys.stderr.write(f"  FAILED {bug['fingerprint']}: {err}\n")
+                failed += 1
         else:
             _show_issue(f"would file {bug['fingerprint']}", title, body)
             new += 1
 
     rest = f"{closed} closed, {unchecked} not checked"
     if apply:
-        sys.stdout.write(f"compass file-bugs: filed {filed}, already-open {dup}, refused {refused}, {rest}\n")
-        return 1 if refused or unchecked else 0
+        sys.stdout.write(
+            f"compass file-bugs: filed {filed}, already-open {dup}, refused {refused}, {rest}, "
+            f"{declined} declined, {failed} failed\n")
+        return 1 if refused or unchecked or failed or unanswered else 0
     sys.stdout.write(
         f"compass file-bugs: {new} new to file (dry-run; pass --apply), {dup} already open, "
         f"{refused} would be refused, {rest}\n"
