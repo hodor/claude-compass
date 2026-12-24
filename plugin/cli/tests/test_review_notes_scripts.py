@@ -198,6 +198,8 @@ class Tab:
         self.uids = {n["id"]: n["uid"] for n in saved["notes"]}
         self.told = {n["id"]: {"place": place_of(n), "resolved": n["resolved"]} for n in saved["notes"]}
         self.typed, self.waiting, self.stale, self.send_held = {}, None, False, False
+        # The half typed texts the page was loaded with and those typed on it.
+        self.had = {*(saved.get("drafts") or {}).values(), saved.get("draft") or ""}
         state = {"saved": {k: saved.get(k) for k in ("notes", "drafts", "draft", "draft_note", "status")}, "page": "b" * 64}
         if kind == 0:
             state["view"] = self.view
@@ -207,6 +209,8 @@ class Tab:
 
     def do(self, op, **step):
         self.walk.count += 1
+        if op == "type":
+            self.had.add(step["text"])
         now = int(model.START.timestamp() * 1000) + 500 * 86400000 + self.walk.count * 100000
         out, self.look = self.walk.tabs.run(self.take, op=op, page=self.key, now=now, **step)
         return out
@@ -258,7 +262,7 @@ class Tab:
                 self.told[note["id"]] = now
                 walk.put.setdefault(note["uid"], {}).update({k: v for k, v in now.items() if before.get(k) != v})
         elif status == 200 and message["type"] == "draft":
-            walk.drafts[self.uids[message["note"]]] = message["text"]
+            walk.take_draft(self, message)
         elif status == 200 and message["type"] == "send":
             missing = {m["text"] for n in message.get("of", []) for m in n["messages"] if m["author"] == "human"} - walk.gone
             if missing - set(walk.texts()):
@@ -273,11 +277,24 @@ class ScriptWalk(model.Walk):
         self.count, self.log, self.down, self.calm = 0, ["start"], False, False
         self.stored, self.gone, self.said, self.text_at = set(), set(), set(), {}
         self.forgets, self.forgot = forgets, False
+        self.drafts_by = {}
         self.put, self.drafts, self.bare, self.at_once = {}, {}, True, False
         self.pages = [Tab(self) for _ in range(pages or self.rng.randint(1, 3))]
         if older:
             self.pages.append(Tab(self, kind=1))
             host.restart()
+
+    def take_draft(self, page, message):
+        """The draft a note has after `message`. One with no text clears what the page itself wrote,
+        and of the texts of other pages only one the message lists; a page that lists none clears any."""
+        uid, text = page.uids[message["note"]], message["text"]
+        never_had = set(message.get("clears", ())) - page.had
+        if never_had:
+            raise model.Broken(f"the page lists {never_had}, which it was not loaded with and nobody typed on it")
+        by_another = self.drafts_by.get(uid) not in (None, page)
+        if not text and "clears" in message and by_another and self.drafts.get(uid) not in message["clears"]:
+            return
+        self.drafts[uid], self.drafts_by[uid] = text, page if text else None
 
     # -- the way to the service ---------------------------------------------------
 
