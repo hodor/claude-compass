@@ -1,36 +1,90 @@
 """Local capture of Compass bugs, deduplicated by fingerprint.
 
-A bug is recorded as one JSON file per fingerprint under
+A bug is recorded as one JSON file per fingerprint, `<fingerprint>.json` under
 `.compass/tmp/compass-bugs/`. The same bug seen many times (across writes or
 sessions) collapses to one record with an occurrence count - that is the local
 half of "do not duplicate". The remote half (one GitHub issue per fingerprint)
 lives in the file-bugs command. `tmp/` is gitignored, so the queue is local.
+A bug met in a linked worktree is recorded in the main checkout's vault, when
+there is one, so it outlives the worktree.
+
+A record is read, changed and moved into place under one lock per project, so
+writers in several processes lose no report and a writer that ends part way
+harms no record. A file that holds no record is moved aside to a name that
+ends in `.unreadable`.
+
+`version` is the first Compass version seen with the bug and `last_version`
+the latest; `first_seen` and `last_seen` are UTC to the second. A crash is
+named by its error type, file and function. A record whose crash is named by
+its line joins the record of that crash, which keeps the older name in `was`
+(several names are separated by a space).
 
 A record never holds an absolute path: `scrub` rewrites a path inside the
 plugin tree as `<plugin>/...` and every other path as `<path>`, so a record
-and the issue built from it carry no home directory or project location.
+and the issue built from it carry no home directory or project location. An
+email address is recorded as `<email>` and a credential as `<secret>`.
+
+This module loads on the command line's crash path, so the modules it needs
+only to read or write a record are imported inside the functions that do it.
 """
 
+import contextlib
 import datetime
 import hashlib
 import json
+import os
 import re
+import sys
+import time
 import traceback as traceback_mod
 from pathlib import Path
 
 
 PLUGIN_PLACEHOLDER = "<plugin>"
 PATH_PLACEHOLDER = "<path>"
+EMAIL_PLACEHOLDER = "<email>"
+SECRET_PLACEHOLDER = "<secret>"
+# How long a writer waits for the project's other writers.
+LOCK_SECONDS = 30
+LOCK_NAME = "records.lock"
 
-# A path runs until white space, a quote or a bracket.
-_PATH_BODY = r"""[^\s"'<>|*?()\[\]{},;]"""
-_WINDOWS_PATH = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/]" + _PATH_BODY + "*")
-_UNC_PATH = re.compile(r"(?<![A-Za-z0-9\\])\\\\[A-Za-z0-9_.$-]+[\\/]" + _PATH_BODY + "*")
-_TILDE_PATH = re.compile(r"(?<![A-Za-z0-9_.])~[\\/]" + _PATH_BODY + "*")
-_POSIX_PATH = re.compile(
-    r"(?<![A-Za-z0-9_.:/<>~\\-])/(?:[A-Za-z0-9_.@+-]+/)+[A-Za-z0-9_.@+-]*")
+# One character each, from Unicode's private use area, that stand for a
+# replaced address or credential while paths are replaced: a path that held
+# one is still read as one path.
+_EMAIL_MARK = "\ue000"
+_SECRET_MARK = "\ue001"
+
+# The last name of a path runs until white space, a quote or a bracket. A
+# folder name may hold spaces, since the separator after it shows its end.
+_PATH_BODY = r"""[^\s"'`<>|*?()\[\]{},;]"""
+_PATH_NAME = r"""[^\s\\/:"'`<>|*?()\[\]{},;]+"""
+_FOLDER_BODY = r"""(?:[^\\/:"'`<>|*?\x00-\x1f]|(?<=\w)')"""
+_PATH_TAIL = rf"(?:{_FOLDER_BODY}*[\\/])*{_PATH_BODY}*"
+# How an absolute path starts: a drive, a share, the home mark, or a root
+# folder with a separator after it.
+_PATH_START = (
+    r"(?:(?<![A-Za-z0-9])[A-Za-z]:[\\/]"
+    r"|(?<![A-Za-z0-9\\])\\{2,}(?:[?.]\\+(?:UNC\\+)?)?[A-Za-z0-9_.$-]+[\\/]"
+    r"|(?<![A-Za-z0-9_.])~[\\/]"
+    rf"|(?:(?<![A-Za-z0-9_.:/<>~\\-])/{{1,2}}|(?:(?<=:)|(?<=file://))/){_PATH_NAME}/)"
+)
+_UNQUOTED_PATH = re.compile(_PATH_START + _PATH_TAIL)
+# An apostrophe with a letter after it belongs to a name. The length limit keeps
+# a line of many quotes that never close cheap to search.
+_QUOTED_PATH = re.compile(
+    rf"""(?P<quote>["'`])(?:(?<="){_PATH_START}[^"\r\n]{{0,1000}}(?=")"""
+    rf"""|(?<='){_PATH_START}(?:[^'\r\n]|'(?=\w)){{0,1000}}(?='(?!\w))"""
+    rf"""|(?<=`){_PATH_START}[^`\r\n]{{0,1000}}(?=`))(?P=quote)""")
 _QUOTED_FILE = re.compile(r'(File ")([^"]+)(")')
 _ABSOLUTE_START = re.compile(r"[A-Za-z]:[\\/]|[\\/]|~")
+
+# From a private key's first line, which the privacy pattern finds, to its
+# last, or to the end of a text that breaks off inside the key.
+_KEY_REST = r".*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----|\Z)"
+
+_CRASH_BY_LINE = re.compile(r"(?P<error>\S+) at (?P<file>.+):(?P<line>\d+)")
+_FRAME = re.compile(r'^[ |]*File "(?P<path>[^"\n]*)", line (?P<line>\d+), in (?P<function>.+)$', re.MULTILINE)
+_VERSION_LINE = re.compile(r"""^[ \t]*version:[ \t]*["']?([^\s"'#]+)""", re.MULTILINE)
 
 
 def _root_forms(path):
@@ -58,24 +112,23 @@ def scrub(text, plugin_root=None, home=None):
     """`text` with every absolute path replaced. A path inside `plugin_root`
     (default: the tree this module is installed in) becomes `<plugin>/...`
     with forward slashes; the home directory and every other absolute path
-    (drive, Git Bash, POSIX, UNC or `~`) becomes `<path>`. A non-string gives
-    an empty string."""
+    (drive, Git Bash, POSIX, UNC or `~`) becomes `<path>`. A quoted path ends
+    at its closing quote. An unquoted one ends with the first word after its
+    last separator on the line, so spaces in its folder names are part of it.
+    A non-string gives an empty string."""
     if not isinstance(text, str):
         return ""
     root = _default_plugin_root() if plugin_root is None else Path(plugin_root)
     base = Path.home() if home is None else Path(home)
 
     def keep_rest(match):
-        return PLUGIN_PLACEHOLDER + match.group("rest").replace("\\", "/")
+        rest = re.sub(r"[\\/]+", "/", match.group("rest") or "")
+        return PATH_PLACEHOLDER if ".." in rest.split("/") else PLUGIN_PLACEHOLDER + rest
 
     for source in _root_forms(root):
         text = re.sub(
-            r"(?<![A-Za-z0-9])" + source + r"(?P<rest>(?:[\\/]" + _PATH_BODY + r"*)?)",
+            rf"(?<![A-Za-z0-9]){source}(?:(?P<rest>[\\/]{_PATH_BODY}*)|(?![\w.-]|{_FOLDER_BODY}*[\\/]))",
             keep_rest, text, flags=re.IGNORECASE)
-    for source in _root_forms(base):
-        text = re.sub(
-            r"(?<![A-Za-z0-9])" + source + r"(?:[\\/]" + _PATH_BODY + r"*)?",
-            PATH_PLACEHOLDER, text, flags=re.IGNORECASE)
 
     def quoted(match):
         inner = match.group(2)
@@ -84,87 +137,240 @@ def scrub(text, plugin_root=None, home=None):
         return match.group(1) + PATH_PLACEHOLDER + match.group(3)
 
     text = _QUOTED_FILE.sub(quoted, text)
-    for pattern in (_WINDOWS_PATH, _UNC_PATH, _TILDE_PATH, _POSIX_PATH):
-        text = pattern.sub(PATH_PLACEHOLDER, text)
-    return text
+    text = _QUOTED_PATH.sub(rf"\g<quote>{PATH_PLACEHOLDER}\g<quote>", text)
+    for source in _root_forms(base):
+        text = re.sub(
+            rf"(?<![A-Za-z0-9]){source}(?:(?:{_FOLDER_BODY}*[\\/])+{_PATH_BODY}*|(?![\w-]|\.\w))",
+            PATH_PLACEHOLDER, text, flags=re.IGNORECASE)
+    return _UNQUOTED_PATH.sub(PATH_PLACEHOLDER, text)
+
+
+def _clean(text):
+    """`text` as a record may hold it: credentials, email addresses and
+    absolute paths replaced. Addresses that `compassapi.privacy` lets through
+    for everyone stay."""
+    if not isinstance(text, str):
+        return ""
+    from compassapi import privacy
+
+    def hide_address(match):
+        allowed = privacy._is_email_allowed(match.group(0), match.group("domain"), frozenset())
+        return match.group(0) if allowed else _EMAIL_MARK
+
+    # The last patterns match a whole assignment or header, which may hold a
+    # credential of an earlier kind.
+    for name, pattern in reversed(privacy._TOKEN_PATTERNS):
+        if name == "private-key":
+            pattern = re.compile(pattern.pattern + _KEY_REST, re.DOTALL)
+        text = pattern.sub(_SECRET_MARK, text)
+    text = scrub(privacy._EMAIL.sub(hide_address, text))
+    return text.replace(_EMAIL_MARK, EMAIL_PLACEHOLDER).replace(_SECRET_MARK, SECRET_PLACEHOLDER)
 
 
 def _bugs_dir(vault_root):
-    return Path(vault_root) / "tmp" / "compass-bugs"
+    """The folder of the project's bug records. For a vault in a linked
+    worktree it is in the main checkout's vault, when that one exists."""
+    import reviewprojects
+    vault = Path(os.path.abspath(vault_root))
+    main = reviewprojects._main_of(vault.parent) / vault.name
+    return (main if main.is_dir() else vault) / "tmp" / "compass-bugs"
 
 
-def _today():
-    return datetime.date.today().isoformat()
+def _now():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _read_version(vault_root):
+    """The Compass version `meta/plugin.yaml` names, None when it gives none."""
+    try:
+        text = (Path(vault_root) / "meta" / "plugin.yaml").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    match = _VERSION_LINE.search(text)
+    return match.group(1) if match else None
 
 
 def fingerprint(command, signature):
     """Stable short id for a (command, signature) pair, normalized so the same
     bug from different sessions or repos produces the same fingerprint."""
     norm = re.sub(r"\s+", " ", f"{command}|{signature}".strip().lower())
-    return hashlib.sha1(norm.encode("utf-8")).hexdigest()[:8]
+    return hashlib.sha1(norm.encode("utf-8", "replace")).hexdigest()[:8]
+
+
+def _hold_records(directory):
+    """The lock every writer of the records in `directory` holds."""
+    import reviewserve
+    return reviewserve.hold_file_lock(directory / LOCK_NAME, LOCK_SECONDS)
 
 
 def _write(path, record):
-    path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8", newline="\n")
+    """Move `record` into place whole. The caller holds the lock, so one draft
+    name per record is enough and a later write reuses a draft left behind."""
+    import reviewserve
+    draft = path.with_suffix(".tmp")
+    text = json.dumps(record, indent=2) + "\n"
+    reviewserve.retry_while_open(lambda: draft.write_text(text, encoding="utf-8", newline="\n"))
+    reviewserve.retry_while_open(lambda: os.replace(draft, path))
 
 
-def capture(vault_root, command, signature, detail, version=None):
+def _read(path):
+    """The record in the file `path`. ValueError when the file holds none,
+    OSError when it cannot be read."""
+    import reviewserve
+    record = json.loads(reviewserve.retry_while_open(path.read_bytes))
+    if not isinstance(record, dict) or type(record.get("count")) is not int:
+        raise ValueError(f"{path.name} holds no bug record")
+    return {**record, "fingerprint": path.stem}
+
+
+def _read_or_set_aside(path):
+    """The record in `path`, None when there is none. A file that holds no
+    record is moved aside, unchanged, to a name of its own."""
+    import reviewserve
+    try:
+        return _read(path)
+    except FileNotFoundError:
+        return None
+    except ValueError:
+        aside = path.with_name(f"{path.stem}.{time.time_ns()}.unreadable")
+        reviewserve.retry_while_open(lambda: os.replace(path, aside))
+        return None
+
+
+def _was(record):
+    return str(record.get("was") or "").split()
+
+
+def _crash_signature(error, file, function):
+    return f"{error} at {file} in {function}"
+
+
+def _signature_by_function(record):
+    """The signature by function of a record that names its crash by line, with
+    the function its traceback gives for that line; None for another record."""
+    crash = _CRASH_BY_LINE.fullmatch(str(record.get("signature")))
+    if crash is None:
+        return None
+    for frame in reversed(list(_FRAME.finditer(str(record.get("detail"))))):
+        name = re.split(r"[\\/]", frame["path"])[-1]
+        if frame["line"] == crash["line"] and name in (crash["file"], PATH_PLACEHOLDER):
+            return _crash_signature(crash["error"], crash["file"], frame["function"])
+    return None
+
+
+def _join(record, older):
+    """Add to `record` the reports of `older`, another record of its crash."""
+    record["count"] += older["count"]
+    first, second = sorted((record, older), key=lambda one: str(one.get("first_seen")))
+    record["version"] = first.get("version") or second.get("version")
+    record["first_seen"] = first.get("first_seen")
+    record["filed"] = bool(record.get("filed") or older.get("filed"))
+    record["issue_url"] = record.get("issue_url") or older.get("issue_url")
+
+
+def _join_older(directory, fp, record):
+    """`(record, files)`: the record of the crash `fp` with every record that
+    names this crash by line joined to it, and the files of those records. A
+    file whose name is in `was` was joined by a writer that ended before it
+    removed the file, so its reports are counted already."""
+    joined = []
+    for path in sorted(directory.glob("*.json")):
+        try:
+            older = _read(path)
+        except (OSError, ValueError):
+            continue
+        signature = _signature_by_function(older)
+        if signature is None or fingerprint(_clean(older.get("command")), _clean(signature)) != fp:
+            continue
+        joined.append(path)
+        if record is None:
+            record = {**older, "was": path.stem}
+        elif path.stem not in _was(record):
+            _join(record, older)
+            record["was"] = " ".join([*_was(record), path.stem])
+    return record, joined
+
+
+def capture(vault_root, command, signature, detail, version=None, is_crash=False):
     """Record a bug. `signature` drives the fingerprint (so duplicates merge);
-    `detail` is the human-readable body (a message or a traceback)."""
-    command, signature, detail = scrub(command), scrub(signature), scrub(detail)
+    `detail` is the human-readable body (a message or a traceback). `version`
+    is read from the vault's `meta/plugin.yaml` when not given. For a crash,
+    records that name it by line are joined to its record."""
+    command, signature, detail = _clean(command), _clean(signature), _clean(detail)
+    version = version or _read_version(vault_root)
     directory = _bugs_dir(vault_root)
-    directory.mkdir(parents=True, exist_ok=True)
     fp = fingerprint(command, signature)
     path = directory / f"{fp}.json"
-    if path.is_file():
-        record = json.loads(path.read_text(encoding="utf-8"))
-        record["count"] = record.get("count", 1) + 1
-        record["last_seen"] = _today()
-    else:
+    with _hold_records(directory):
+        record, joined = _read_or_set_aside(path), []
+        if is_crash:
+            record, joined = _join_older(directory, fp, record)
+        now = _now()
+        if record is None:
+            record = {"detail": detail, "version": version, "count": 0, "first_seen": now,
+                      "filed": False, "issue_url": None}
         record = {
+            **record,
             "fingerprint": fp,
             "command": command,
             "signature": signature,
-            "detail": detail,
-            "version": version,
-            "count": 1,
-            "first_seen": _today(),
-            "last_seen": _today(),
-            "filed": False,
-            "issue_url": None,
+            "detail": _clean(record.get("detail")) or detail,
+            "version": record.get("version") or version,
+            "last_version": version or record.get("last_version") or record.get("version"),
+            "count": record["count"] + 1,
+            "last_seen": now,
         }
-    _write(path, record)
+        _write(path, record)
+        # A file that stays is not counted again: its name is in `was`.
+        for older in joined:
+            with contextlib.suppress(OSError):
+                older.unlink()
     return fp
 
 
 def capture_exception(vault_root, command, exc, version=None):
     """Capture an unexpected CLI exception. The signature is the exception type
-    plus its last traceback frame, so the same crash dedups regardless of the
-    incidental message."""
+    plus the file and function of its last traceback frame, so the same crash
+    dedups regardless of the incidental message and of its line."""
     frames = traceback_mod.extract_tb(exc.__traceback__)
-    frame = frames[-1] if frames else None
-    where = f"{Path(frame.filename).name}:{frame.lineno}" if frame else "?"
-    signature = f"{type(exc).__name__} at {where}"
-    return capture(vault_root, command, signature, traceback_mod.format_exc(), version)
+    error = type(exc).__name__
+    if frames:
+        signature = _crash_signature(error, Path(frames[-1].filename).name, frames[-1].name)
+    else:
+        signature = f"{error} at ?"
+    detail = "".join(traceback_mod.format_exception(type(exc), exc, exc.__traceback__))
+    return capture(vault_root, command, signature, detail, version, is_crash=True)
 
 
 def load_all(vault_root):
+    """The project's bug records. Each file that holds no readable record is
+    named on standard error."""
     directory = _bugs_dir(vault_root)
-    if not directory.is_dir():
-        return []
     records = []
+    unreadable = [path.name for path in directory.glob("*.unreadable")]
     for path in sorted(directory.glob("*.json")):
         try:
-            records.append(json.loads(path.read_text(encoding="utf-8")))
-        except ValueError:
+            records.append(_read(path))
+        except FileNotFoundError:
             continue
-    return records
+        except (OSError, ValueError):
+            unreadable.append(path.name)
+    for name in sorted(unreadable):
+        sys.stderr.write(f"compass: no bug record can be read from tmp/compass-bugs/{name} in the vault\n")
+    joined = {name for record in records for name in _was(record)}
+    return [record for record in records if record["fingerprint"] not in joined]
 
 
 def mark_filed(vault_root, fp, issue_url):
-    path = _bugs_dir(vault_root) / f"{fp}.json"
-    if path.is_file():
-        record = json.loads(path.read_text(encoding="utf-8"))
-        record["filed"] = True
-        record["issue_url"] = issue_url
-        _write(path, record)
+    """Note the issue of the bug `fp`, also when its record has a new name."""
+    directory = _bugs_dir(vault_root)
+    if not directory.is_dir():
+        return
+    with _hold_records(directory):
+        for path in sorted(directory.glob("*.json")):
+            try:
+                record = _read(path)
+            except (OSError, ValueError):
+                continue
+            if fp == path.stem or fp in _was(record):
+                _write(path, {**record, "filed": True, "issue_url": issue_url})
