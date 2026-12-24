@@ -3,7 +3,7 @@
 //! service keeps what the page has heard and looks at the files again, so a page
 //! that is slow to read hears the newest state and not each one before it.
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -199,6 +199,8 @@ thread_local! {
 struct FolderLook {
     at: Instant,
     listing: Listing,
+    /// Whether the waiting list took in the pages of the answered reviews.
+    has_caught_up: Cell<bool>,
     reviews: RefCell<Vec<Rc<ReviewLook>>>,
     /// The `replies` message of each notes file, for the pages that know every
     /// note by its id in the file.
@@ -235,7 +237,13 @@ impl FolderLook {
         }
         let look = held.unwrap_or_else(|| {
             let (at, listing) = (Instant::now(), files.list_folder());
-            Rc::new(Self { at, listing, reviews: RefCell::default(), replies: RefCell::default() })
+            Rc::new(Self {
+                at,
+                listing,
+                has_caught_up: Cell::default(),
+                reviews: RefCell::default(),
+                replies: RefCell::default(),
+            })
         });
         LOOK.set(Some(Rc::clone(&look)));
         look
@@ -598,6 +606,11 @@ impl Bar {
             let token = proof::review_token(&ground.project.secret, &self.review);
             return Ok(format!("{{\"move\": \"/r/{}/{token}?go={target}\"}}", self.review));
         }
+        // The questions on the pages of an answered review change with no file of
+        // the review folder.
+        if self.seen.is_some() && !look.has_caught_up.replace(true) {
+            ground.wakes |= list.catch_up(files, true);
+        }
         if let Some(news) = self.seen.and_then(|seen| list.format_news(seen, Some(&self.review))) {
             return Ok(format!("{{\"move\": null, \"waiting\": {news}}}"));
         }
@@ -664,7 +677,7 @@ mod tests {
     use crate::project::{Shared, Table};
     use crate::routes::{Address, Run};
     use crate::session::Sessions;
-    use crate::waiting::tests::{ID, make_vault, write as write_file};
+    use crate::waiting::tests::{ID, PAGE, make_vault, write as write_file};
 
     const NOTES: &str = r#"{"notes": [{"id": "n1", "messages": [{"author": "h", "at": "1", "text": "a"}],
         "proposal": {"card_id": "c2", "at": "2"}}], "status": {"state": "done"}, "tour": [{"note": "n1"}]}"#;
@@ -922,6 +935,25 @@ mod tests {
         assert_eq!(desk.check(&mut stream).2, Some(HELD_PAUSE));
         drop(held);
         assert!(desk.check(&mut stream).0.ends_with("data: {\"type\": \"page-changed\"}\n\n"));
+    }
+
+    #[test]
+    fn a_question_added_to_the_page_of_an_answered_review_reaches_the_bars() {
+        let mut desk = Desk::new("asked");
+        let (vault, other) = (desk.project.vault.clone(), "20261111T090000-abc002");
+        let request = format!(r#"{{"id": "{other}", "surface": "web", "file": "specs/b.html", "revisable": true}}"#);
+        write_file(&vault, &format!("tmp/review/{other}.request.json"), &request);
+        write_file(&vault, &format!("tmp/review/{other}.verdict.json"), r#"{"verdict": "approved"}"#);
+        write_file(&vault, "specs/b.html", "<p>page</p>");
+        let mut first = desk.open(open_live, "page=abcdefgh");
+        desk.check(&mut first);
+        let seen = desk.memory.list.version();
+        let mut bar = desk.open(open_live, &format!("page=abcdefgh&seen={seen}"));
+        assert_eq!(desk.check(&mut bar).0, "");
+        std::thread::sleep(LOOK_LASTS);
+        write_file(&vault, "specs/b.html", PAGE);
+        let (text, ends, _) = desk.check(&mut bar);
+        assert!(text.contains(other) && ends && desk.wakes, "{text}");
     }
 
     #[test]
