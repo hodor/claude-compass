@@ -127,6 +127,12 @@ fn push_numbered(code: u32, out: &mut String) {
 /// Seconds since the epoch of a time that Python's `datetime.fromisoformat`
 /// reads with a zone, else None.
 pub fn parse_iso(text: &str) -> Option<f64> {
+    parse_time(text).filter(|(_, is_zoned)| *is_zoned).map(|(time, _)| time)
+}
+
+/// The time that Python's `datetime.fromisoformat` reads, in seconds since the
+/// epoch, and whether it names a zone; one that names none is taken as UTC.
+pub fn parse_time(text: &str) -> Option<(f64, bool)> {
     // A surrogate is read only as the separator after `YYYY-MM-DD`.
     let text: String = codes(text)
         .enumerate()
@@ -135,6 +141,10 @@ pub fn parse_iso(text: &str) -> Option<f64> {
     let bytes = text.as_bytes();
     let split = find_separator(bytes)?;
     let days = parse_date(bytes, split)?;
+    let day = (days * 86_400) as f64;
+    if bytes.len() == split {
+        return Some((day, false));
+    }
     // The separator is any one character.
     let start = split
         + match *bytes.get(split)? {
@@ -143,11 +153,15 @@ pub fn parse_iso(text: &str) -> Option<f64> {
             0xF0.. => 4,
             _ => 2,
         };
-    let zone = start + bytes.get(start..)?.iter().position(|b| matches!(b, b'Z' | b'+' | b'-'))?;
-    let ([hour, minute, second], micro, _) = parse_clock(bytes, start, zone)?;
+    let zone = bytes.get(start..)?.iter().position(|b| matches!(b, b'Z' | b'+' | b'-')).map(|at| start + at);
+    let ([hour, minute, second], micro, goes_on) = parse_clock(bytes, start, zone.unwrap_or(bytes.len()))?;
     if hour >= 24 || minute >= 60 || second >= 60 {
         return None;
     }
+    let time = day + f64::from(hour * 3600 + minute * 60 + second) + f64::from(micro) / 1e6;
+    let Some(zone) = zone else {
+        return (!goes_on).then_some((time, false));
+    };
     let offset = if bytes[zone] == b'Z' {
         if byte_at(bytes, zone + 1) != 0 {
             return None;
@@ -166,8 +180,7 @@ pub fn parse_iso(text: &str) -> Option<f64> {
         }
         if bytes[zone] == b'-' { -offset } else { offset }
     };
-    let time = f64::from(hour * 3600 + minute * 60 + second) + f64::from(micro) / 1e6;
-    Some((days * 86_400) as f64 + time - offset)
+    Some((time - offset, true))
 }
 
 /// The byte at `at`, 0 past the end.
