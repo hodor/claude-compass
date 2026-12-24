@@ -11,12 +11,15 @@ does not hold.
 import copy
 import json
 import random
+import re
 
 import pytest
 
 from tests.servicepair import open_side, rust_service  # noqa: F401
 from tests.test_review_notes import make_message, make_note
 from tests.test_review_page_writes import CASES
+from tests.test_service_events import Review, build_project, open_pages
+from tests.test_service_pages import read_state
 from tests.test_service_writes_held import draw_notes
 from tests.test_service_writes_parity import (  # noqa: F401
     FILES, PAGE, compare_both, files_of, leftovers, make_project, message, notes_of, restart, send_and_kill, words)
@@ -38,8 +41,8 @@ def put_notes(side, rid, notes, **fields):
     side.put(f".compass/tmp/review/{rid}.{NOTES_FILE}", json.dumps({"notes": notes, **fields}))
 
 
-def read_words(side, rid):
-    return {note["id"]: [m["text"] for m in note["messages"]] for note in notes_of(side, rid)["notes"]}
+def read_words(side, rid, index=PAGE):
+    return {note["id"]: [m["text"] for m in note["messages"]] for note in notes_of(side, rid, index)["notes"]}
 
 
 def test_a_save_of_a_named_page_leaves_the_notes_and_ids_that_each_merge_case_gives(open_side, project):
@@ -150,6 +153,73 @@ def test_two_loads_of_a_page_keep_their_copies_and_their_revisions_apart(open_si
     assert [save(VIEW, 5), save(OTHER, 1), save(VIEW, 6, resolved=True), save(OTHER, 2), save(VIEW, 4)] == [
         200, 200, 200, 200, 409]
     assert notes_of(side, rid)["notes"][0]["resolved"] is True
+
+
+def load_page(side, review):
+    """What the page of `review` starts from, as one more load of it is served."""
+    return read_state(side.ask("GET", side.page(review.rid, 0)))
+
+
+def name_load(state):
+    return {"view": state["view"], "loaded": [note["id"] for note in state["saved"]["notes"]]}
+
+
+def hear_notes(stream):
+    """`{id: texts}` of the notes in the one `replies` message that comes next."""
+    replies = [message for message in stream.read_to("replies") if message["type"] == "replies"]
+    assert len(replies) == 1
+    return {note["id"]: [m["text"] for m in note["messages"]] for note in replies[0]["notes"]}
+
+
+def test_each_load_of_a_page_has_a_name_until_the_review_is_over(open_side, tmp_path):
+    side = open_side(build_project(tmp_path / "project"))
+    review = Review(side)
+    states = [load_page(side, review) for _ in range(3)]
+    assert all(re.fullmatch("[0-9a-f]{16}", state["view"]) for state in states)
+    assert len({state["view"] for state in states}) == 3
+    review.close()
+    assert "view" not in load_page(side, review)
+
+
+def test_the_stream_of_a_load_gives_the_ids_that_this_load_knows(open_side, tmp_path):
+    """Adversarial where: a page hears its own words again, hears its note under the
+    id of the file, or is given the note of another page under an id of its own."""
+    side = open_side(build_project(tmp_path / "project"))
+    review = Review(side)
+    first, second = load_page(side, review), load_page(side, review)
+    for state in (first, second):
+        assert name_load(state)["loaded"] == ["n1"]
+
+    def save(state, rev, *notes):
+        post = {"type": "notes", "notes": list(notes), "rev": rev, **name_load(state)}
+        assert message(side, review.rid, post, index=0).status == 200
+
+    mine, theirs = (make_note("n2", messages=[say(text, day)]) for text, day in (("mine", 2), ("theirs", 3)))
+    old = first["saved"]["notes"][0]
+    text = old["messages"][0]["text"]
+    streams = [review.open(f"?page={review.hash()}&view={view}") for view in (first["view"], second["view"], "")]
+    with open_pages(*streams) as (one, two, unnamed):
+        for stream in streams:
+            stream.read_to("answer-state")
+        save(first, 1, old, mine)
+        assert hear_notes(two) == hear_notes(unnamed) == {"n1": [text], "n2": ["mine"]}
+        assert "replies" not in [heard["type"] for heard in one.listen()]
+        save(second, 1, second["saved"]["notes"][0], theirs)
+        assert read_words(side, review.rid, 0) == {"n1": [text], "n2": ["mine"], "n3": ["theirs"]}
+        assert hear_notes(one) == {"n1": [text], "n2": ["mine"], "n3": ["theirs"]}
+
+        def answer(body):
+            note = body["notes"][2]
+            note["messages"].append(make_message("claude", "an answer", 4))
+            note["proposal"] = {"card_id": "c9", "at": "2026-01-01T10:00:00+00:00"}
+
+        review.change(answer)
+        for stream, own in ((one, "n3"), (two, "n2"), (unnamed, "n3")):
+            heard = stream.read_to("move-proposal")
+            assert [m["note"] for m in heard if m["type"] == "move-proposal"] == [own]
+            told = [m for m in heard if m["type"] == "replies"][-1]["notes"]
+            assert [n["id"] for n in told if n["messages"][-1]["text"] == "an answer"] == [own]
+            assert len({note["id"] for note in told}) == len(told)
 
 
 class Pages:
