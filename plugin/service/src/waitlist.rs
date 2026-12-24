@@ -79,7 +79,11 @@ impl WaitingList {
     fn read_again(&mut self, project: &mut Project) -> bool {
         // Looked at first, so that a change during the reading shows.
         let folder = Meta::look(project.review_folder());
-        let found = project.read_waiting(true);
+        // A folder that cannot be listed leaves the list as it is until a later look.
+        let Ok(found) = project.read_waiting(true) else {
+            self.folder = None;
+            return false;
+        };
         let is_settled = folder.is_none_or(Meta::is_settled);
         self.folder = (found.is_whole && is_settled).then_some(folder);
         self.pages = found.pages;

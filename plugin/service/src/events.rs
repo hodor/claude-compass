@@ -92,7 +92,7 @@ fn open_stream(call: &mut Call<'_>) -> Result<Served, Answer> {
     let served = read_field(&call.request.query, "page").filter(|hash| is_hash(hash));
     let document = served.and_then(|served| {
         let files = &mut ground.memory.files;
-        let listing = files.list_folder();
+        let listing = files.list_folder().unwrap_or_else(|_| files.list_request(&address.id));
         let mut reader = files.read(&listing);
         let (_, request) = reader.find(&address.id)?;
         Some(Document { path: reader.locate(&request, position)?, served, seen: None, differs: false })
@@ -149,6 +149,8 @@ pub struct Kept {
     /// The changed files that another program kept from being read, and when to
     /// read them again.
     unread: Option<(Vec<String>, Instant)>,
+    /// Whether the review folder could not be listed at the last look.
+    is_unlisted: bool,
     pause: Pause,
 }
 
@@ -163,7 +165,17 @@ impl Kept {
         self.unread = self.pause.next(!names.is_empty()).map(|pause| (names, Instant::now() + pause));
     }
 
-    /// The seconds until the requests that could not be read are read again.
+    /// Keeps the changed files `names` until the review folder, which could not be
+    /// listed now, can be, and returns the time until the next look.
+    fn hold_back(&mut self, mut names: Vec<String>) -> Duration {
+        names.extend(self.unread.take().into_iter().flat_map(|(unread, _)| unread));
+        let pause = self.pause.next(true).unwrap_or_default();
+        self.is_unlisted = true;
+        self.unread = Some((names, Instant::now() + pause));
+        pause
+    }
+
+    /// The seconds until what could not be read is read again.
     fn read_again(&self) -> Option<f64> {
         let (_, at) = self.unread.as_ref()?;
         Some(at.saturating_duration_since(Instant::now()).as_secs_f64())
@@ -214,11 +226,20 @@ struct FolderLook {
 
 impl FolderLook {
     /// The look that serves a check now. Takes the changes of the folder in, and
-    /// brings the waiting list up to date with them.
-    fn take(ground: &mut Ground<'_>) -> Rc<Self> {
+    /// brings the waiting list up to date with them. The error is the time until
+    /// the next look at a folder that cannot be listed now: until then all that is
+    /// known of the reviews stands.
+    fn take(ground: &mut Ground<'_>) -> Result<Rc<Self>, Duration> {
         let Memory { files, list, viewers, changed } = &mut *ground.memory;
         let kept = &mut viewers.kept;
         let mut names = mem::take(changed);
+        if names.is_empty()
+            && kept.is_unlisted
+            && let Some((_, at)) = &kept.unread
+            && let Some(left) = at.checked_duration_since(Instant::now()).filter(|left| !left.is_zero())
+        {
+            return Err(left);
+        }
         if let Some((unread, _)) = kept.unread.take_if(|(_, at)| *at <= Instant::now()) {
             names.extend(unread);
         }
@@ -228,6 +249,25 @@ impl FolderLook {
         }
         let is_new = !names.is_empty();
         let held = LOOK.take().filter(|look| !is_new && look.at.elapsed() < LOOK_LASTS);
+        let look = match held {
+            Some(look) => look,
+            None => {
+                let at = Instant::now();
+                let Ok(listing) = files.list_folder() else {
+                    return Err(kept.hold_back(names));
+                };
+                Rc::new(Self {
+                    at,
+                    listing,
+                    has_caught_up: Cell::default(),
+                    reviews: RefCell::default(),
+                    replies: RefCell::default(),
+                })
+            }
+        };
+        if mem::take(&mut kept.is_unlisted) {
+            kept.pause = Pause::default();
+        }
         if is_new {
             kept.unread.take().into_iter().for_each(|(unread, _)| names.extend(unread));
             files.forget(names.iter().map(String::as_str));
@@ -239,25 +279,17 @@ impl FolderLook {
         if !names.is_empty() {
             kept.is_behind = false;
             list.take_changes(files, names.iter().map(String::as_str));
-            let open = files.list_open().0;
+            let Ok((open, _)) = files.list_open() else {
+                return Err(kept.hold_back(names));
+            };
             let is_open = |id: &str| open.iter().any(|(held, _)| held == id);
             ground.project.sessions.retain(is_open);
             kept.pages.retain(|notes, _| notes.split_once(".notes.").is_some_and(|(id, _)| is_open(id)));
             let ends = open.iter().filter_map(|(_, ends)| *ends);
             kept.next_end = ends.filter(|&end| end > now).fold(f64::INFINITY, f64::min);
         }
-        let look = held.unwrap_or_else(|| {
-            let (at, listing) = (Instant::now(), files.list_folder());
-            Rc::new(Self {
-                at,
-                listing,
-                has_caught_up: Cell::default(),
-                reviews: RefCell::default(),
-                replies: RefCell::default(),
-            })
-        });
         LOOK.set(Some(Rc::clone(&look)));
-        look
+        Ok(look)
     }
 
     fn review(&self, id: &str) -> Rc<ReviewLook> {
@@ -492,7 +524,10 @@ impl Told {
 
 impl Check for Stream {
     fn check(&mut self, ground: &mut Ground<'_>) -> News {
-        let look = FolderLook::take(ground);
+        let look = match FolderLook::take(ground) {
+            Ok(look) => look,
+            Err(pause) => return News { again: Some(pause), ..News::default() },
+        };
         let Memory { files, viewers, .. } = &mut *ground.memory;
         let kept = viewers.kept.pages.entry(self.notes.clone()).or_default();
         let mut reader = files.read(&look.listing);
@@ -627,14 +662,15 @@ struct Bar {
 impl Bar {
     /// The news of the bar, and when to look again with none.
     fn find_news(&mut self, ground: &mut Ground<'_>) -> Result<String, Option<Duration>> {
-        let look = FolderLook::take(ground);
-        let Memory { files, list, viewers, .. } = &mut *ground.memory;
         let now = Instant::now();
+        let viewers = &mut ground.memory.viewers;
         viewers.hold_page(&self.page, &self.review, self.serial, now);
         if let Some(target) = viewers.beat(&self.page, &self.review, now) {
             let token = proof::review_token(&ground.project.secret, &self.review);
             return Ok(format!("{{\"move\": \"/r/{}/{token}?go={target}\"}}", self.review));
         }
+        let look = FolderLook::take(ground).map_err(Some)?;
+        let Memory { files, list, viewers, .. } = &mut *ground.memory;
         // The questions on the pages of an answered review change with no file of
         // the review folder.
         if self.seen.is_some() && !look.has_caught_up.replace(true) {
@@ -642,7 +678,9 @@ impl Bar {
             ground.wakes |=
                 if is_behind { list.take_changes(files, iter::once("")) } else { list.catch_up(files, true) };
         }
-        if let Some(news) = self.seen.and_then(|seen| list.format_news(seen, Some(&self.review))) {
+        if let Some(news) =
+            self.seen.filter(|_| list.version() > 0).and_then(|seen| list.format_news(seen, Some(&self.review)))
+        {
             return Ok(format!("{{\"move\": null, \"waiting\": {news}}}"));
         }
         let mut reader = files.read(&look.listing);
@@ -711,6 +749,8 @@ mod tests {
     use crate::project::{Shared, Table};
     use crate::routes::{Address, Run};
     use crate::session::Sessions;
+    #[cfg(windows)]
+    use crate::waiting::tests::hold_listing;
     use crate::waiting::tests::{ID, PAGE, make_vault, write as write_file};
 
     const NOTES: &str = r#"{"notes": [{"id": "n1", "messages": [{"author": "h", "at": "1", "text": "a"}],
@@ -1008,6 +1048,39 @@ mod tests {
         desk.check(&mut stream);
         let (text, ends, _) = desk.check(&mut bar);
         assert!(text.contains(other) && ends && desk.memory.list.count(Some(ID)) == 0, "{text}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_review_folder_that_cannot_be_listed_leaves_every_page_as_it_is() {
+        let mut desk = Desk::new("unlisted");
+        desk.put(".notes.0.json", NOTES);
+        let mut stream = desk.open(open_stream, "");
+        desk.check(&mut stream);
+        let mut first = desk.open(open_live, "page=abcdefgh&at=0");
+        let mark = desk.check(&mut first).0;
+        let mark = mark.split("\"changed\": \"").nth(1).and_then(|rest| rest.split('"').next()).unwrap().to_string();
+        let seen = desk.memory.list.version();
+        let mut bar = desk.open(open_live, &format!("page=abcdefgh&seen={seen}&at={mark}"));
+        assert_eq!(desk.check(&mut bar).0, "");
+        let folder = desk.memory.files.review_folder().to_path_buf();
+        let held = hold_listing(&folder);
+        desk.put(".notes.0.json", &NOTES.replace("\"1\"", "\"3\""));
+        desk.memory.changed.push("other.request.json".to_string());
+        assert_eq!(desk.check(&mut stream), (String::new(), false, Some(HELD_PAUSE)));
+        let (text, ends, again) = desk.check(&mut bar);
+        assert!(text.is_empty() && !ends && again.is_some_and(|again| again <= HELD_PAUSE));
+        let mut late = desk.open(open_stream, "");
+        assert!(!desk.check(&mut late).1, "a page that opens meanwhile waits");
+        std::thread::sleep(HELD_PAUSE);
+        assert_eq!(desk.check(&mut stream).2, Some(HELD_PAUSE * 2));
+        assert_eq!((desk.memory.viewers.kept.pages.len(), desk.project.sessions.count(ID)), (1, 1));
+        drop(held);
+        std::thread::sleep(HELD_PAUSE * 2);
+        assert_eq!(desk.hear(&mut stream), ["replies"]);
+        assert_eq!(desk.check(&mut bar).0, "");
+        assert_eq!(desk.memory.list.version(), seen);
+        assert_eq!(desk.hear(&mut late), EVERY_TYPE);
     }
 
     #[cfg(windows)]

@@ -35,7 +35,7 @@ use crate::server::Answer;
 use crate::session::Sessions;
 use crate::timers::Open;
 use crate::viewers::Viewers;
-use crate::waiting::Project;
+use crate::waiting::{OpenReviews, Project};
 use crate::waitlist::WaitingList;
 use crate::{proof, records};
 
@@ -1141,10 +1141,25 @@ impl Desk {
         if timer && matches!(is_taken_by_another(&self.project.vault, &self.project.table, PROOF_WAIT), Ok(true)) {
             return Done::Taken;
         }
-        let (reviews, last_aged) = Project::open(&self.project.vault).list_open();
+        let Some((reviews, last_aged)) = self.list_open() else {
+            return Done::Reading(Open::Unread);
+        };
         // A review whose request cannot be read is among them.
         self.project.sessions.retain(|id| reviews.iter().any(|(open, _)| open == id));
         Done::Reading(Open::of(&reviews, last_aged))
+    }
+
+    /// The reviews that are not over; None when the project folder is not there or
+    /// its reviews cannot be listed.
+    fn list_open(&self) -> Option<OpenReviews> {
+        let mut files = Project::open(&self.project.vault);
+        let found = files.list_open().ok()?;
+        if !found.0.is_empty() {
+            return Some(found);
+        }
+        // A folder that was away during the reading may be back.
+        fault::tick();
+        if self.project.vault.is_dir() { files.list_open().ok() } else { None }
     }
 }
 

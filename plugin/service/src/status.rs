@@ -754,7 +754,10 @@ pub fn open_at(args: &[OsString]) -> Option<Project> {
 /// each request file of the vault.
 pub fn print_statuses(args: &[OsString]) -> Option<io::Result<()>> {
     let mut project = open_at(args)?;
-    let listing = project.list_folder();
+    let listing = match project.list_folder() {
+        Ok(listing) => listing,
+        Err(error) => return Some(Err(error)),
+    };
     let mut reader = project.read(&listing);
     let entries: Vec<String> = listing.requests().map(|name| format_entry(&mut reader, name)).collect();
     Some(print(&format_list(&entries, |out, entry| out.push_str(entry))))
@@ -889,7 +892,7 @@ mod tests {
         let put = |suffix: &str, text: &str| write(&vault, &format!("tmp/review/{ID}.{suffix}"), text);
         let read = |now: f64| {
             let mut project = Project::open(&vault).at(now);
-            let listing = project.list_folder();
+            let listing = project.list_folder().unwrap();
             project.read(&listing).working_text(&format!("{ID}{REQUEST}"))
         };
         let now = parse_iso("2026-12-24T10:00:00Z").unwrap();

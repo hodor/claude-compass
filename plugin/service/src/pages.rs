@@ -91,7 +91,8 @@ fn send_page(call: &mut Call<'_>) -> Result<Served, Answer> {
     let Call { ground: Ground { project, memory, .. }, address, .. } = call;
     let files = &mut memory.files;
     files.forget(memory.changed.iter().map(String::as_str));
-    let listing = files.list_folder();
+    let unlisted = |_| Answer::refusal_with(503, "the review folder cannot be read now");
+    let listing = files.list_folder().map_err(unlisted)?;
     let mut reader = files.read(&listing);
     let (name, request, position) = find_page(&mut reader, address)?;
     let path = reader.locate(&request, position).ok_or_else(not_placed)?;
@@ -115,7 +116,7 @@ fn send_page(call: &mut Call<'_>) -> Result<Served, Answer> {
     let review = reader.review.to_path_buf();
     let notes = Notes::read(&review.join(beside(&name, &format!(".notes.{position}.json"))));
     // The wait for the notes is long enough for the other files to change.
-    let listing = if notes.waited { files.list_folder() } else { listing };
+    let listing = if notes.waited { files.list_folder().map_err(unlisted)? } else { listing };
     let mut reader = files.read(&listing).in_any_case();
     let has_ended = reader.has_ended(&name);
     let session = (!has_ended).then(|| {
