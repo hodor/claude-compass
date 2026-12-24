@@ -227,7 +227,8 @@ class Walk:
         """With `bare` False Compass writes to no mark without words, no page shows such
         a mark of its own to be judged at the end, and beside an older page, which knows a note by its card,
         its quote and its first message, each mark has a quote and no message is deleted:
-        `test_review_notes_faults.py` and `test_notes.js` hold cases left out. With `at_once` each note has its words from its first save."""
+        an older page can leave a second copy of a mark that has no words. With `at_once` each note
+        has its words from its first save."""
         self.host, self.rng, self.steps = host, random.Random(seed), steps
         self.bare, self.at_once = bare, at_once
         self.count, self.log, self.late = 0, [], []
@@ -509,19 +510,24 @@ class NotesOfOpenPages(unittest.TestCase):
             for seed in seeds:
                 with self.subTest(seed=seed):
                     (Path(folder) / str(seed)).mkdir()
-                    Walk(DirectHost(Path(folder) / str(seed)), seed, bare=False, **options).run(length)
+                    Walk(DirectHost(Path(folder) / str(seed)), seed, **options).run(length)
 
     def test_every_word_stays_in_its_own_note_whatever_the_pages_and_the_service_do(self):
         """Adversarial where: a save that comes twice, late or after a restart, or a
         second page that numbers its notes alike, moves, doubles or drops a word, a
         draft or an answer."""
-        self.walk(range(1, 31), 30)
+        self.walk(range(1, 31), 30, older=False)
+
+    def test_every_word_stays_in_its_own_note_beside_a_page_of_an_older_version(self):
+        """Adversarial where: a save that says nothing of the page it comes from is taken for
+        one of a named page, or its notes for those of another page."""
+        self.walk(range(31, 51), 30, older=True, bare=False)
 
     def test_the_words_of_a_page_the_file_no_longer_names_stay_in_its_own_notes(self):
         """Adversarial where: more pages were loaded than the file and the service
         remember, and a page still open is taken for one that never saved."""
         with mock.patch.object(reviewlib, "PAGES_KEPT", 2), mock.patch.object(reviewserve, "VIEWS_HELD", 2):
-            self.walk(range(101, 121), 30, pages=3, older=False, at_once=True,
+            self.walk(range(101, 121), 30, pages=3, older=False, bare=False, at_once=True,
                       steps=tuple(s for s in STEPS if s not in ("mark", "delete_message")))
 
 
