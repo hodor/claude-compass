@@ -78,6 +78,28 @@ pub enum Take {
     Hold,
 }
 
+/// A route of the main page.
+struct Route {
+    /// The parts of its address after the first `/`, None where any part stands;
+    /// the second is the token.
+    parts: &'static [Option<&'static str>],
+    /// Takes a request whose token is right, given the parts of its address.
+    take: fn(&mut Home, Token, &[&str], Instant) -> Take,
+}
+
+const ROUTES: &[Route] = &[
+    Route { parts: &[Some("home"), None, Some("list")], take: Home::take_list },
+    Route { parts: &[Some("home"), None, Some("events")], take: Home::take_events },
+    Route { parts: &[Some("go"), None, None, None], take: Home::take_go },
+];
+
+impl Route {
+    fn matches(&self, parts: &[&str]) -> bool {
+        let is_same = |(held, part): (&Option<&str>, &&str)| held.is_none_or(|held| held == *part);
+        self.parts.len() == parts.len() && self.parts.iter().zip(parts).all(is_same)
+    }
+}
+
 /// What the server is to do.
 pub enum Act {
     /// Sends the answer to each connection.
@@ -286,14 +308,15 @@ impl Home {
 
     /// Whether `path` is one of these routes.
     pub fn owns(path: &str) -> bool {
-        matches!(path.split('/').nth(1), Some("home" | "go"))
+        let first = path.split('/').nth(1);
+        first.is_some() && ROUTES.iter().any(|route| route.parts[0] == first)
     }
 
     /// Takes a request whose Host names this port when `is_local`. With `is_idle`,
     /// the process serves no project.
     pub fn take(&mut self, token: Token, request: &Request, is_local: bool, secret: &str, is_idle: bool) -> Take {
-        let parts: Vec<&str> = request.path.split('/').collect();
-        let given = parts.get(2).copied().unwrap_or_default();
+        let parts: Vec<&str> = request.path.split('/').skip(1).collect();
+        let given = parts.get(1).copied().unwrap_or_default();
         if !is_local || !proof::same(given.as_bytes(), proof::page_token(secret).as_bytes()) {
             return Take::Answer(refuse(403));
         }
@@ -304,33 +327,37 @@ impl Home {
         if is_idle {
             self.stays = self.stays.max(Some(now + self.times.release));
         }
-        match parts.as_slice() {
-            ["", "home", _, "list"] => {
-                self.asked.push((token, self.round + 1));
-                Take::Wait
-            }
-            ["", "home", _, "events"] => {
-                self.pages.insert(token, Page { round: self.round + 1, sent: 0 });
-                self.look_at = Some(now);
-                Take::Hold
-            }
-            ["", "go", _, key, name] => {
-                self.changed |= self.list.refresh();
-                let (Some(id), Some(entry)) = (read_review_id(name), self.list.find(key)) else {
-                    return Take::Answer(refuse(404));
-                };
-                let vault = entry.folder.join(".compass");
-                if lock(&self.desk).work.iter().any(|work| work.late && work.vault == vault) {
-                    return Take::Answer(Answer { headers: HEADERS.into(), ..Answer::unreachable() });
-                }
-                let task = Task::Open { token, folder: entry.folder.clone(), id };
-                self.clicks.insert(token, None);
-                lock(&self.desk).tasks.push_front(task);
-                self.staff(THREADS);
-                Take::Wait
-            }
-            _ => Take::Answer(refuse(404)),
+        match ROUTES.iter().find(|route| route.matches(&parts)) {
+            Some(route) => (route.take)(self, token, &parts, now),
+            None => Take::Answer(refuse(404)),
         }
+    }
+
+    fn take_list(&mut self, token: Token, _: &[&str], _: Instant) -> Take {
+        self.asked.push((token, self.round + 1));
+        Take::Wait
+    }
+
+    fn take_events(&mut self, token: Token, _: &[&str], now: Instant) -> Take {
+        self.pages.insert(token, Page { round: self.round + 1, sent: 0 });
+        self.look_at = Some(now);
+        Take::Hold
+    }
+
+    fn take_go(&mut self, token: Token, parts: &[&str], _: Instant) -> Take {
+        self.changed |= self.list.refresh();
+        let (Some(id), Some(entry)) = (read_review_id(parts[3]), self.list.find(parts[2])) else {
+            return Take::Answer(refuse(404));
+        };
+        let vault = entry.folder.join(".compass");
+        if lock(&self.desk).work.iter().any(|work| work.late && work.vault == vault) {
+            return Take::Answer(Answer { headers: HEADERS.into(), ..Answer::unreachable() });
+        }
+        let task = Task::Open { token, folder: entry.folder.clone(), id };
+        self.clicks.insert(token, None);
+        lock(&self.desk).tasks.push_front(task);
+        self.staff(THREADS);
+        Take::Wait
     }
 
     /// The connection of `token` is closed.
