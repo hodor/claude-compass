@@ -1135,7 +1135,7 @@ impl<'a> Reader<'a> {
 
     /// Whether a request with a later stamp lists one of the documents at
     /// `positions`. A page to read is later only for a page to read.
-    fn listed_later(&mut self, name: &str, request: &Request, positions: &[usize]) -> bool {
+    pub fn listed_later(&mut self, name: &str, request: &Request, positions: &[usize]) -> bool {
         let keys = self.keys(request);
         let stamp = stamp_of(name);
         let later = self.later_index(&stamp);

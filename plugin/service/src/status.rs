@@ -213,7 +213,7 @@ fn read_seconds(value: Option<&Value>) -> Option<f64> {
 }
 
 /// The time an ISO text names, one with no zone read as UTC.
-fn read_moment(value: Option<&Value>) -> Option<f64> {
+pub fn read_moment(value: Option<&Value>) -> Option<f64> {
     let text = value?.as_str()?;
     let text = text.strip_suffix('Z').map_or(Cow::Borrowed(text), |start| Cow::Owned(format!("{start}+00:00")));
     // `parse_iso` lets one character stand between the clock and the zone.

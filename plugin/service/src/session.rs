@@ -49,7 +49,7 @@ pub fn is_true(value: &Value) -> bool {
 }
 
 /// What makes two messages one: the author and the time, else the whole.
-fn message_key(message: &Value) -> Mark {
+pub fn message_key(message: &Value) -> Mark {
     let part = |name| message.get(name).filter(|value| is_true(value));
     match (part("author"), part("at")) {
         (Some(author), Some(at)) => {
