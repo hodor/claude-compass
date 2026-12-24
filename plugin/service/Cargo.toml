@@ -26,7 +26,7 @@ windows-sys = { version = "0.61", features = [
 
 [target.'cfg(not(windows))'.dependencies]
 libc = "0.2"
-notify = { version = "8", default-features = false, features = ["macos_kqueue"] }
+notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
 
 [profile.release]
 opt-level = "z"

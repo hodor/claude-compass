@@ -1,6 +1,9 @@
-//! Folder watches that report changed file names to the server loop, waking it
-//! through a `mio::Waker`. No thread here wakes unless the system has news.
-//! `Folders` keeps the folders that pages hold watched.
+//! Folder watches that report changed file names to the loop that holds them,
+//! waking it through a `mio::Waker`. No thread here wakes unless the system has
+//! news. `Folders` keeps the folders that pages hold watched.
+//!
+//! A watch reports the files of its folder and not those of subfolders. It is
+//! `ReadDirectoryChangesW` on Windows, inotify on Linux and FSEvents on macOS.
 
 use std::collections::HashMap;
 use std::io;
@@ -15,8 +18,9 @@ use crate::fault::{self, Context};
 /// How long after a watched folder is lost it is watched again, as
 /// `REWATCH_SECONDS` of `reviewserve.py`.
 const REWATCH: Duration = Duration::from_secs(1);
-/// The longest the caller waits to hear that a watch is in place, so that a
-/// folder that does not answer holds it up no longer.
+/// The longest the caller of `Folders` waits to hear that a watch is in place,
+/// unless it says otherwise, so that a folder that does not answer holds it up
+/// no longer.
 const ADD_WAIT: Duration = Duration::from_millis(100);
 
 struct Folder {
@@ -37,11 +41,32 @@ pub struct Folders {
     watcher: Option<Watcher>,
     held: HashMap<PathBuf, Folder>,
     last_index: usize,
+    add_wait: Duration,
+}
+
+/// What `Folders` tells of a folder it holds.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Told {
+    /// A file changed; an empty name says that any file may have changed.
+    Changed(String),
+    /// The watch is over: the folder was removed or cannot be read.
+    Lost,
+    /// The folder is watched, after a loss or after a watch that failed. A
+    /// folder that does not answer in time is told watched, and told lost if
+    /// its watch then fails.
+    Watched,
 }
 
 impl Folders {
     pub fn new(waker: Arc<Waker>) -> Self {
-        Self { waker, watcher: None, held: HashMap::new(), last_index: 0 }
+        Self { waker, watcher: None, held: HashMap::new(), last_index: 0, add_wait: ADD_WAIT }
+    }
+
+    /// The same folders, for a caller that waits up to `wait` for a watch to be
+    /// in place.
+    pub fn waiting_up_to(mut self, wait: Duration) -> Self {
+        self.add_wait = wait;
+        self
     }
 
     pub fn hold(&mut self, path: &Path) {
@@ -49,7 +74,7 @@ impl Folders {
             folder.holders += 1;
             return;
         }
-        let (index, watched) = self.watch(path, Instant::now() + ADD_WAIT);
+        let (index, watched) = self.watch(path, Instant::now() + self.add_wait);
         // A folder that is not there yet is expected, and tried again.
         if let Err(error) = &watched
             && error.kind() != io::ErrorKind::NotFound
@@ -99,24 +124,32 @@ impl Folders {
         (index, watcher.and_then(|watcher| self.watcher.insert(watcher).add_by(index, path, by)))
     }
 
-    /// Takes what the watches report: a lost folder is let go and tried again.
-    pub fn take_changes(&mut self) {
+    /// Takes what the watches report and tells it: a lost folder is let go and
+    /// tried again.
+    pub fn take_changes(&mut self, mut tell: impl FnMut(&Path, Told)) {
         let Some(watcher) = &mut self.watcher else {
             return;
         };
         while let Some((index, change)) = watcher.next_change() {
-            if matches!(change, Change::File(_)) {
+            let Some((path, folder)) = self.held.iter_mut().find(|(_, folder)| folder.index == index) else {
                 continue;
-            }
-            if let Some(folder) = self.held.values_mut().find(|folder| folder.index == index) {
-                watcher.remove(index);
-                folder.retry_at = Some(Instant::now() + REWATCH);
+            };
+            match change {
+                Change::File(name) => tell(path, Told::Changed(name)),
+                Change::Lost => {
+                    watcher.remove(index);
+                    if folder.retry_at.is_none() {
+                        tell(path, Told::Lost);
+                    }
+                    folder.retry_at = Some(Instant::now() + REWATCH);
+                }
             }
         }
     }
 
-    /// Tries the folders whose time to be watched again has come.
-    pub fn retry(&mut self, now: Instant) {
+    /// Tries the folders whose time to be watched again has come, and tells
+    /// which of them are watched.
+    pub fn retry(&mut self, now: Instant, mut tell: impl FnMut(&Path, Told)) {
         let due: Vec<PathBuf> = self
             .held
             .iter()
@@ -124,12 +157,15 @@ impl Folders {
             .map(|(path, _)| path.clone())
             .collect();
         // The folders tried together share one wait.
-        let by = Instant::now() + ADD_WAIT;
+        let by = Instant::now() + self.add_wait;
         for path in due {
             let (index, watched) = self.watch(&path, by);
             if let Some(folder) = self.held.get_mut(&path) {
                 folder.index = index;
                 folder.retry_at = watched.is_err().then(|| now + REWATCH);
+                if watched.is_ok() {
+                    tell(&path, Told::Watched);
+                }
             }
         }
     }
@@ -141,9 +177,9 @@ impl Folders {
 
 /// What a watch reports about its folder.
 pub enum Change {
-    /// A file changed; an empty name says the system dropped records and any
+    /// A file changed; an empty name says that changes may be missing and any
     /// file may have changed.
-    File(#[cfg_attr(not(test), allow(dead_code))] String),
+    File(String),
     /// The watch is over: the folder was removed or cannot be read.
     Lost,
 }
@@ -526,85 +562,260 @@ mod windows {
     }
 }
 
-/// The system's native watcher through the `notify` crate.
+/// inotify on Linux and FSEvents on macOS, through the `notify` crate. A folder
+/// is watched by its resolved path, which is the path the system's events name,
+/// so a folder held by two paths has one system watch.
 #[cfg(not(windows))]
 mod portable {
     use std::collections::HashMap;
     use std::io;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
-    use std::sync::{Arc, Mutex, PoisonError};
-    use std::thread;
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+    use std::thread::{self, JoinHandle};
     use std::time::Instant;
 
     use mio::Waker;
 
-    #[cfg(test)]
-    use super::ADD_WAIT;
-    use super::{Change, Context, fault};
-    use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
+    use super::{ADD_WAIT, Change, Context, fault};
+    use notify::event::ModifyKind;
+    use notify::{EventHandler, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 
-    type Known = Arc<Mutex<HashMap<PathBuf, usize>>>;
+    /// The indexes of the watches of each watched folder, by its resolved path.
+    type Known = Arc<Mutex<HashMap<PathBuf, Vec<usize>>>>;
+
+    fn lock(known: &Known) -> MutexGuard<'_, HashMap<PathBuf, Vec<usize>>> {
+        known.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
     enum Command {
         Add { index: usize, folder: PathBuf, reply: SyncSender<io::Result<()>> },
-        Remove { folder: PathBuf },
+        Remove { index: usize, done: SyncSender<()> },
     }
 
-    /// The system's watcher, held by a thread of its own, which alone waits on
-    /// a folder that does not answer.
+    /// What the system watcher's events go to. It is owned by the system
+    /// watcher, so it is dropped when that watcher ends, on Linux also when the
+    /// watcher's thread ends.
+    struct Teller {
+        known: Known,
+        changes: Sender<(usize, Change)>,
+        waker: Arc<Waker>,
+        gone: Arc<AtomicBool>,
+    }
+
+    impl Teller {
+        fn tell(&self, event: &notify::Event) {
+            if event.need_rescan() {
+                // The system dropped records: any watched folder may have changed.
+                tell_any_file(&self.known, &self.changes, None);
+            }
+            let mut known = lock(&self.known);
+            let renamed = matches!(event.kind, EventKind::Modify(ModifyKind::Name(_)));
+            for path in &event.paths {
+                // The folder itself was removed or renamed, and the folders
+                // under it went with it.
+                if known.contains_key(path) && (event.kind.is_remove() || renamed || !path.is_dir()) {
+                    known.retain(|folder, indexes| {
+                        let gone = folder.starts_with(path);
+                        if gone {
+                            for &index in indexes.iter() {
+                                let _ = self.changes.send((index, Change::Lost));
+                            }
+                        }
+                        !gone
+                    });
+                }
+                let indexes = path.parent().and_then(|folder| known.get(folder));
+                if let (Some(indexes), Some(name)) = (indexes, path.file_name()) {
+                    let name = name.to_string_lossy();
+                    fault::inject::at_change(&name);
+                    for &index in indexes {
+                        let _ = self.changes.send((index, Change::File(name.clone().into_owned())));
+                    }
+                }
+            }
+        }
+    }
+
+    impl EventHandler for Teller {
+        fn handle_event(&mut self, event: notify::Result<notify::Event>) {
+            let Ok(event) = event else { return };
+            if matches!(event.kind, EventKind::Access(_)) {
+                return;
+            }
+            if fault::guard(Context::Service, || self.tell(&event)).is_none() {
+                // The event is half told: any watched folder may have changed.
+                tell_any_file(&self.known, &self.changes, None);
+            }
+            let _ = self.waker.wake();
+        }
+    }
+
+    impl Drop for Teller {
+        /// Nothing is watched any more, so each folder still watched is lost.
+        fn drop(&mut self) {
+            self.gone.store(true, Ordering::Release);
+            for index in lock(&self.known).drain().flat_map(|(_, indexes)| indexes) {
+                let _ = self.changes.send((index, Change::Lost));
+            }
+            let _ = self.waker.wake();
+        }
+    }
+
+    /// Says of each watch but `except` that any file of its folder may have
+    /// changed.
+    fn tell_any_file(known: &Known, changes: &Sender<(usize, Change)>, except: Option<usize>) {
+        for &index in lock(known).values().flatten().filter(|&&index| Some(index) != except) {
+            let _ = changes.send((index, Change::File(String::new())));
+        }
+    }
+
+    /// The system's watcher and the watches asked of it, held by the watch
+    /// thread, which alone waits on a folder that does not answer.
+    struct System {
+        inner: RecommendedWatcher,
+        known: Known,
+        /// The resolved folder of each watch that was put in place and not
+        /// removed.
+        placed: HashMap<usize, PathBuf>,
+        changes: Sender<(usize, Change)>,
+        waker: Arc<Waker>,
+        /// Set when the system's watcher does not run any more.
+        stopped: bool,
+    }
+
+    impl System {
+        fn add(&mut self, index: usize, folder: &Path) -> io::Result<()> {
+            let folder = folder.canonicalize()?;
+            if !folder.is_dir() {
+                return Err(io::Error::new(io::ErrorKind::NotADirectory, "not a folder"));
+            }
+            {
+                let mut known = lock(&self.known);
+                if let Some(indexes) = known.get_mut(&folder) {
+                    indexes.push(index);
+                    self.placed.insert(index, folder);
+                    return Ok(());
+                }
+                // The folder is known before the watch starts, so no event is dropped.
+                known.insert(folder.clone(), vec![index]);
+            }
+            // A system watch left from a lost folder of this path ends first.
+            if self.placed.values().any(|held| *held == folder) {
+                self.unwatch(&folder);
+            }
+            match self.inner.watch(&folder, RecursiveMode::NonRecursive) {
+                Ok(()) => {
+                    self.tell_restart(Some(index));
+                    self.placed.insert(index, folder);
+                    Ok(())
+                }
+                Err(error) => {
+                    lock(&self.known).remove(&folder);
+                    self.unwatch(&folder);
+                    self.tell_restart(None);
+                    Err(io::Error::other(error))
+                }
+            }
+        }
+
+        fn remove(&mut self, index: usize) {
+            let Some(folder) = self.placed.remove(&index) else {
+                return;
+            };
+            {
+                let mut known = lock(&self.known);
+                if let Some(indexes) = known.get_mut(&folder) {
+                    indexes.retain(|&held| held != index);
+                    if !indexes.is_empty() {
+                        return;
+                    }
+                    known.remove(&folder);
+                } else if self.placed.values().any(|held| *held == folder) {
+                    return;
+                }
+            }
+            self.unwatch(&folder);
+            self.tell_restart(None);
+        }
+
+        /// Ends the system watch of `folder`. A failure other than a watch that
+        /// is not there says that the system's watcher does not run any more.
+        fn unwatch(&mut self, folder: &Path) {
+            if let Err(error) = self.inner.unwatch(folder)
+                && !matches!(error.kind, notify::ErrorKind::WatchNotFound)
+            {
+                fault::report(&format!("unwatch {}: {error}", folder.display()));
+                self.stopped = true;
+            }
+        }
+
+        /// On macOS, says of each watch but `except` that any file may have
+        /// changed: FSEvents covers all the folders with one stream, which
+        /// starts anew when a folder joins or leaves it, and what changes in
+        /// between is not told.
+        fn tell_restart(&self, except: Option<usize>) {
+            if cfg!(target_os = "macos") {
+                tell_any_file(&self.known, &self.changes, except);
+                let _ = self.waker.wake();
+            }
+        }
+
+        /// Does `commands` in their order until the watcher is dropped or the
+        /// system's watcher stops running.
+        fn serve(&mut self, commands: &Receiver<Command>) {
+            for command in commands {
+                match command {
+                    Command::Add { index, folder, reply } => {
+                        let watched = self.add(index, &folder);
+                        let failed = watched.is_err();
+                        if reply.send(watched).is_err() && failed {
+                            let _ = self.changes.send((index, Change::Lost));
+                            let _ = self.waker.wake();
+                        }
+                    }
+                    Command::Remove { index, done } => {
+                        self.remove(index);
+                        let _ = done.send(());
+                    }
+                }
+                if self.stopped {
+                    return;
+                }
+            }
+        }
+    }
+
     pub struct Watcher {
         commands: Sender<Command>,
-        folders: Known,
         changes: Receiver<(usize, Change)>,
+        thread: JoinHandle<()>,
+        /// Set when the system's watcher has ended.
+        gone: Arc<AtomicBool>,
     }
 
     impl Watcher {
         pub fn new(waker: Arc<Waker>) -> io::Result<Self> {
-            let folders = Known::default();
+            let known = Known::default();
+            let gone = Arc::new(AtomicBool::new(false));
             let (queue, changes) = channel();
             let (commands, command_queue) = channel();
-            let (known, told, woken) = (Arc::clone(&folders), queue.clone(), Arc::clone(&waker));
-            let inner = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
-                let Ok(event) = result else { return };
-                if matches!(event.kind, EventKind::Access(_)) {
-                    return;
-                }
-                let done = fault::guard(Context::Service, || {
-                    let known = known.lock().unwrap_or_else(PoisonError::into_inner);
-                    if event.need_rescan() {
-                        // The system dropped records: any watched folder may have changed.
-                        for &index in known.values() {
-                            let _ = told.send((index, Change::File(String::new())));
-                        }
-                    }
-                    for path in &event.paths {
-                        if let (true, Some(&index)) = (event.kind.is_remove(), known.get(path)) {
-                            let _ = told.send((index, Change::Lost));
-                            continue;
-                        }
-                        let index = path.parent().and_then(|folder| known.get(folder));
-                        if let (Some(&index), Some(name)) = (index, path.file_name()) {
-                            let name = name.to_string_lossy().into_owned();
-                            fault::inject::at_change(&name);
-                            let _ = told.send((index, Change::File(name)));
-                        }
-                    }
-                });
-                if done.is_none() {
-                    // The event is half told: any watched folder may have changed.
-                    for &index in known.lock().unwrap_or_else(PoisonError::into_inner).values() {
-                        let _ = told.send((index, Change::File(String::new())));
-                    }
-                }
-                let _ = woken.wake();
-            })
-            .map_err(io::Error::other)?;
-            let known = Arc::clone(&folders);
-            thread::Builder::new()
-                .name("watch".into())
-                .spawn(move || serve(inner, command_queue, known, queue, waker))?;
-            Ok(Self { commands, folders, changes })
+            let teller = Teller {
+                known: Arc::clone(&known),
+                changes: queue.clone(),
+                waker: Arc::clone(&waker),
+                gone: Arc::clone(&gone),
+            };
+            let inner = notify::recommended_watcher(teller).map_err(io::Error::other)?;
+            let placed = HashMap::new();
+            let mut system = System { inner, known, placed, changes: queue, waker, stopped: false };
+            // Whatever ends the thread drops the system's watcher, and with it
+            // the `Teller`, which reports the folders lost.
+            let thread = thread::Builder::new().name("watch".into()).spawn(move || {
+                fault::guard(Context::Service, || system.serve(&command_queue));
+            })?;
+            Ok(Self { commands, changes, thread, gone })
         }
 
         /// Watches `folder`, and waits until `by` at most for the watch to be in
@@ -613,8 +824,6 @@ mod portable {
         /// fails.
         pub fn add_by(&mut self, index: usize, folder: &Path, by: Instant) -> io::Result<()> {
             let gone = || io::Error::other("the watch thread is gone");
-            // The folder is known before the watch starts, so no event is dropped.
-            self.folders.lock().unwrap_or_else(PoisonError::into_inner).insert(folder.to_path_buf(), index);
             // The thread's send succeeds only while this call waits for it.
             let (reply, answer) = sync_channel(0);
             self.commands.send(Command::Add { index, folder: folder.to_path_buf(), reply }).map_err(|_| gone())?;
@@ -630,13 +839,12 @@ mod portable {
             self.add_by(index, folder, Instant::now() + ADD_WAIT)
         }
 
+        /// Stops the watch of `index`, and waits up to `ADD_WAIT` for it to
+        /// have ended, so that a change made next to another folder is told.
         pub fn remove(&mut self, index: usize) {
-            let mut known = self.folders.lock().unwrap_or_else(PoisonError::into_inner);
-            let folder = known.iter().find(|(_, held)| **held == index).map(|(folder, _)| folder.clone());
-            if let Some(folder) = folder {
-                known.remove(&folder);
-                drop(known);
-                let _ = self.commands.send(Command::Remove { folder });
+            let (done, ended) = sync_channel(1);
+            if self.commands.send(Command::Remove { index, done }).is_ok() {
+                let _ = ended.recv_timeout(ADD_WAIT);
             }
         }
 
@@ -644,40 +852,10 @@ mod portable {
             self.changes.try_recv().ok()
         }
 
-        /// The system's watcher gives no sign that its thread has ended.
+        /// Whether the watch thread or the system's watcher has ended, so
+        /// nothing is watched any more.
         pub fn is_gone(&self) -> bool {
-            false
-        }
-    }
-
-    /// Does `commands` in their order until the watcher is dropped.
-    fn serve(
-        mut inner: RecommendedWatcher,
-        commands: Receiver<Command>,
-        known: Known,
-        changes: Sender<(usize, Change)>,
-        waker: Arc<Waker>,
-    ) {
-        for command in commands {
-            match command {
-                Command::Add { index, folder, reply } => {
-                    let watched = inner.watch(&folder, RecursiveMode::NonRecursive).map_err(io::Error::other);
-                    let failed = watched.is_err();
-                    if failed {
-                        let mut known = known.lock().unwrap_or_else(PoisonError::into_inner);
-                        if known.get(&folder) == Some(&index) {
-                            known.remove(&folder);
-                        }
-                    }
-                    if reply.send(watched).is_err() && failed {
-                        let _ = changes.send((index, Change::Lost));
-                        let _ = waker.wake();
-                    }
-                }
-                Command::Remove { folder } => {
-                    let _ = inner.unwatch(&folder);
-                }
-            }
+            self.gone.load(Ordering::Acquire) || self.thread.is_finished()
         }
     }
 }
@@ -822,7 +1000,7 @@ mod tests {
 
         // The next need replaces the watcher, before any loss was taken from it.
         folders.hold(&second);
-        folders.retry(Instant::now());
+        folders.retry(Instant::now(), |_, _| {});
         assert!(!folders.watcher.as_ref().unwrap().is_gone(), "the dead watcher is kept");
         assert_eq!(folders.next_retry(), None, "a folder is left unwatched");
         write(&first, "again.json");
