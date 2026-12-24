@@ -170,7 +170,7 @@ const setClock = (work, ms) => timers.push({ work, ms });
 const stopClock = (number) => { timers[number - 1].stopped = true; };
 """
 STREAMS = CLOCK + PAGE_IN_BAR.replace(
-    "EventSource, fetch: options.fetch,",
+    "EventSource, fetch: options.fetch, ...barClock,",
     "EventSource, fetch: options.fetch, setTimeout: setClock, clearTimeout: stopClock,") + r"""
 (async () => {
   const page = pageInBar({ host: process.env.HOST_SCRIPT, relay: process.env.RELAY_SCRIPT, state: { finished: false },

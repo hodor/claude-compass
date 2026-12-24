@@ -609,7 +609,7 @@ def test_the_bar_opens_the_stream_of_a_page_again_once_the_service_refused_it(re
     browser, and a second stream beside it would be one too many."""
     import reviewserve
 
-    harness = RELAY_HARNESS.replace("EventSource, fetch: options.fetch,",
+    harness = RELAY_HARNESS.replace("EventSource, fetch: options.fetch, ...barClock,",
                                     "EventSource, fetch: options.fetch, clearTimeout() {}, "
                                     "setTimeout(work) { options.barTimers.push(work); return options.barTimers.length; },")
     assert "options.barTimers" in harness, "the bar's context was not given a clock"
