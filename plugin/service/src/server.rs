@@ -195,6 +195,7 @@ struct Connection {
     input: Vec<u8>,
     output: Vec<u8>,
     sent: usize,
+    /// The connection closes once `output` is sent and nothing is waited for.
     close_after: bool,
     /// The request was refused unread: the rest of it is read and dropped, so
     /// that closing does not reset the connection before the answer arrives.
@@ -803,7 +804,6 @@ impl Server {
             return;
         };
         let port = connection.port;
-        connection.close_after = !request.keep_alive;
         connection.due.get_or_insert_with(|| Instant::now() + REQUEST_WAIT);
         let checked =
             self.guarded(port, |server| server.check(port, &request)).unwrap_or_else(|| Err(Answer::refusal(500)));
@@ -823,6 +823,7 @@ impl Server {
                 let answer = self.dress(port, answer);
                 if let Some(connection) = self.connections.get_mut(&token) {
                     connection.due = None;
+                    connection.close_after = !request.keep_alive;
                     connection.write_answer(&answer, is_head, request.keep_alive);
                 }
             }
@@ -874,6 +875,8 @@ impl Server {
             request.body = mem::replace(&mut connection.input, behind);
         }
         connection.due = None;
+        // The connection closes once the answer is sent, which a thread may make.
+        connection.close_after = !request.keep_alive;
         self.handle(token, request, target);
     }
 
