@@ -367,7 +367,7 @@ class ReplyTests(PublicPathFixture):
             "unknown flag": (["--comand", "sync", "oops"], 1, None),
             "wrong switch word": (["--developer", "maybe"], 1, None),
             "switch with no terminal": (["--developer", "on"], 1, None),
-            "no vault": ([self.MESSAGE], 1, empty),
+            "no vault": ([self.MESSAGE], 0, empty),
         }
         for name, (args, expected, folder) in rows.items():
             with self.subTest(name):
