@@ -89,7 +89,7 @@ impl Caller {
 /// Whether a process with the id `pid` runs; one that may not be asked about
 /// counts as running.
 #[cfg(windows)]
-fn is_running(pid: u32) -> bool {
+pub fn is_running(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError, STILL_ACTIVE};
     use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
@@ -107,7 +107,7 @@ fn is_running(pid: u32) -> bool {
 }
 
 #[cfg(not(windows))]
-fn is_running(pid: u32) -> bool {
+pub fn is_running(pid: u32) -> bool {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return false;
     };

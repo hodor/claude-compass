@@ -7,7 +7,7 @@ use std::{fs, io};
 
 use crate::pyvalue::{self, Form};
 use crate::waiting::Project;
-use crate::{print, status};
+use crate::{print, status, waitlist};
 
 /// Runs a command with its arguments, None when they are not those it takes.
 type Run = fn(&[OsString]) -> Option<io::Result<()>>;
@@ -18,6 +18,7 @@ pub const COMMANDS: &[(&str, &str, Run)] = &[
     ("open", "<vault>", print_open),
     ("json", "<file>", print_json),
     ("status", "<vault> --now <seconds>", status::print_statuses),
+    ("waitlist", "<vault> --now <seconds>", waitlist::answer_commands),
 ];
 
 /// Runs the command `args` names, None when there is none or its arguments are

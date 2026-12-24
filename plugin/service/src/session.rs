@@ -37,7 +37,7 @@ fn dump(value: Option<&Value>, form: Form) -> String {
 }
 
 /// Whether Python takes `value` for true.
-fn is_true(value: &Value) -> bool {
+pub fn is_true(value: &Value) -> bool {
     match value {
         Value::Null => false,
         Value::Bool(value) => *value,
