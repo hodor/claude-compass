@@ -14,6 +14,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -37,6 +38,19 @@ pub struct Meta {
     size: u64,
 }
 
+/// The longest step in which a file system counts time: a file changed twice
+/// within one keeps its time.
+const STEP: f64 = 2.0;
+
+/// Whether `error` says that nothing is there to read. A share that does not
+/// answer, whose errors Rust gives the same kind, is no such case.
+pub fn is_absence(error: &io::Error) -> bool {
+    /// `ERROR_BAD_NETPATH` and `ERROR_BAD_NET_NAME`.
+    const SILENT: [i32; 2] = [53, 67];
+    matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
+        && !(cfg!(windows) && error.raw_os_error().is_some_and(|code| SILENT.contains(&code)))
+}
+
 impl Meta {
     fn of(metadata: &fs::Metadata) -> Self {
         let mtime_ns = metadata.modified().map_or(0, |at| match at.duration_since(UNIX_EPOCH) {
@@ -48,8 +62,65 @@ impl Meta {
 
     /// Of what `path` names, None when nothing opens there.
     pub fn look(path: &Path) -> Option<Self> {
+        Self::find(path).ok().flatten()
+    }
+
+    /// Of what `path` names, None when nothing is there. The error is of a path
+    /// that cannot be looked at now.
+    pub fn find(path: &Path) -> io::Result<Option<Self>> {
         fault::tick();
-        fs::metadata(path).ok().map(|metadata| Self::of(&metadata))
+        #[cfg(windows)]
+        if let Some(found) = Self::query(path) {
+            return Ok(found);
+        }
+        match fs::metadata(path) {
+            Err(error) if is_absence(&error) => Ok(None),
+            found => found.map(|metadata| Some(Self::of(&metadata))),
+        }
+    }
+
+    /// `find` by the one call that opens no handle, a fraction of the cost. It
+    /// reads the record of the file itself, which is up to date where an entry of
+    /// a folder listing is not: after a write through another hard link, or by a
+    /// program that still has the file open. None where it does not tell: for a
+    /// link, a long path, and an error.
+    #[cfg(windows)]
+    fn query(path: &Path) -> Option<Option<Self>> {
+        use std::os::windows::ffi::OsStrExt;
+
+        use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, GetLastError};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, GetFileAttributesExW, GetFileExInfoStandard, WIN32_FILE_ATTRIBUTE_DATA,
+        };
+
+        /// From 1601, where Windows counts from, to 1970, in steps of 100 ns.
+        const EPOCH: i128 = 116_444_736_000_000_000;
+        /// The path length that every call of Windows takes.
+        const SHORT: usize = 240;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        if wide.len() > SHORT || wide[..wide.len() - 1].contains(&0) || !path.is_absolute() {
+            return None;
+        }
+        let mut data = WIN32_FILE_ATTRIBUTE_DATA::default();
+        // SAFETY: `wide` ends in NUL, and `data` is the structure that `GetFileExInfoStandard` fills.
+        if unsafe { GetFileAttributesExW(wide.as_ptr(), GetFileExInfoStandard, (&raw mut data).cast()) } == 0 {
+            // SAFETY: takes no pointer.
+            let error = unsafe { GetLastError() };
+            return matches!(error, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND).then_some(None);
+        }
+        if data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return None;
+        }
+        let join = |high: u32, low: u32| (u64::from(high) << 32) | u64::from(low);
+        let written = join(data.ftLastWriteTime.dwHighDateTime, data.ftLastWriteTime.dwLowDateTime);
+        let mtime_ns = (i128::from(written) - EPOCH) * 100;
+        Some(Some(Self { mtime_ns, size: join(data.nFileSizeHigh, data.nFileSizeLow) }))
+    }
+
+    /// Whether every later change gives the file another time.
+    pub fn is_settled(self) -> bool {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |since| since.as_secs_f64());
+        (now - self.seconds()).abs() > STEP
     }
 
     /// The time, in seconds since the epoch.
@@ -84,25 +155,34 @@ struct Entry {
 
 /// The review folder as one listing: each name with its size and time, in the
 /// order of the folded names.
+#[derive(Default)]
 struct Listing(Vec<Entry>);
 
 impl Listing {
-    fn read(folder: &Path) -> Option<Self> {
+    /// The listing of `folder`, empty for one that is not there. The error is of
+    /// a folder that is there and cannot be listed now, whose files are unknown.
+    fn read(folder: &Path) -> io::Result<Self> {
         fault::tick();
-        let mut entries: Vec<Entry> = fs::read_dir(folder)
-            .ok()?
-            .filter_map(Result::ok)
-            .filter_map(|entry| {
-                fault::tick();
-                let name = from_os(&entry.file_name());
-                // A link has the size and time of the file it names, as `stat` gives them.
-                let linked = entry.file_type().is_ok_and(|kind| kind.is_symlink());
-                let metadata = if linked { fs::metadata(entry.path()) } else { entry.metadata() };
-                Some(Entry { fold: fold(&name).into_owned(), meta: metadata.ok().map(|m| Meta::of(&m)), name })
-            })
-            .collect();
+        let found = match fs::read_dir(folder) {
+            Err(error) if is_absence(&error) => return Ok(Self::default()),
+            found => found?,
+        };
+        let mut entries = Vec::new();
+        for entry in found {
+            let entry = entry?;
+            fault::tick();
+            let name = from_os(&entry.file_name());
+            // A link has the size and time of the file it names, as `stat` gives them.
+            let linked = entry.file_type().is_ok_and(|kind| kind.is_symlink());
+            let metadata = if linked { fs::metadata(entry.path()) } else { entry.metadata() };
+            let meta = match metadata {
+                Err(error) if !linked && !is_absence(&error) => return Err(error),
+                metadata => metadata.ok().map(|metadata| Meta::of(&metadata)),
+            };
+            entries.push(Entry { fold: fold(&name).into_owned(), meta, name });
+        }
         entries.sort_unstable_by(|a, b| (&a.fold, &a.name).cmp(&(&b.fold, &b.name)));
-        Some(Self(entries))
+        Ok(Self(entries))
     }
 
     /// The entries from the first whose folded name is `fold` or after it.
@@ -250,13 +330,16 @@ fn split_extension(name: &str) -> (&str, &str) {
 }
 
 /// The parsed object at `path`, or None when absent or not a whole JSON object.
-fn read_object(path: &Path) -> Option<Value> {
+/// An error for a file that is there and cannot be read now.
+fn read_object(path: &Path) -> io::Result<Option<Value>> {
     fault::tick();
     fault::inject::at_read(path);
-    let bytes = fs::read(path).ok()?;
-    let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
-    let value = pyvalue::loads(std::str::from_utf8(text).ok()?)?;
-    matches!(value, Value::Dict(_)).then_some(value)
+    let bytes = match fs::read(path) {
+        Err(error) if is_absence(&error) => return Ok(None),
+        read => read?,
+    };
+    let text = std::str::from_utf8(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes));
+    Ok(text.ok().and_then(pyvalue::loads).filter(|value| matches!(value, Value::Dict(_))))
 }
 
 #[derive(Default)]
@@ -293,7 +376,10 @@ pub enum NoPage {
 }
 
 /// One review as the main page lists it.
+#[derive(Clone)]
 pub struct Row {
+    /// The name of its request file, without `.request.json`.
+    stem: String,
     pub id: String,
     /// Its title, or the name of its first document.
     pub title: String,
@@ -326,11 +412,56 @@ pub struct Rows {
     pub files: Files,
     /// When time alone changes these rows, in seconds since the epoch.
     pub until: f64,
+    /// Whether every file asked for could be read. One that could not counts as
+    /// it was read before.
+    pub is_whole: bool,
+    /// The stems of the reviews that `answered` counts.
+    open: HashSet<String>,
+    /// The stems of the reviews that are over with no `.closed`.
+    over: HashSet<String>,
+    /// The stems of the reviews that hang on a file that could not be read and
+    /// was not read before.
+    unknown: HashSet<String>,
+    /// The stems of the reviews judged with a later request lacking for that reason,
+    /// which can only end them.
+    may_be_over: HashSet<String>,
 }
 
 impl Default for Rows {
     fn default() -> Self {
-        Self { waiting: Vec::new(), ended: Vec::new(), answered: 0, files: Files::new(), until: f64::INFINITY }
+        Self {
+            waiting: Vec::new(),
+            ended: Vec::new(),
+            answered: 0,
+            files: Files::new(),
+            until: f64::INFINITY,
+            is_whole: true,
+            open: HashSet::new(),
+            over: HashSet::new(),
+            unknown: HashSet::new(),
+            may_be_over: HashSet::new(),
+        }
+    }
+}
+
+impl Rows {
+    /// Has the reviews that hang on a file that could not be read stand as they
+    /// do in `last`, where they stand in it.
+    pub fn keep_unknown(&mut self, last: &Self) {
+        let is_listed = |stem: &String| last.waiting.iter().chain(&last.ended).any(|row| row.stem == *stem);
+        let mut kept = std::mem::take(&mut self.unknown);
+        kept.retain(|stem| last.open.contains(stem) || last.over.contains(stem) || is_listed(stem));
+        kept.extend(std::mem::take(&mut self.may_be_over).into_iter().filter(|stem| last.over.contains(stem)));
+        for (rows, last) in [(&mut self.waiting, &last.waiting), (&mut self.ended, &last.ended)] {
+            rows.retain(|row| !kept.contains(&row.stem));
+            rows.extend(last.iter().filter(|row| kept.contains(&row.stem)).cloned());
+            rows.sort_by(newest_first);
+        }
+        for (stems, last) in [(&mut self.open, &last.open), (&mut self.over, &last.over)] {
+            stems.retain(|stem| !kept.contains(stem));
+            stems.extend(last.intersection(&kept).cloned());
+        }
+        self.answered = self.open.len();
     }
 }
 
@@ -355,9 +486,7 @@ impl Project {
     /// `(id, title)` of each review that waits on the human, newest request
     /// first.
     fn list_waiting(&mut self) -> Vec<(String, String)> {
-        let Some(listing) = Listing::read(&self.review) else {
-            return Vec::new();
-        };
+        let listing = Listing::read(&self.review).unwrap_or_default();
         let mut call = Call::new(self, &listing);
         let mut found = Vec::new();
         for Entry { name, meta, .. } in &listing.0 {
@@ -379,7 +508,7 @@ impl Project {
             }
             found.push((meta.mtime_ns, id.to_string(), read_title(&request, id)));
         }
-        sort_waiting(&mut found);
+        found.sort_by(|a, b| compare_waiting((a.0, &a.1, &a.2), (b.0, &b.1, &b.2)));
         call.forget_removed();
         found.into_iter().map(|(_, id, title)| (id, title)).collect()
     }
@@ -393,12 +522,11 @@ impl Project {
     /// most `window` seconds old, and of these the `most` newest. A page to read
     /// is not among them. An answer is not written before the time it names, so
     /// the times of the answer files, which the listing gives, say which of the
-    /// reviews that are over have to be opened.
-    pub fn read_rows(&mut self, window: f64, most: usize) -> Rows {
+    /// reviews that are over have to be opened. The error is of a review folder
+    /// that cannot be listed now.
+    pub fn read_rows(&mut self, window: f64, most: usize) -> io::Result<Rows> {
         let mut rows = Rows::default();
-        let Some(listing) = Listing::read(&self.review) else {
-            return rows;
-        };
+        let listing = Listing::read(&self.review)?;
         let mut call = Call::new(self, &listing);
         call.opened = Some(Files::new());
         let now = call.now;
@@ -410,8 +538,9 @@ impl Project {
             };
             if !listing.lists_or_has(&beside(name, ".closed")) {
                 let Some(request) = call.request(name) else {
-                    // One that is still being written.
+                    // One that is still being written, or is held.
                     rows.files.push((call.review.join(to_os(name)), Some(*meta)));
+                    call.note_unknown(stem, &mut rows);
                     continue;
                 };
                 let Some(id) = request.id.as_ref().and_then(Value::as_str) else {
@@ -423,9 +552,9 @@ impl Project {
                 let waits = call.is_waiting(name, &request);
                 if waits || matches!(call.standing(name, stem), Standing::Open(_)) {
                     if waits {
-                        waiting.push((meta.mtime_ns, id.to_string(), read_title(&request, id)));
+                        waiting.push((meta.mtime_ns, id.to_string(), read_title(&request, id), stem));
                     } else {
-                        rows.answered += 1;
+                        rows.open.insert(stem.to_string());
                     }
                     if request.revisable
                         && call.is_answered(name, &request)
@@ -434,23 +563,38 @@ impl Project {
                         rows.until = rows.until.min(ends);
                     }
                     rows.files.extend(call.take_opened());
+                    call.note_unknown(stem, &mut rows);
                     continue;
                 }
+                // A later request that is not known cannot open it again.
+                call.is_later_asked = false;
+                call.note_unknown(stem, &mut rows);
+                rows.over.insert(stem.to_string());
             }
             if let Some(written) = call.last_answer_file(name).filter(|at| at + CLOCK_SLACK >= now - window) {
                 over.push((written, name));
             }
             call.take_opened();
         }
-        sort_waiting(&mut waiting);
-        rows.waiting = waiting.into_iter().map(|(ns, id, title)| Row { id, title, at: ns as f64 / 1e9 }).collect();
+        rows.answered = rows.open.len();
+        waiting.sort_by(|a, b| compare_waiting((a.0, &a.1, &a.2), (b.0, &b.1, &b.2)));
+        let row = |(ns, id, title, stem): (i128, String, String, &str)| Row {
+            stem: stem.to_string(),
+            id,
+            title,
+            at: ns as f64 / 1e9,
+        };
+        rows.waiting = waiting.into_iter().map(row).collect();
         over.sort_by(|a, b| b.0.total_cmp(&a.0));
         let mut ended: Vec<(Row, Files)> = Vec::new();
         for (written, name) in over {
             if ended.len() >= most && ended.last().is_some_and(|(last, _)| last.at > written + CLOCK_SLACK) {
                 break;
             }
-            let Some(request) = call.request(name).filter(|request| !request.read_only) else {
+            let request = call.request(name).filter(|request| !request.read_only);
+            let stem = name.strip_suffix(REQUEST).unwrap_or(name);
+            call.note_unknown(stem, &mut rows);
+            let Some(request) = request else {
                 continue;
             };
             let Some(id) = request.id.as_ref().and_then(Value::as_str) else {
@@ -459,13 +603,14 @@ impl Project {
             let answers = call.answer_files(name, &request);
             let at = answers.iter().filter_map(|file| call.written_at(file)).reduce(f64::max);
             let opened = call.take_opened();
+            call.note_unknown(stem, &mut rows);
             if at.is_none() {
                 // An answer that is still being written.
                 rows.files.extend(opened);
                 continue;
             }
             if let Some(at) = at.filter(|at| now - at <= window) {
-                let row = Row { id: id.to_string(), title: read_title(&request, id), at };
+                let row = Row { stem: stem.to_string(), id: id.to_string(), title: read_title(&request, id), at };
                 let place = ended.partition_point(|(held, _)| newest_first(held, &row).is_lt());
                 ended.insert(place, (row, opened));
                 ended.truncate(most);
@@ -476,18 +621,19 @@ impl Project {
             rows.files.extend(opened);
             rows.ended.push(row);
         }
+        rows.is_whole = call.is_whole;
         call.forget_removed();
-        rows
+        Ok(rows)
     }
 
     /// The request file of the review `id`, a name of letters, digits, `_` and
     /// `-`, and the surface it names, empty when it names none; None when no
-    /// request file is of that review.
-    pub fn find_request(&self, id: &str) -> Option<(PathBuf, String)> {
+    /// request file is of that review. The error is of a file that cannot be read
+    /// now.
+    pub fn find_request(&self, id: &str) -> io::Result<Option<(PathBuf, String)>> {
         let path = self.review.join(format!("{id}{REQUEST}"));
-        let body = read_object(&path)?;
-        let surface = body.get("surface").and_then(Value::as_str).unwrap_or_default().to_string();
-        (body.get("id").and_then(Value::as_str) == Some(id)).then_some((path, surface))
+        let body = read_object(&path)?.filter(|body| body.get("id").and_then(Value::as_str) == Some(id));
+        Ok(body.map(|body| (path, body.get("surface").and_then(Value::as_str).unwrap_or_default().to_string())))
     }
 
     /// The waiting list as JSON: `[{"id", "title"}]`.
@@ -507,9 +653,7 @@ impl Project {
     /// over. With them, the latest end of a review that age ended. Times are in
     /// seconds since the epoch.
     pub fn list_open(&mut self) -> OpenReviews {
-        let Some(listing) = Listing::read(&self.review) else {
-            return (Vec::new(), None);
-        };
+        let listing = Listing::read(&self.review).unwrap_or_default();
         let mut call = Call::new(self, &listing);
         call.any_case = cfg!(windows);
         let mut found = Vec::new();
@@ -532,7 +676,7 @@ impl Project {
     /// not over; None when the request names no surface that places its
     /// documents.
     pub fn open_page(&mut self, id: &str, position: &str) -> Result<Option<PathBuf>, NoPage> {
-        let listing = Listing::read(&self.review).ok_or(NoPage::Unknown)?;
+        let listing = Listing::read(&self.review).map_err(|_| NoPage::Unknown)?;
         let mut call = Call::new(self, &listing);
         call.any_case = cfg!(windows);
         let name = format!("{id}{REQUEST}");
@@ -566,11 +710,10 @@ impl Project {
     }
 }
 
-/// Sorts `(time, id, title)` of the waiting reviews, the newest request first.
-fn sort_waiting(found: &mut [(i128, String, String)]) {
-    found.sort_by(|a, b| {
-        b.0.cmp(&a.0).then_with(|| codes(&b.1).cmp(codes(&a.1))).then_with(|| codes(&b.2).cmp(codes(&a.2)))
-    });
+/// The order of two waiting reviews, each `(time, id, title)`: the newest request
+/// first.
+fn compare_waiting(a: (i128, &str, &str), b: (i128, &str, &str)) -> Ordering {
+    b.0.cmp(&a.0).then_with(|| codes(b.1).cmp(codes(a.1))).then_with(|| codes(b.2).cmp(codes(a.2)))
 }
 
 /// `items` as a JSON array, each written by `write`.
@@ -604,6 +747,16 @@ struct Call<'a> {
     later: Option<(Vec<u32>, HashMap<OsString, Later>)>,
     /// The answers, notes and pages looked at, where they are asked for.
     opened: Option<Files>,
+    /// Whether every file asked for could be read.
+    is_whole: bool,
+    /// Whether one that could not be was not read before either, since the last
+    /// `note_unknown`.
+    is_unknown: bool,
+    /// Whether `later` lacks a request for that reason.
+    is_later_unknown: bool,
+    /// Whether the later requests were asked for with one of them lacking, since
+    /// the last `note_unknown`.
+    is_later_asked: bool,
 }
 
 /// The newest stamps of the requests that list one document.
@@ -629,6 +782,29 @@ impl<'a> Call<'a> {
             any_case: false,
             later: None,
             opened: None,
+            is_whole: true,
+            is_unknown: false,
+            is_later_unknown: false,
+            is_later_asked: false,
+        }
+    }
+
+    /// Takes a file that could not be read, which counts as `held`, what it held
+    /// when it was read before.
+    fn note_unread<T>(&mut self, held: Option<T>) -> Option<T> {
+        self.is_whole = false;
+        self.is_unknown |= held.is_none();
+        held
+    }
+
+    /// Notes in `rows` whether the review of the request file `stem` was judged
+    /// without a file that is there, since the last call of this.
+    fn note_unknown(&mut self, stem: &str, rows: &mut Rows) {
+        let is_later_asked = std::mem::take(&mut self.is_later_asked);
+        if std::mem::take(&mut self.is_unknown) {
+            rows.unknown.insert(stem.to_string());
+        } else if is_later_asked {
+            rows.may_be_over.insert(stem.to_string());
         }
     }
 
@@ -637,33 +813,56 @@ impl<'a> Call<'a> {
         self.opened.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
+    /// The request in the file `name`, None for one that is not there or is not a
+    /// whole JSON object. While another process keeps the file from being read,
+    /// it is the request as it was read before.
     fn request(&mut self, name: &str) -> Option<Arc<Request>> {
         let meta = self.listing.get(name)?;
-        if let Some((held, request)) = self.cache.requests.get(name)
-            && *held == meta
-        {
+        let held = self.cache.requests.get(name);
+        if let Some((_, request)) = held.filter(|(held, _)| *held == meta) {
             return Some(Arc::clone(request));
         }
-        let request = Arc::new(Request::parse(read_object(&self.review.join(to_os(name)))?));
-        self.cache.requests.insert(name.to_string(), (meta, Arc::clone(&request)));
+        let held = held.map(|(_, request)| Arc::clone(request));
+        let is_settled = meta.is_settled();
+        let Ok(body) = read_object(&self.review.join(to_os(name))) else {
+            return self.note_unread(held);
+        };
+        let request = Arc::new(Request::parse(body?));
+        if is_settled {
+            self.cache.requests.insert(name.to_string(), (meta, Arc::clone(&request)));
+        }
         Some(request)
     }
 
+    /// The JSON object in the file `name`, None for one that is not there or is
+    /// not whole. A file that is kept from being read counts as it was read before.
     fn object(&mut self, name: &str) -> Option<Arc<Value>> {
-        let meta = self.listing.get(name)?;
+        let mut meta = self.listing.get(name)?;
+        let path = self.review.join(to_os(name));
         if let Some(opened) = &mut self.opened {
-            let path = self.review.join(to_os(name));
-            if opened.iter().all(|(held, _)| *held != path) {
-                opened.push((path, Some(meta)));
-            }
+            // By the file itself, whose entry in the listing can be older.
+            meta = match opened.iter().find(|(held, _)| *held == path) {
+                Some((_, held)) => held.unwrap_or(meta),
+                None => {
+                    let meta = Meta::look(&path).unwrap_or(meta);
+                    opened.push((path.clone(), Some(meta)));
+                    meta
+                }
+            };
         }
-        if let Some((held, value)) = self.cache.objects.get(name)
-            && *held == meta
-        {
+        let held = self.cache.objects.get(name);
+        if let Some((_, value)) = held.filter(|(held, _)| *held == meta) {
             return Some(Arc::clone(value));
         }
-        let value = Arc::new(read_object(&self.review.join(to_os(name)))?);
-        self.cache.objects.insert(name.to_string(), (meta, Arc::clone(&value)));
+        let held = held.map(|(_, value)| Arc::clone(value));
+        let is_settled = meta.is_settled();
+        let Ok(value) = read_object(&path) else {
+            return self.note_unread(held);
+        };
+        let value = Arc::new(value?);
+        if is_settled {
+            self.cache.objects.insert(name.to_string(), (meta, Arc::clone(&value)));
+        }
         Some(value)
     }
 
@@ -920,7 +1119,10 @@ impl<'a> Call<'a> {
                 if own.as_slice() <= stamp {
                     continue;
                 }
-                let Some(request) = self.request(name) else {
+                let was_unknown = std::mem::replace(&mut self.is_unknown, false);
+                let request = self.request(name);
+                self.is_later_unknown |= std::mem::replace(&mut self.is_unknown, was_unknown);
+                let Some(request) = request else {
                     continue;
                 };
                 for key in self.keys(&request).iter().flatten() {
@@ -941,6 +1143,8 @@ impl<'a> Call<'a> {
     fn listed_later(&mut self, name: &str, request: &Request, positions: &[usize]) -> bool {
         let keys = self.keys(request);
         let stamp = stamp_of(name);
+        self.later_index(&stamp);
+        self.is_later_asked |= self.is_later_unknown;
         let later = self.later_index(&stamp);
         positions.iter().filter_map(|&i| keys[i].as_ref()).filter_map(|key| later.get(key)).any(|held| {
             let newest = if request.read_only { Some(&held.any) } else { held.asking.as_ref() };
@@ -1027,20 +1231,30 @@ impl<'a> Call<'a> {
     }
 
     fn page_questions(&mut self, path: PathBuf) -> Option<Arc<Vec<String>>> {
-        let meta = Meta::look(&path);
+        let held = self.cache.pages.get(&path);
+        let Ok(meta) = Meta::find(&path) else {
+            let held = held.map(|(_, ids)| Arc::clone(ids));
+            return self.note_unread(held);
+        };
         if let Some(opened) = &mut self.opened {
             opened.push((path.clone(), meta));
         }
         let meta = meta?;
-        if let Some((held, ids)) = self.cache.pages.get(&path)
-            && *held == meta
-        {
+        let is_settled = meta.is_settled();
+        if let Some((_, ids)) = held.filter(|(held, _)| *held == meta) {
             return Some(Arc::clone(ids));
         }
+        let held = held.map(|(_, ids)| Arc::clone(ids));
         fault::tick();
-        let text = String::from_utf8_lossy(&fs::read(&path).ok()?).replace("\r\n", "\n").replace('\r', "\n");
+        let Ok(bytes) = fs::read(&path) else {
+            // A folder of that name is no page, now or later.
+            return if path.is_dir() { None } else { self.note_unread(held) };
+        };
+        let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n").replace('\r', "\n");
         let ids = Arc::new(answer_ids(&text));
-        self.cache.pages.insert(path, (meta, Arc::clone(&ids)));
+        if is_settled {
+            self.cache.pages.insert(path, (meta, Arc::clone(&ids)));
+        }
         Some(ids)
     }
 
