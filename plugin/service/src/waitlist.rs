@@ -153,11 +153,11 @@ impl WaitingList {
                 continue;
             }
             let request = request.and_then(|name| reader.request(name));
-            let last = last.and_then(|last| last.request);
+            let (last, waiting) = last.map_or((None, None), |last| (last.request, last.waiting));
             if last.as_ref().map(Arc::as_ptr) != request.as_ref().map(Arc::as_ptr) {
                 differing.extend(last.into_iter().chain(request.clone()));
             }
-            self.held.push(Held { key, print, request, waiting: None, pages: Files::new(), ends: None, is_due: true });
+            self.held.push(Held { key, print, request, waiting, pages: Files::new(), ends: None, is_due: true });
         }
         gone.extend(former);
         if self.version > 0 && gone.is_empty() && !self.held.iter().any(|held| held.is_due) {
@@ -177,12 +177,18 @@ impl WaitingList {
         }
 
         for (Filed { request, .. }, held) in found.iter().zip(&mut self.held).filter(|(_, held)| held.is_due) {
-            let judged = request.map(|name| (name, reader.judge(name)));
-            held.waiting = None;
-            if let Some((name, judged)) = judged {
+            let Some(name) = request else {
+                held.waiting = None;
+                continue;
+            };
+            let was_whole = mem::replace(&mut reader.is_whole, true);
+            let judged = reader.judge(name);
+            // With a file that could not be read, the review stays as it was.
+            if reader.is_whole {
                 held.waiting = judged.waiting.filter(|review| *review.id == *stem_of(name)).map(Arc::new);
-                (held.pages, held.ends) = (judged.pages, judged.ends);
             }
+            reader.is_whole &= was_whole;
+            (held.pages, held.ends) = (judged.pages, judged.ends);
         }
         let is_whole = reader.is_whole;
         for held in self.held.iter_mut().filter(|held| held.is_due) {
@@ -535,6 +541,22 @@ mod tests {
         drop(held);
         assert!(list.catch_up(&mut project, true));
         assert_eq!(list.list(None, 0)[0].title, "Seeds, all of them");
+
+        // The notes of an answered page hold its answer, and are held in their turn.
+        write(&vault, "specs/a.html", PAGE);
+        let text = format!(r#"{{"id": "{ID}", "surface": "web", "file": "specs/a.html", "revisable": true}}"#);
+        write(&vault, &format!("tmp/review/{ID}.request.json"), &text);
+        write(&vault, &format!("tmp/review/{ID}.verdict.json"), &format!(r#"{{"id": "{ID}", "verdict": "approved"}}"#));
+        write(&vault, &format!("tmp/review/{ID}.verdict.taken"), "");
+        let notes = format!("{ID}.notes.0.json");
+        write(&vault, &format!("tmp/review/{notes}"), r#"{"answers": {"q1": {"choice": "yes"}}}"#);
+        list.catch_up(&mut project, false);
+        assert_eq!(list.count(None), 0);
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(vault.join("tmp/review").join(&notes)).unwrap();
+        assert!(!list.take_changes(&mut project, [notes.as_str()].into_iter()) && list.count(None) == 0);
+        drop(held);
+        write(&vault, &format!("tmp/review/{notes}"), "{}");
+        assert!(list.catch_up(&mut project, true) && list.count(None) == 1);
         fs::remove_dir_all(vault.parent().unwrap()).unwrap();
     }
 }

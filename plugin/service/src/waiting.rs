@@ -89,14 +89,14 @@ fn fold(name: &str) -> Cow<'_, str> {
     if !cfg!(any(windows, target_os = "macos")) {
         return Cow::Borrowed(name);
     }
-    let upper = |c: char| {
-        let mut mapped = c.to_uppercase();
+    let lower = |c: char| {
+        let mut mapped = c.to_lowercase();
         match (mapped.next(), mapped.next()) {
             (Some(one), None) => one,
             _ => c,
         }
     };
-    Cow::Owned(name.chars().map(upper).collect())
+    Cow::Owned(name.chars().map(lower).collect())
 }
 
 /// What stands for `item`.
@@ -803,7 +803,7 @@ pub struct Reader<'a> {
     opened: Option<Files>,
     /// The sessions that own the reviews, with their last turns.
     pub turns: Turns,
-    /// Whether every request file asked for could be read.
+    /// Whether every file asked for could be read.
     pub is_whole: bool,
 }
 
@@ -840,8 +840,8 @@ impl<'a> Reader<'a> {
         Some(request)
     }
 
-    /// The JSON object in the file `name`, None for one that is not there or
-    /// cannot be read whole.
+    /// The JSON object in the file `name`, None for one that is not there or is
+    /// not whole. A file that is kept from being read counts as it was read before.
     pub fn object(&mut self, name: &str) -> Option<Arc<Value>> {
         let meta = self.listing.get(name)?;
         if let Some(opened) = &mut self.opened {
@@ -850,12 +850,15 @@ impl<'a> Reader<'a> {
                 opened.push((path, Some(meta)));
             }
         }
-        if let Some((held, value)) = self.cache.objects.get(name)
-            && *held == meta
-        {
+        let held = self.cache.objects.get(name);
+        if let Some((_, value)) = held.filter(|(held, _)| *held == meta) {
             return Some(Arc::clone(value));
         }
-        let value = Arc::new(read_object(&self.review.join(to_os(name))).ok()??);
+        let Ok(value) = read_object(&self.review.join(to_os(name))) else {
+            self.is_whole = false;
+            return held.map(|(_, value)| Arc::clone(value));
+        };
+        let value = Arc::new(value?);
         self.cache.objects.insert(name.to_string(), (meta, Arc::clone(&value)));
         Some(value)
     }
@@ -1280,20 +1283,25 @@ impl<'a> Reader<'a> {
         self.is_located(request) && kept.any(|at| !self.find_open_answers(name, request, at).is_empty())
     }
 
-    /// The ids of the answers of the page at `path`, in page order.
+    /// The ids of the answers of the page at `path`, in page order. A page that is
+    /// kept from being read counts as it was read before.
     pub fn page_questions(&mut self, path: PathBuf) -> Option<Arc<Vec<String>>> {
         let meta = Meta::look(&path);
         if let Some(opened) = &mut self.opened {
             opened.push((path.clone(), meta));
         }
         let meta = meta?;
-        if let Some((held, ids)) = self.cache.pages.get(&path)
-            && *held == meta
-        {
+        let held = self.cache.pages.get(&path);
+        if let Some((_, ids)) = held.filter(|(held, _)| *held == meta) {
             return Some(Arc::clone(ids));
         }
         fault::tick();
-        let text = String::from_utf8_lossy(&fs::read(&path).ok()?).replace("\r\n", "\n").replace('\r', "\n");
+        let Ok(bytes) = fs::read(&path) else {
+            // A folder of that name is no page, now or later.
+            self.is_whole &= path.is_dir();
+            return held.map(|(_, ids)| Arc::clone(ids));
+        };
+        let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n").replace('\r', "\n");
         let ids = Arc::new(list_answer_ids(&text));
         self.cache.pages.insert(path, (meta, Arc::clone(&ids)));
         Some(ids)
@@ -1396,6 +1404,61 @@ pub mod tests {
         assert!(titles(&mut project).is_empty(), "the request removed");
         assert!(project.cache.requests.is_empty(), "a removed request stays held");
 
+        fs::remove_dir_all(vault.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn requests_are_listed_in_the_order_python_sorts_them() {
+        let vault = make_vault("order");
+        for name in ["_x", "ax", "Bx"] {
+            write(&vault, &format!("tmp/review/20261223T120000-{name}{REQUEST}"), "{}");
+        }
+        let listing = Project::open(&vault).list_folder();
+        let found: Vec<&str> = listing.requests().map(|name| &name[16..18]).collect();
+        let folds = cfg!(any(windows, target_os = "macos"));
+        assert_eq!(found, if folds { ["_x", "ax", "Bx"] } else { ["Bx", "_x", "ax"] });
+        fs::remove_dir_all(vault.parent().unwrap()).unwrap();
+    }
+
+    /// A page or a notes file that another process holds is read again at the
+    /// next look, and until then it counts as it was read before.
+    #[cfg(windows)]
+    #[test]
+    fn a_held_page_or_notes_file_is_read_again_at_the_next_look() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let vault = make_vault("held-page");
+        let text = format!(r#"{{"id": "{ID}", "surface": "web", "file": "specs/a.html", "revisable": true}}"#);
+        write(&vault, &format!("tmp/review/{ID}{REQUEST}"), &text);
+        write(&vault, &format!("tmp/review/{ID}.verdict.json"), &format!(r#"{{"id": "{ID}", "verdict": "approved"}}"#));
+        write(&vault, &format!("tmp/review/{ID}.verdict.taken"), "");
+        write(&vault, "specs/a.html", PAGE);
+        let hold = |name: &str| fs::OpenOptions::new().read(true).share_mode(0).open(vault.join(name)).unwrap();
+        let read = |project: &mut Project| {
+            let listing = project.list_folder();
+            let mut reader = project.read(&listing);
+            let waits = reader.judge(&format!("{ID}{REQUEST}")).waiting.is_some();
+            (usize::from(waits), reader.is_whole)
+        };
+        let mut project = Project::open(&vault);
+        let held = hold("specs/a.html");
+        assert_eq!(read(&mut project), (0, false), "a page never read");
+        drop(held);
+        assert_eq!(read(&mut project), (1, true));
+        write(&vault, "specs/a.html", &format!("{PAGE} "));
+        let held = hold("specs/a.html");
+        assert_eq!(read(&mut project), (1, false), "a page read before");
+        drop(held);
+
+        let notes = format!("tmp/review/{ID}.notes.0.json");
+        write(&vault, &notes, r#"{"answers": {"q1": {"choice": "yes"}}}"#);
+        assert_eq!(read(&mut project), (0, true));
+        write(&vault, &notes, r#"{"answers": {"q1": {"choice": "yes"}}, "notes": []}"#);
+        let held = hold(&notes);
+        assert_eq!(read(&mut project), (0, false), "notes read before");
+        assert!(!read(&mut Project::open(&vault)).1, "notes never read");
+        drop(held);
+        assert_eq!(read(&mut project), (0, true));
         fs::remove_dir_all(vault.parent().unwrap()).unwrap();
     }
 
