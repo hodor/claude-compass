@@ -21,9 +21,11 @@ const SINCE_LIMIT: f64 = u32::MAX as f64;
 /// The two times of the service.
 #[derive(Clone, Copy)]
 pub struct Times {
-    /// How long the review folder stays watched after the last page left.
+    /// How long the review folder stays watched after the last page left, and
+    /// the process stays for the main page after its last one left.
     pub watch: Duration,
-    /// How long a project with no page and no open review stays served.
+    /// How long a project with no page and no open review stays served, and a
+    /// process that serves no project stays after a request for the main page.
     pub release: Duration,
 }
 

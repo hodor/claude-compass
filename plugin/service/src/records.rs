@@ -83,20 +83,71 @@ fn replace_whole(path: &Path, text: &str, private: bool) -> io::Result<()> {
 }
 
 /// Writes the machine record of this process, which listens on `port`.
-pub fn write_machine_record(home: &Path, port: u16, secret: &str, stamp: &Stamp) -> io::Result<()> {
+/// `handover` names, each as its vault and its port, the projects a successor is
+/// to attach: those this service has yet to attach and, once it is `ending`,
+/// those it serves.
+pub fn write_machine_record(
+    home: &Path,
+    port: u16,
+    secret: &str,
+    stamp: &Stamp,
+    handover: &[(String, u16)],
+    ending: bool,
+) -> io::Result<()> {
     let started = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |since| since.as_secs_f64());
     let mut text = format!("{{\n  \"pid\": {},\n  \"port\": {port},\n  \"secret\": ", std::process::id());
     pyvalue::write_string(&mut text, secret);
     let _ = write!(text, ",\n  \"protocol\": {},\n  \"stamp\": {{\"commit\": ", crate::PROTOCOL);
     pyvalue::write_string(&mut text, stamp.commit);
     let edited = stamp.edited.map_or_else(|| "\"\"".to_string(), |at| at.to_string());
-    let _ = write!(text, ", \"time\": {}, \"edited\": {edited}}},\n  \"started\": {started}\n}}", stamp.time);
+    let _ = write!(text, ", \"time\": {}, \"edited\": {edited}}},\n  \"started\": {started}", stamp.time);
+    if ending {
+        text.push_str(",\n  \"ending\": true");
+    }
+    if !handover.is_empty() {
+        text.push_str(",\n  \"handover\": [");
+        for (at, (vault, port)) in handover.iter().enumerate() {
+            text.push_str(if at > 0 { ", [" } else { "[" });
+            pyvalue::write_string(&mut text, vault);
+            let _ = write!(text, ", {port}]");
+        }
+        text.push(']');
+    }
+    text.push_str("\n}");
     replace_whole(&home.join(MACHINE_RECORD), &text, true)
+}
+
+fn read_machine(home: &Path) -> Option<Value> {
+    read_text(&home.join(MACHINE_RECORD)).ok().flatten().and_then(|text| pyvalue::loads(&text))
+}
+
+/// Whether the machine record names a process other than this one.
+pub fn names_another_process(home: &Path) -> bool {
+    let own = std::process::id().to_string();
+    let record = read_machine(home);
+    matches!(record.as_ref().and_then(|record| record.get("pid")), Some(Value::Int(pid)) if **pid != *own)
+}
+
+/// The projects the machine record hands on, each as its vault and its port.
+pub fn read_handover(home: &Path) -> Vec<(String, u16)> {
+    let record = read_machine(home);
+    let Some(Value::List(projects)) = record.as_ref().and_then(|record| record.get("handover")) else {
+        return Vec::new();
+    };
+    projects
+        .iter()
+        .filter_map(|project| -> Option<(String, u16)> {
+            let Value::List(fields) = project else {
+                return None;
+            };
+            Some((fields.first()?.as_str()?.to_string(), fields.get(1).and_then(as_port)?))
+        })
+        .collect()
 }
 
 /// The text of `path` without its byte order mark, None when there is no file.
 /// An error of kind `InvalidData` says it is not UTF-8.
-fn read_text(path: &Path) -> io::Result<Option<String>> {
+pub fn read_text(path: &Path) -> io::Result<Option<String>> {
     match retry_while_open(|| fs::read_to_string(path)) {
         Ok(text) => Ok(Some(text.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(text))),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -109,6 +160,7 @@ fn read_text(path: &Path) -> io::Result<Option<String>> {
 pub struct Info {
     pub port: Option<u16>,
     pub secret: Option<String>,
+    pub pid: Option<u32>,
     /// Whether the command line takes the file: a port, a pid and a secret.
     pub whole: bool,
 }
@@ -144,7 +196,11 @@ pub fn read_info(vault: &Path) -> Info {
         .filter(|secret| !secret.contains('\0') && secret.chars().count() >= SECRET_MIN)
         .map(str::to_string);
     let whole = port.is_some() && secret.is_some() && body.get("pid").is_some_and(Value::is_int);
-    Info { port, secret, whole }
+    let pid: Option<u32> = match body.get("pid") {
+        Some(Value::Int(digits)) => digits.parse().ok().filter(|pid| *pid > 0),
+        _ => None,
+    };
+    Info { port, secret, pid, whole }
 }
 
 /// Writes the `serve.json` of the project at `vault`, which exists, naming this
@@ -262,7 +318,7 @@ fn passes_a_link(path: &Path) -> bool {
 /// or moved, by the rules of `is_known_gone` in `reviewserve.py`: the vault is
 /// absent while the folder that held the project is there. Only a path named as
 /// one on a fixed disk of this machine is tested; a link on it may lead away.
-fn is_known_gone(vault: &str) -> bool {
+pub fn is_known_gone(vault: &str) -> bool {
     let path = PathBuf::from(to_os(vault));
     fault::inject::at_look(&path);
     is_local(&path)
