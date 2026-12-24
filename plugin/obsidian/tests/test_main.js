@@ -9876,6 +9876,104 @@ describe("page adversarial: closing a panel", () => {
     assert.equal(reads.length, 0, `its notes file is not read again, ${reads.length} reads`);
   });
 
+  // Adversarial where: the id a draft, a move or a send names is read before the first save of the
+  // page's notes ran, or that save failed, so it lands on the note another page wrote under that id.
+  test("page adversarial: what follows a page's first save reaches the page's own note, though the save waits or failed", async (t) => {
+    const theirs = pgNote("n1", { anchor: { card_id: "c-finding", quote: "theirs" }, messages: [pgMsg("human", 0, "their words")] });
+    const mine = pgNote("n1", { anchor: { card_id: "c-idea", quote: "mine" }, messages: [pgMsg("human", 1, "my words")] });
+    const follow = {
+      draft: { message: { type: "draft", note: "n1", text: "half typed" }, check: (body) => assert.deepEqual(body.drafts, { n2: "half typed" }) },
+      move: { message: { type: "move-accepted", note: "n1", card_id: "c-new" }, check: (body) => assert.deepEqual(body.notes.map((n) => n.anchor.card_id), ["c-finding", "c-new"]) },
+    };
+    const openBeside = async () => {
+      const page = await pgOpen();
+      page.app.store.set(PG_NOTES, JSON.stringify(pgBody([theirs])));
+      return page;
+    };
+    // The page's save is refused by the disk until the function this returns is called.
+    const refuseSave = async ({ app, frame }) => {
+      const ad = app.vault.adapter;
+      const real = ad.rename;
+      ad.rename = async (from, to) => { if (to === PG_NOTES) throw new Error("disk full"); return real.call(ad, from, to); };
+      await pgFromFrame(frame, pgNotesMsg(1, [mine]));
+      await pgUntil(() => notices.some((n) => /saving notes failed - disk full/.test(n)), "the failed save", 8000);
+      return () => { ad.rename = real; };
+    };
+    for (const failed of [false, true]) {
+      for (const [name, { message, check }] of Object.entries(follow)) {
+        await t.test(`${name}, the save ${failed ? "failed" : "waits"}`, async () => {
+          const page = await openBeside();
+          if (failed) (await refuseSave(page))();
+          else await pgDeliver(page.frame, pgNotesMsg(1, [mine]));
+          await pgFromFrame(page.frame, message);
+          await pgUntil(() => pgRead(page.app).notes.length === 2, "the page's note in the file");
+          await pgQuiet();
+          const body = pgRead(page.app);
+          assert.deepEqual(body.notes.map((n) => [n.id, n.messages.map((m) => m.text)]), [["n1", ["their words"]], ["n2", ["my words"]]]);
+          check(body);
+        });
+      }
+    }
+    await t.test("a send, the save failed", async () => {
+      const page = await openBeside();
+      (await refuseSave(page))();
+      await pgFromFrame(page.frame, { type: "send", n: 1, at: pgAt(5), notes: ["n1"] });
+      assert.deepEqual([...page.app.store.keys()].filter((k) => /\.send\./.test(k)), [], "another page's note is not sent in its place");
+    });
+    await t.test("a send, the save of the words failed after the mark was stored", async () => {
+      const page = await openBeside();
+      await pgFromFrame(page.frame, pgNotesMsg(1, [{ ...mine, messages: [] }]));
+      assert.equal(pgRead(page.app).notes.length, 2, "the mark is stored");
+      (await refuseSave(page))();
+      const send = { type: "send", n: 1, at: pgAt(5), notes: ["n1"] };
+      const sends = () => [...page.app.store.keys()].filter((k) => /\.send\./.test(k)).length;
+      await pgFromFrame(page.frame, send);
+      assert.equal(sends(), 0, "its words are in no file");
+      await pgFromFrame(page.frame, pgNotesMsg(2, [mine]));
+      await pgFromFrame(page.frame, send);
+      assert.equal(sends(), 1);
+    });
+    await t.test("a mark moved before it has words stays one note with its draft", async () => {
+      const page = await pgOpen();
+      const mark = (quote) => pgNote("n1", { anchor: { card_id: "c-idea", quote }, messages: [] });
+      await pgFromFrame(page.frame, pgNotesMsg(1, [mark("here")]));
+      await pgFromFrame(page.frame, { type: "draft", note: "n1", text: "half typed" });
+      await pgFromFrame(page.frame, pgNotesMsg(2, [mark("there")]));
+      const body = pgRead(page.app);
+      assert.deepEqual([body.notes.map((n) => [n.id, n.anchor.quote]), body.drafts], [[["n1", "there"]], { n1: "half typed" }]);
+    });
+    await t.test("a save that waits while Obsidian draws the frame again", async () => {
+      const page = await openBeside();
+      const ad = page.app.vault.adapter;
+      const real = ad.rename;
+      let letGo;
+      const held = new Promise((r) => { letGo = r; });
+      ad.rename = async (from, to) => { if (to === PG_NOTES) await held; return real.call(ad, from, to); };
+      await pgDeliver(page.frame, { type: "tour", seen: true, round: 1 });
+      await pgDeliver(page.frame, pgNotesMsg(1, [mine]));
+      await pgLoad(page.frame);
+      await pgQuiet();
+      await pgLoad(page.frame);
+      letGo();
+      await pgUntil(() => pgRead(page.app).notes.length === 2, "the page's note in the file");
+      await pgQuiet();
+      const more = { ...theirs, messages: [...theirs.messages, pgMsg("human", 3, "one more")] };
+      await pgFromFrame(page.frame, pgNotesMsg(1, [more]));
+      assert.deepEqual(pgRead(page.app).notes.map((n) => [n.id, n.messages.map((m) => m.text)]),
+        [["n1", ["their words", "one more"]], ["n2", ["my words"]]]);
+    });
+    await t.test("an id another page took after the save failed", async () => {
+      const page = await openBeside();
+      const letGo = await refuseSave(page);
+      letGo();
+      const later = pgNote("n2", { anchor: { card_id: "c-overview", quote: "later" }, messages: [pgMsg("human", 2, "later words")] });
+      page.app.store.set(PG_NOTES, JSON.stringify(pgBody([theirs, later])));
+      await pgFromFrame(page.frame, pgNotesMsg(2, [mine]));
+      await pgUntil(() => pgRead(page.app).notes.length === 3, "the page's note in the file");
+      assert.deepEqual(pgRead(page.app).notes.map((n) => n.messages.map((m) => m.text)), [["their words"], ["later words"], ["my words"]]);
+    });
+  });
+
   // Adversarial where: a message from the frame of a review that was answered (or
   // whose frame was taken away) is still written, so a late save recreates a
   // notes file for a review the human closed.
@@ -10449,6 +10547,7 @@ describe("notes merge: the shared cases", () => {
         for (const c of CASES.merge_cases) {
           await t.test(`${zone}: ${c.name}`, () => {
             const frame = { idMap: new Map(Object.entries(c.id_map)), base: new Map(Object.entries(clone(c.frame_base))) };
+            if (c.loaded) frame.loaded = new Set(c.loaded);
             const file = clone(c.file_before);
             const claim = CompassReview.claimNoteIds(frame, clone(c.page_notes), file);
             const after = CompassReview.mergeNotes(file, claim.claimed, claim.bases);

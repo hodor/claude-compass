@@ -2248,26 +2248,107 @@ function notesForFrame(idMap, fileNotes) {
     .map((n) => (isPlain(n) && back.has(n.id) ? { ...n, id: back.get(n.id) } : n));
 }
 
-// Notes a frame sends under the file's ids. A note whose id the file holds for
-// another note (two frames number their notes alike) is given a fresh id, kept in
-// `idMap` for the frame's later messages. Returns the notes and, per file id, the
-// copy the frame last sent.
+// Whether two notes have the same first message that neither deleted.
+function shareWords(have, note) {
+  const removed = removedOf(have, note);
+  const first = firstKey(have, removed);
+  return first !== null && first === firstKey(note, removed);
+}
+
+// Whether a file's note `have` holds no message and marks what a page's note
+// marks: the whole anchor but `spot`, which the page works out at each save. A
+// deleted one is no mark of a note that is not deleted.
+function sameEmptyMark(have, note) {
+  const mark = (n) => ({ ...(isPlain(n.anchor) ? n.anchor : {}), spot: null });
+  return firstKey(have, removedOf(have, note)) === null && sameJson(mark(have), mark(note)) &&
+    (note.deleted === true || have.deleted !== true);
+}
+
+// The id of the first note of `held` (file id -> note) that is a page's note by the
+// first of `rules` that finds one, or null. Ids in `used` are left out.
+function findStored(note, held, used, rules) {
+  for (const isSame of rules) {
+    for (const [id, have] of held) if (!used.has(id) && isSame(have, note)) return id;
+  }
+  return null;
+}
+
+// Whether a page's note with no id of its own in the file is stored under the id
+// the page gave it: the id is not in `given`, those of the page's other notes, and
+// `held` has no note there, or this one. With `loaded` a note there is this one when
+// the frame was loaded with it or its first message is the same. Without, one that is
+// this one by its card and quote alone gives way to one with this note's words.
+function keepsId(note, held, given, loaded) {
+  if (given.has(note.id)) return false;
+  const have = held.get(note.id);
+  if (have && loaded) return loaded.has(note.id) || shareWords(have, note);
+  return !have || shareWords(have, note) || (sameNote(have, note) && findStored(note, held, given, [shareWords]) === null);
+}
+
+// What the add-on knows of one load of a page: the ids of the notes it was loaded with
+// (`loaded`), the frame's id -> the file's id of each note made in it (`idMap`), the copy
+// of each note last saved (`base`) and its notes as last posted (`posted`).
+function newLoad() {
+  return { loaded: new Set(), idMap: new Map(), base: new Map(), posted: [] };
+}
+
+// Notes a frame sends under the file's ids. A note that does not keep its id (two
+// frames number their notes alike) gets the id the file holds it under, else a fresh
+// one, kept in `idMap` for the frame's later messages. Returns the notes and, per
+// file id, the copy the frame last sent.
+//
+// `frame.loaded` holds the ids of the notes the frame was loaded with. Such a frame
+// is known by them and by `idMap`, which gains every note made in it: any other note
+// is not in the file, unless one there has its first message. With no `loaded`, a
+// note is told by its words and its place, and `idMap` gains the notes stored under
+// another id.
 function claimNoteIds(frame, notes, fileNotes) {
-  const taken = new Set([...frame.idMap.values(), ...notes.map((n) => n.id)]);
-  for (const n of fileNotes) if (isPlain(n) && typeof n.id === "string") taken.add(n.id);
+  const held = new Map(fileNotes.filter((n) => isPlain(n) && typeof n.id === "string").map((n) => [n.id, n]));
+  const given = new Set(frame.idMap.values());
+  const taken = new Set([...held.keys(), ...given, ...notes.map((n) => n.id)]);
+  const kept = new Set(notes.filter((n) => !frame.idMap.has(n.id) && keepsId(n, held, given, frame.loaded)).map((n) => n.id));
+  const used = new Set([...given, ...kept]);
+  const rules = frame.loaded ? [shareWords] : [shareWords, sameEmptyMark];
   const bases = new Map();
   const claimed = notes.map((n) => {
     let id = frame.idMap.get(n.id) || n.id;
-    const have = frame.idMap.has(n.id) ? null : fileNotes.find((f) => isPlain(f) && f.id === n.id);
-    if (have && !sameNote(have, n)) {
-      id = freshNoteId(taken);
+    if (!frame.idMap.has(n.id) && !kept.has(n.id)) {
+      id = findStored(n, held, used, rules) || freshNoteId(taken);
       taken.add(id);
+      used.add(id);
       frame.idMap.set(n.id, id);
-    }
+    } else if (frame.loaded && !frame.loaded.has(n.id)) frame.idMap.set(n.id, id);
     bases.set(id, frame.base.get(n.id));
     return id === n.id ? n : { ...n, id };
   });
   return { claimed, bases };
+}
+
+const NOT_SENT = "the notes of this send are not saved, so it was not sent";
+
+// Whether the note a frame calls `id` is one it posted (`posted`, its notes as last
+// posted) and no save of the frame stored: a note under that id in the file is then
+// another frame's.
+function isUnsaved(frame, id, posted) {
+  return !frame.idMap.has(id) && !frame.loaded.has(id) && posted.some((n) => n.id === id);
+}
+
+// Whether the file's note `have` is there and holds every message of the frame's copy
+// `note`, when it has one; one the file's note names in `removed` counts as held.
+function holdsWords(have, note) {
+  if (!have || !note) return !!have;
+  const list = (value) => (Array.isArray(value) ? value.filter(isPlain) : []);
+  const held = new Set([...list(have.messages), ...list(have.removed)].map(messageKey));
+  return list(note.messages).every((m) => held.has(messageKey(m)));
+}
+
+// The file's id of the note a frame calls `id`. A note no save of the frame stored is
+// claimed as a save claims it, and added to `body` when no note there is it.
+function nameNote(frame, body, id, posted) {
+  if (!isUnsaved(frame, id, posted)) return frame.idMap.get(id) || id;
+  const [note] = claimNoteIds(frame, posted.filter((n) => n.id === id).slice(0, 1), body.notes).claimed;
+  if (!body.notes.some((n) => isPlain(n) && n.id === note.id)) body.notes = [...body.notes, note];
+  return note.id;
 }
 
 function sameJson(a, b) {
@@ -3429,8 +3510,7 @@ class CompassReview extends Plugin {
       questionGo: null,
       pushTurn: 0,
       deliveredTurn: 0,
-      idMap: new Map(),
-      base: new Map(),
+      load: newLoad(),
     };
   }
 
@@ -3504,8 +3584,8 @@ class CompassReview extends Plugin {
     rec.lastStatus = "null";
     rec.ownStatus = null;
     rec.lastTour = tourKey(null);
-    rec.idMap = new Map();
-    rec.base = new Map();
+    rec.load = newLoad();
+    const load = rec.load;
     if (rec.entry) {
       let text = null;
       try {
@@ -3530,7 +3610,11 @@ class CompassReview extends Plugin {
         rec.lastText = text;
         rec.ownStatus = saved.status;
         rec.lastTour = tourKey(body);
-        for (const n of body.notes) if (isPlain(n) && typeof n.id === "string") rec.base.set(n.id, cloneJson(n));
+        for (const n of body.notes) {
+          if (!isPlain(n) || typeof n.id !== "string") continue;
+          load.loaded.add(n.id);
+          load.base.set(n.id, cloneJson(n));
+        }
       }
       sends = await this.lastSendNumber(rec.entry);
       saved.status = (await this.judgedStatus(rec)) || saved.status;
@@ -3819,7 +3903,7 @@ class CompassReview extends Plugin {
       return;
     }
     rec.deliveredTurn = turn;
-    this.post(rec, { type: "replies", notes: notesForFrame(rec.idMap, body.notes) });
+    this.post(rec, { type: "replies", notes: notesForFrame(rec.load.idMap, body.notes) });
     if (Array.isArray(body.tour) && body.tour.length > 0 && tourKey(body) !== rec.lastTour) {
       rec.lastTour = tourKey(body);
       this.post(rec, { type: "tour", steps: body.tour, plan: tourPlanOf(body) });
@@ -3838,6 +3922,7 @@ class CompassReview extends Plugin {
       if (!source || !isPlain(data) || typeof data.type !== "string") return;
       const rec = [...this.pages].find((r) => r.frame && r.frame.contentWindow === source);
       if (!rec || !rec.entry) return;
+      const { load } = rec;
       if (data.type === "finished-seen") {
         if (rec.entry.holdUntil !== undefined) {
           rec.finishedSeen = true;
@@ -3861,26 +3946,30 @@ class CompassReview extends Plugin {
         if (!Array.isArray(data.notes)) return;
         const notes = data.notes.filter((n) => isPlain(n) && typeof n.id === "string" && n.id !== "");
         const rev = Number.isInteger(data.rev) ? data.rev : null;
+        load.posted = notes;
         this.enqueueNotes(rec, async () => {
           let claimed = notes;
-          const whole = await this.writeNotes(rec, (body) => {
-            const claim = claimNoteIds(rec, notes, body.notes);
+          const whole = await this.writeNamed(rec, load, (body) => {
+            const claim = claimNoteIds(load, notes, body.notes);
             claimed = claim.claimed;
             body.notes = mergeNotes(body.notes, claimed, claim.bases);
           }, (read) => holdsNotes(read, claimed));
           if (!whole) return;
-          for (const n of notes) rec.base.set(n.id, cloneJson(n));
+          for (const n of notes) load.base.set(n.id, cloneJson(n));
+          if (rec.load !== load) return;
           if (rev !== null) this.post(rec, { type: "saved", rev });
-          const shown = notesForFrame(rec.idMap, whole.notes);
+          const shown = notesForFrame(load.idMap, whole.notes);
           if (holdsMoreThan(shown, notes)) this.post(rec, { type: "replies", notes: shown });
         });
       } else if (data.type === "draft") {
         if (typeof data.note !== "string" || typeof data.text !== "string") return;
         const text = data.text;
-        const note = rec.idMap.get(data.note) || data.note;
+        const sent = load.posted;
+        let note;
         let kept;
         this.enqueueNotes(rec, () =>
-          this.writeNotes(rec, (body) => {
+          this.writeNamed(rec, load, (body) => {
+            note = nameNote(load, body, data.note, sent);
             const drafts = isPlain(body.drafts) ? { ...body.drafts } : {};
             if (typeof body.draft_note === "string" && typeof body.draft === "string" && body.draft !== "" &&
                 !(body.draft_note in drafts)) drafts[body.draft_note] = body.draft;
@@ -3903,11 +3992,12 @@ class CompassReview extends Plugin {
         );
       } else if (data.type === "send") {
         const at = data.at;
-        const named = Array.isArray(data.notes) ? data.notes.filter((id) => typeof id === "string").map((id) => rec.idMap.get(id) || id) : [];
+        const named = Array.isArray(data.notes) ? data.notes.filter((id) => typeof id === "string") : [];
+        const sent = load.posted;
         const number = data.n;
         this.enqueueNotes(rec, async () => {
-          await this.writeSend(rec, at, named);
-          if (Number.isInteger(number)) this.post(rec, { type: "send-saved", n: number });
+          await this.writeSend(rec, load, at, named, sent);
+          if (rec.load === load && Number.isInteger(number)) this.post(rec, { type: "send-saved", n: number });
         });
       } else if (data.type === "answer") {
         if (typeof data.id !== "string" || data.id.trim() === "" || typeof data.text !== "string") return;
@@ -3976,9 +4066,11 @@ class CompassReview extends Plugin {
       } else if (data.type === "move-accepted") {
         if (typeof data.note !== "string" || typeof data.card_id !== "string" || data.card_id === "") return;
         const { card_id: cardId } = data;
-        const note = rec.idMap.get(data.note) || data.note;
+        const sent = load.posted;
+        let note;
         this.enqueueNotes(rec, () =>
-          this.writeNotes(rec, (body) => {
+          this.writeNamed(rec, load, (body) => {
+            note = nameNote(load, body, data.note, sent);
             const held = body.notes.find((n) => isPlain(n) && n.id === note);
             if (!held) return false;
             held.anchor = { ...(isPlain(held.anchor) ? held.anchor : {}), card_id: cardId };
@@ -4104,6 +4196,20 @@ class CompassReview extends Plugin {
     }
   }
 
+  // `writeNotes` for a change that may give a note of `load`, the page load that posted
+  // it, another id: `load.idMap` keeps the ids it gained only when the file was written.
+  async writeNamed(rec, load, change, verify) {
+    const before = load.idMap;
+    let whole = false;
+    load.idMap = new Map(before);
+    try {
+      whole = await this.writeNotes(rec, change, verify);
+    } finally {
+      if (!whole) load.idMap = before;
+    }
+    return whole;
+  }
+
   // Reads the page's notes file under its turn (the lock file `compass review`
   // also takes), lets `change(body)` edit it (a return of false leaves the file
   // alone), writes it whole and reads it back. Returns the body read back when
@@ -4144,14 +4250,17 @@ class CompassReview extends Plugin {
   }
 
   // Writes the next `<id>.send.<n>.json`, `n` one past the highest on disk,
-  // once the notes file holds every note the send names.
-  async writeSend(rec, at, named) {
+  // once the notes file holds every note the send names, by the ids of `load`, with
+  // every message of its copy in `sent`.
+  async writeSend(rec, load, at, named, sent) {
     const { entry } = rec;
     const adapter = this.app.vault.adapter;
     const text = await this.readNotesText(rec.notesPath);
     const held = text === null ? null : parseNotesBody(text);
-    const ids = new Set(((held && held.notes) || []).filter(isPlain).map((n) => n.id));
-    if (named.some((id) => !ids.has(id))) throw new Error("the notes of this send are not saved, so it was not sent");
+    const saved = new Map(((held && held.notes) || []).filter(isPlain).map((n) => [n.id, n]));
+    const isHeld = (id) => !isUnsaved(load, id, sent) &&
+      holdsWords(saved.get(load.idMap.get(id) || id), sent.find((n) => n.id === id));
+    if (!named.every(isHeld)) throw new Error(NOT_SENT);
     let n = (await this.lastSendNumber(entry)) + 1;
     while (await adapter.exists(`${sendStemFor(entry.path)}${n}.json`)) n += 1;
     const when = typeof at === "string" && !Number.isNaN(Date.parse(at)) ? at : new Date().toISOString();

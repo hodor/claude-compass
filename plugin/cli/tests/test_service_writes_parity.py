@@ -488,7 +488,8 @@ def test_the_shared_merge_cases_hold_for_a_page_that_posts(open_side, project):
             if held["frame_base"]:
                 assert message(one, rid, notes_post(*held["frame_base"].values())[1]).status == 200, held["name"]
             one.put(path, json.dumps({"notes": held["file_before"]}))
-            answer = message(one, rid, notes_post(*held["page_notes"])[1])
+            named = {"view": "0123456789abcdef", "loaded": held["loaded"]} if "loaded" in held else {}
+            answer = message(one, rid, {**notes_post(*held["page_notes"])[1], **named})
             seen[held["name"]] = [answer.status, notes_of(one, rid)["notes"]]
         return seen
 
