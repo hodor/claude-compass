@@ -651,6 +651,65 @@ def test_a_page_above_the_review_folder_reads_nothing_of_it(open_side, reviews):
     assert not [name for name, answer in seen.items() if side.secret.encode() in answer.body]
 
 
+def test_a_page_reads_no_secret_beside_a_review_folder_that_is_a_link(open_side, reviews):  # noqa: F811
+    """Adversarial where: the record of the Python service is looked for beside the
+    folder that the link of the review folder leads to, while the service writes it
+    beside the link, so a page at the root of the vault reads the secret."""
+    (reviews.vault / "root.html").write_text(PLAIN, encoding="utf-8")
+    rid = reviews.request(1, ["root.html"], revisable=True)
+
+    def case(side):
+        review, kept = reviewlib.review_dir(side.vault), side.folder / "kept"
+        assert wait_until(lambda: try_rename(review, kept), 5), "the review folder cannot be moved"
+        link_folder(kept, review)
+        try:
+            side.put(".compass/tmp/draft.json", "{}")
+            side.put(".compass/tmp/serve-python.json", json.dumps({"secret": side.secret}))
+            return {name: side.ask("GET", side.page(rid, 0, "/files/tmp/" + name))
+                    for name in ("draft.json", "review/serve.json", "serve-python.json")}
+        finally:
+            unlink_folder(review)
+            kept.rename(review)
+
+    side = open_side(reviews.vault.parent)
+    seen = compare(side, case)
+    assert not [name for name, answer in seen.items() if side.secret.encode() in answer.body]
+    assert {name: answer.status for name, answer in seen.items()} == {
+        "draft.json": 200, "review/serve.json": 404, "serve-python.json": 404}
+
+
+def test_a_page_in_the_compass_home_does_not_read_the_secret_of_the_machine(  # noqa: F811
+        open_side, reviews, request, tmp_path, monkeypatch):
+    """Adversarial where: the vault of a project is the Compass home, as for one in
+    the user's own folder, and a page at its root reads `review-service.json`, whose
+    secret opens the page of every project."""
+    rid = Reviews.name(1)
+    if request.node.callspec.params["open_side"] == "rust":
+        home = request.getfixturevalue("rust_service").world.home
+    else:
+        home = tmp_path / "home"
+        home.mkdir()
+        (home / "review-service.json").write_text(json.dumps({"secret": "s" * 43}), encoding="utf-8")
+    page = home / "vision.html"
+    reviews.request(1, [page.as_posix()], revisable=True)
+    monkeypatch.setenv("COMPASS_HOME", str(home))
+    side = open_side(reviews.vault.parent)
+    page.write_text(PLAIN, encoding="utf-8")
+    (home / "beside.json").write_text("{}", encoding="utf-8")
+    secret = json.loads((home / "review-service.json").read_bytes())["secret"]
+    seen = {name: side.ask("GET", side.page(rid, 0, "/files/" + name)) for name in ("beside.json", "review-service.json")}
+    assert not [name for name, answer in seen.items() if secret.encode() in answer.body]
+    assert {name: answer.status for name, answer in seen.items()} == {"beside.json": 200, "review-service.json": 404}
+
+
+def try_rename(path, target):
+    try:
+        path.rename(target)
+    except PermissionError:
+        return False
+    return True
+
+
 def test_the_files_route_asks_for_a_page_of_the_review(open_side, reviews):  # noqa: F811
     """Adversarial where: a position is not looked at because the file is found by
     its folder, a review that is over loses its pictures, or a link to a place in the
