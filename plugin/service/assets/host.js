@@ -79,13 +79,24 @@
       if (at > 0) copies[id] = copies[id].slice(at);
     });
   }
+  // The draft of each note the page was loaded with, and the last one typed on it.
+  var taken = Object.assign({}, state.saved && state.saved.drafts);
+  if (state.saved && state.saved.draft_note) taken[state.saved.draft_note] = state.saved.draft;
+  var typed = {};
+  // An emptied draft names the texts it was written for, so it clears no text of another page.
+  function nameDraft(message, named) {
+    if (message.text) typed[message.note] = message.text;
+    else named.clears = [taken[message.note], typed[message.note]].filter(Boolean);
+    return named;
+  }
   function nameNotes(message) {
     if (message.type === "notes") posted = message.notes || [];
     var ids = message.type === "send" ? message.notes || []
       : message.type === "draft" || message.type === "move-accepted" ? [message.note] : null;
     if (message.type === "notes") return { view: view, loaded: loaded, changed: nameChanges(posted, message.rev) };
     if (!ids) return { view: view };
-    return { view: view, loaded: loaded, of: posted.filter(function (note) { return ids.indexOf(note.id) >= 0; }) };
+    var named = { view: view, loaded: loaded, of: posted.filter(function (note) { return ids.indexOf(note.id) >= 0; }) };
+    return message.type === "draft" ? nameDraft(message, named) : named;
   }
   var channel = typeof state.channel === "string" ? state.channel : "";
   var instance = Date.now().toString(36) + Math.random().toString(36).slice(2);
@@ -160,6 +171,19 @@
     window.parent.postMessage({ type: "compass-reload" }, "*");
     setTimeout(function () { if (!answered) location.reload(); }, 500);
   }
+  // While the bar decides whether this copy of the page goes, it takes no input, which would go with it.
+  var leaving = null;
+  function setLeaving(on) {
+    clearTimeout(leaving);
+    leaving = on ? setTimeout(function () { leaving = null; }, 1000) : null;
+  }
+  ["keydown", "beforeinput", "paste", "drop", "pointerdown", "mousedown", "click"].forEach(function (type) {
+    window.addEventListener(type, function (event) {
+      if (leaving === null) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }, true);
+  });
   window.addEventListener("message", function (event) {
     var data = event.data;
     if (event.source !== window.parent || !data || typeof data.type !== "string") return;
@@ -169,6 +193,10 @@
     else if (data.type === "compass-hello") announce();
     else if (data.type === "compass-relay") relayBegan();
     else if (data.type === "compass-notice") showNotice(data.show === true, typeof data.words === "string" ? data.words : "");
+    else if (data.type === "compass-leave") {
+      setLeaving(true);
+      tellBar({ type: "compass-left", channel: channel });
+    } else if (data.type === "compass-stay") setLeaving(false);
     else if (data.type === "compass-reload-now") {
       deliver({ type: "page", state: "reloading" });
       reloadPage();

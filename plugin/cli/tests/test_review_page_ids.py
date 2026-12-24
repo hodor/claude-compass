@@ -163,6 +163,32 @@ class PageIds(ServeProject):
         self.assertEqual([draft("n5", "later", 7), draft("n1", "first", 6), draft("n1", "older", 5)], [200, 200, 409])
         self.assertEqual(self.notes_body()["drafts"], {"n5": "later", "n2": "first"})
 
+    def test_an_emptied_draft_clears_no_text_of_another_page(self):
+        """Adversarial where: a tab says what it had typed, or its empty draft is made again
+        late, and the newer text half typed in the same note in another tab is gone."""
+        self.write_notes(self.rid, [write_words(THEIRS, 1)], index=PAGE_INDEX, file="specs/SPEC-001-x.html")
+        one, two = OpenPage(self), OpenPage(self)
+        def empty(page, *texts):
+            self.assertEqual(page.post({"type": "draft", "note": "n1", "text": "", "clears": list(texts)}, ["n1"]), 200)
+            body = self.notes_body()
+            return body["drafts"], body["draft"], body.get("draft_note"), body["drafts_by"]
+        cleared, kept = ({}, "", None, {}), ({"n1": "two"}, "two", "n1", {"n1": two.view})
+        one.draft("n1", "one")
+        self.assertEqual(empty(one), cleared, "its own text, whichever of its texts was stored")
+        one.draft("n1", "one")
+        two.draft("n1", "two")
+        self.restart()
+        self.assertEqual(empty(one, "one"), kept)
+        self.assertEqual(empty(one, "one", "two"), cleared, "the text it was loaded with")
+        two.draft("n1", "two")
+        self.assertEqual(one.draft("n1", ""), 200)
+        self.assertEqual(self.notes_body()["drafts"], {}, "a page that lists no texts clears any")
+        two.draft("n1", "two")
+        older = OpenPage(self, older=True)
+        older.draft("n1", "older")
+        self.assertEqual(self.notes_body()["drafts_by"], {})
+        self.assertEqual(empty(two, "two")[0], {"n1": "older"})
+
     def test_a_move_accepted_after_a_restart_moves_the_pages_own_note(self):
         def run(older):
             page = self.open_beside(older)
@@ -530,7 +556,7 @@ class HeldFiles(ServeProject):
 HARNESS = PAGE_IN_BAR + r"""
 const posted = [];
 const page = pageInBar({ host: process.env.HOST_SCRIPT, relay: process.env.RELAY_SCRIPT,
-  state: { view: process.env.VIEW, page: "b".repeat(64), saved: { notes: [{ id: "n5" }] } },
+  state: { view: process.env.VIEW, page: "b".repeat(64), saved: { notes: [{ id: "n5" }], drafts: { n5: "held" } } },
   fetch: (url, init) => {
     const message = JSON.parse(init.body);
     posted.push(message);
@@ -576,6 +602,12 @@ class PageNamesItself(unittest.TestCase):
         self.assertEqual({json.dumps(m["loaded"]) for m in ran["posted"]}, {'["n5"]'})
         self.assertEqual([m.get("of") for m in ran["posted"]], [[], None, None, [newer], [other], [newer, other]])
         self.assertEqual(ran["events"], [f"/r/abc/1/{'a' * 64}/events?page={'b' * 64}&view=0123456789abcdef"])
+
+    def test_an_emptied_draft_names_the_texts_it_was_written_for(self):
+        def draft(text, note="n5"):
+            return {"type": "draft", "note": note, "text": text}
+        ran = self.run_page("0123456789abcdef", [draft(""), draft("a"), draft("ab"), draft(""), draft("", "n1")])
+        self.assertEqual([m.get("clears") for m in ran["posted"]], [["held"], None, None, ["held", "ab"], []])
 
     def test_a_save_names_the_fields_the_person_changed_since_any_copy_that_may_be_stored(self):
         """Adversarial where: a place the page works out by itself reads as a move, or a

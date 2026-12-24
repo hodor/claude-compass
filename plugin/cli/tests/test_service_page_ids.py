@@ -232,6 +232,43 @@ def test_a_draft_is_older_only_than_one_of_the_same_note(open_side, project):
     assert notes_of(side, rid)["drafts"] == {"n2": "later", "n1": "no rev"}
 
 
+def test_an_emptied_draft_clears_only_the_text_it_was_written_for(open_side, project):
+    """Adversarial where: a tab says what it had typed, and the newer words half
+    typed in the same note in another tab are gone, or words that were said stay
+    as half typed ones."""
+    empty = {"type": "draft", "note": "n1", "text": ""}
+    two = {"drafts": {"n1": "two", "n2": "by it"}, "draft": "two", "draft_note": "n1", "drafts_by": {"n1": OTHER, "n2": OTHER}}
+    gone = {"drafts": {"n2": "by it"}, "draft": "", "drafts_by": {"n2": OTHER}}
+    unnamed = {"drafts": {"n1": "two"}, "draft": "two", "draft_note": "n1"}
+    odd = {**two, "drafts_by": {"n1": 5, "n2": OTHER, "n7": VIEW}}
+    legacy = {"draft": "two", "draft_note": "n1"}
+    rows = [  # the file, the message, the file after it
+        (two, {"view": VIEW, "clears": ["one"]}, two),
+        (two, {"view": VIEW, "clears": []}, two),
+        (two, {"view": VIEW, "clears": ["one", 3, "two"]}, gone),
+        (two, {"view": OTHER, "clears": []}, gone),
+        (two, {"view": VIEW}, gone),
+        (two, {"view": VIEW, "clears": "one"}, gone),
+        (two, {"clears": ["one"]}, gone),
+        (two, {"view": "odd", "clears": ["one"]}, gone),
+        (unnamed, {"view": VIEW, "clears": ["one"]}, {**unnamed, "drafts_by": {}}),
+        (odd, {"view": VIEW, "clears": ["one"]}, {**two, "drafts_by": {"n2": OTHER}}),
+        (legacy, {"view": VIEW, "clears": ["one"]}, {**unnamed, "drafts_by": {}}),
+        (two, {"view": VIEW, "text": "three", "clears": ["one"]},
+         {**two, "drafts": {"n1": "three", "n2": "by it"}, "draft": "three", "drafts_by": {"n1": VIEW, "n2": OTHER}}),
+        (two, {"text": "three"}, {**two, "drafts": {"n1": "three", "n2": "by it"}, "draft": "three", "drafts_by": {"n2": OTHER}}),
+    ]
+    ids = [project.pair(number) for number in range(len(rows))]
+    side = open_side(project.folder)
+    for number, (rid, (held, fields, wanted)) in enumerate(zip(ids, rows)):
+        put_notes(side, rid, [make_note("n1"), make_note("n2")], **held)
+        named = {"loaded": ["n1", "n2"], "rev": 3}
+        assert message(side, rid, {**empty, **named, **fields}).status == 200, number
+        body = notes_of(side, rid)
+        assert {key: body[key] for key in ("drafts", "draft", "draft_note", "drafts_by") if key in body} == wanted, number
+        assert message(side, rid, {**empty, **named, **fields, "rev": 2}).status == 409, number
+
+
 def load_page(side, review):
     """What the page of `review` starts from, as one more load of it is served."""
     return read_state(side.ask("GET", side.page(review.rid, 0)))
@@ -316,9 +353,11 @@ class Pages:
         maps = [{"n1": "n2"}, {"n1": "n9", "n2": "n1"}, {"n1": 3, "x": "n1"}, *self.ODD]
         self.ids = draw.choice([None, None, *self.ODD, {VIEW: draw.choice(maps), "": draw.choice(maps)},
                                 {f"load{at:04d}": {"n1": "n2"} for at in range(64)}])
+        self.typed = draw.choice([{}, {"drafts": {"n1": "typed", "n2": "other", "n9": "old"}, "drafts_by": draw.choice(
+            [{"n1": VIEW, "n2": OTHER}, {"n1": OTHER, "n3": VIEW}, *self.ODD])}])
 
     def write_file(self):
-        return json.dumps({"notes": self.held, **({} if self.ids is None else {"page_ids": self.ids})})
+        return json.dumps({"notes": self.held, **self.typed, **({} if self.ids is None else {"page_ids": self.ids})})
 
     def step(self, day):
         draw = self.draw
@@ -339,9 +378,12 @@ class Pages:
         named = draw.sample([*(note["id"] for note in notes), "n1", "n5"], 2)
         of = [note for note in notes if note["id"] in named]
         said["of"] = draw.choice([of, of, of, [], [*of, 4, {"id": 2}], "n1", of * 2])
-        said.update({"draft": {"note": named[0], "text": draw.choice(["typed", ""])},
+        said.update({"draft": {"note": named[0]},
                      "move-accepted": {"note": named[0], "card_id": draw.choice(["a", "z"])},
                      "send": {"notes": named[: draw.randint(1, 2)]}}[kind])
+        if kind == "draft":
+            said["text"] = draw.choice(["typed", "other", ""])
+            said["clears"] = draw.choice([None, "typed", [], ["typed"], ["other", 4], ["typed", "other"]])
         return copy.deepcopy(said)
 
 

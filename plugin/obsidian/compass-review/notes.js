@@ -1096,6 +1096,8 @@
       // Whether the page was loaded with the note, and whether a save that held it is known to be stored.
       loaded: false,
       stored: false,
+      // The half typed words the page was loaded with, until something is typed in the note here.
+      takenDraft: null,
     };
     adoptConfidenceWords(note);
     const stamp = parseStamp(note.confidenceAt);
@@ -2603,6 +2605,7 @@
         kinds.value = n.kind;
       };
       const draftTyped = (text) => {
+        n.takenDraft = null;
         if (ta.value !== text) ta.value = text;
         sizeField(ta);
         post({ type: "draft", note: n.id, text });
@@ -3294,6 +3297,13 @@
       }
       if (merged.added.length > 0) {
         n.messages = merged.messages;
+        // The words this page took over half typed were said on another one.
+        if (n.view && n.takenDraft !== null && n.view.ta.value === n.takenDraft &&
+            merged.added.some((m) => m.author === "human" && m.text === n.takenDraft)) {
+          n.takenDraft = null;
+          n.view.ta.value = "";
+          sizeField(n.view.ta);
+        }
         adoptConfidenceWords(n);
         n.floor = Math.max(n.floor, latestStamp(merged.added));
         if (!n.deleted && !threadShown(n) && merged.added.some((m) => m.author !== "human")) n.unread = true;
@@ -3473,6 +3483,7 @@
       const held = find(noteId);
       if (!held || held.deleted || !held.view || typeof text !== "string" || text === "") continue;
       held.view.ta.value = text;
+      held.takenDraft = text;
       sizeField(held.view.ta);
     }
     const draftNote = nonEmptyString(saved.draft_note) ? find(saved.draft_note) : null;

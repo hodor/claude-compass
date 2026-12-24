@@ -810,15 +810,22 @@ fn save_notes(document: &Document<'_>, page: &mut Page, origin: &Origin<'_>, sen
     Ok(())
 }
 
-/// Stores in `body` the words typed on the note `id` and not sent, beside those
-/// of the other notes; an empty text clears them.
-fn put_draft(body: &mut Members, id: &str, text: &str) {
-    let mut drafts = take_object(body, "drafts");
-    let is_blank = |value: &Value| value.as_str().is_none_or(str::is_empty);
-    let blank: Vec<String> = drafts.iter().filter(|(_, value)| is_blank(value)).map(|(key, _)| key.clone()).collect();
-    for key in blank {
-        drafts.remove(&key);
+/// Removes the members that `is_kept` does not name.
+fn retain(members: &mut Members, is_kept: &dyn Fn(&str, &Value) -> bool) {
+    let gone: Vec<String> =
+        members.iter().filter(|(key, value)| !is_kept(key, value)).map(|(key, _)| key.clone()).collect();
+    for key in gone {
+        members.remove(&key);
     }
+}
+
+/// Stores in `body` the words that the page load `view` has typed on the note
+/// `id` and not sent, beside those of the other notes. An empty text clears them;
+/// with `clears`, a list of texts, only words that are among them or that `view`
+/// wrote.
+fn put_draft(body: &mut Members, id: &str, text: &str, view: &str, clears: Option<&[Value]>) {
+    let mut drafts = take_object(body, "drafts");
+    retain(&mut drafts, &|_, value| value.as_str().is_some_and(|text| !text.is_empty()));
     let last = |key: &str| body.get(key).and_then(Value::as_str);
     if let (Some(note), Some(text)) = (last("draft_note"), last("draft"))
         && !text.is_empty()
@@ -826,16 +833,31 @@ fn put_draft(body: &mut Members, id: &str, text: &str) {
     {
         set(&mut drafts, note, as_text(text));
     }
-    if text.is_empty() {
-        drafts.remove(id);
-    } else {
-        set(&mut drafts, id, as_text(text));
+    let mut writers = take_object(body, "drafts_by");
+    retain(&mut writers, &|note, writer| drafts.get(note).is_some() && writer.as_str().is_some());
+    let is_kept = text.is_empty()
+        && writers.get(id).and_then(Value::as_str) != Some(view)
+        && drafts
+            .get(id)
+            .and_then(Value::as_str)
+            .is_some_and(|held| clears.is_some_and(|clears| clears.iter().all(|text| text.as_str() != Some(held))));
+    if !is_kept {
+        writers.remove(id);
+        if text.is_empty() {
+            drafts.remove(id);
+        } else {
+            set(&mut drafts, id, as_text(text));
+            if !view.is_empty() {
+                set(&mut writers, id, as_text(view));
+            }
+        }
     }
     set(body, "drafts", Value::Dict(drafts));
+    set(body, "drafts_by", Value::Dict(writers));
     if !text.is_empty() {
         set(body, "draft", as_text(text));
         set(body, "draft_note", as_text(id));
-    } else if body.get("draft_note").is_none_or(|note| !is_true(note) || note.as_str() == Some(id)) {
+    } else if !is_kept && body.get("draft_note").is_none_or(|note| !is_true(note) || note.as_str() == Some(id)) {
         set(body, "draft", as_text(""));
         body.remove("draft_note");
     }
@@ -1150,9 +1172,10 @@ fn save_message(
             let last = of_note.map(|at| page.draft_revs[at].1);
             refuse_older(rev, last, "a newer draft is already written")?;
             let origin = Origin::read(message);
+            let clears = message.get("clears").and_then(Value::as_list).filter(|_| !origin.view.is_empty());
             change_notes(document, &mut |body| {
                 let note = name_note(body, &origin, note);
-                put_draft(body, &note, text);
+                put_draft(body, &note, text, origin.view, clears);
                 Ok(())
             })?;
             match (of_note, rev) {
