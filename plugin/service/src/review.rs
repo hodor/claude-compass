@@ -6,6 +6,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::order;
 use crate::pytext::{is_word, read_number, unescape};
 use crate::pyvalue::{self, Members, Value};
 use crate::waiting::{REQUEST, REVISE_SECONDS, Reader, Request, Standing, Verdict, beside, stamp_of, stem_of, strip};
@@ -68,7 +69,7 @@ impl Reader<'_> {
         let moved =
             if self.is_replaced(name, request) { self.moved(name, request) } else { self.taken_over(name, request) };
         let verdicts = self.read_answers(name, request).verdicts;
-        verdicts.into_iter().enumerate().map(|(at, verdict)| (verdict, moved.contains(&at))).collect()
+        verdicts.into_iter().enumerate().map(|(at, verdict)| (verdict, moved[at])).collect()
     }
 
     /// The review that follows this one. It is awaited while a document holds
@@ -221,20 +222,21 @@ fn split_guess(id: &str) -> Option<(&str, (usize, String))> {
 /// The id of each answer of a page, in page order, a card's own answer before
 /// its guesses.
 pub fn list_answer_ids(page: &str) -> Vec<String> {
-    let ids: Vec<String> = find_tags(page, "<fieldset").filter_map(|(tag, _)| read_answer_id(tag)).collect();
-    let mut cards: Vec<&str> = Vec::new();
-    let mut places = Vec::with_capacity(ids.len());
-    for id in &ids {
-        let (card, number) = split_guess(id).unwrap_or((id, (0, String::new())));
-        let held = cards.iter().position(|held| *held == card);
-        places.push((held.unwrap_or(cards.len()), number));
-        if held.is_none() {
-            cards.push(card);
-        }
+    let mut cards: Vec<String> = Vec::new();
+    let mut listed = Vec::new();
+    for (tag, _) in find_tags(page, "<fieldset") {
+        let Some(id) = read_answer_id(tag) else {
+            continue;
+        };
+        let (card, number) = split_guess(&id).unwrap_or((&id, (0, String::new())));
+        let place = cards.iter().position(|held| held == card).unwrap_or_else(|| {
+            cards.push(card.to_string());
+            cards.len() - 1
+        });
+        listed.push((place, number, id));
     }
-    let mut listed: Vec<_> = places.into_iter().zip(ids).collect();
-    listed.sort_by(|a, b| a.0.cmp(&b.0));
-    listed.into_iter().map(|(_, id)| id).collect()
+    order::sort_by(&mut listed, |a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    listed.into_iter().map(|(_, _, id)| id).collect()
 }
 
 /// `{id: {"about", "choices"}}` for each answer of a page, in page order: the

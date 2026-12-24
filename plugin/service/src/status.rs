@@ -17,8 +17,8 @@ use crate::pyvalue::{self, Form, Members, Value, dumps, to_os, write_string};
 use crate::review::Next;
 use crate::session::{is_true, mark};
 use crate::waiting::{
-    Meta, Project, REQUEST, Reader, Request, Verdict, beside, format_list, join_words, read_object, read_title,
-    stamp_of, stem_of, strip, to_position,
+    Meta, Project, Reader, Request, Verdict, beside, format_list, join_words, read_object, read_title, stamp_of,
+    stem_of, strip, to_position,
 };
 use crate::{fault, print};
 
@@ -493,12 +493,12 @@ impl Reader<'_> {
         });
         let gone = self.taken_over(name, request);
         let count = request.files.len();
-        let is_left = |position: usize| position < count && !gone.contains(&position);
+        let is_left = |position: usize| gone.get(position) == Some(&false);
         let mut sends = self.read_sends(name);
         sends.retain(|send| send.position.is_some_and(is_left));
         let mut answers = self.read_answers(name, request);
         answers.files.retain(|answer| match &answer.positions {
-            None => gone.len() < count,
+            None => gone.contains(&false),
             Some(positions) => positions.iter().any(|&position| is_left(position)),
         });
         let has_changes = (0..count).any(|at| is_left(at) && answers.verdicts[at] == Some(Verdict::Changes));
@@ -522,7 +522,7 @@ impl Reader<'_> {
             send_taken_at: newest(taken.iter().map(|(_, marker)| Some(marker.seconds()))),
             answer_taken_at: newest(markers.iter().map(|marker| Some(marker.seconds()))),
             open_notes: false,
-            followed: gone.len() == count,
+            followed: !gone.contains(&false),
             settled: false,
             handoff: None,
             waiter: false,
@@ -578,7 +578,7 @@ impl Reader<'_> {
             && let Some(request) = self.request(name)
         {
             let gone = self.taken_over(name, &request);
-            sends.retain(|send| send.position.is_none_or(|position| !gone.contains(&position)));
+            sends.retain(|send| send.position.is_none_or(|position| gone.get(position) != Some(&true)));
         }
         let Some(newest) = sends.last().map(|send| send.number) else {
             return Round::Idle;
@@ -671,18 +671,17 @@ impl Reader<'_> {
         let Some(request) = self.request(name) else {
             return "gone".to_string();
         };
-        let has_ended = self.has_ended(name);
-        let shown = self.judge_status(name).0;
-        let shown = shown.as_ref().and_then(|shown| dumps(shown.value(), Form::Sorted));
-        let verdicts = self.read_answers(name, &request).verdicts;
-        let verdicts: Vec<_> = verdicts.iter().enumerate().filter(|(_, verdict)| verdict.is_some()).collect();
-        let rest = if has_ended {
-            format!("{:?}", self.next_version(name, &request))
+        let mut out = String::new();
+        write_shown(&mut out, self.judge_status(name).0.as_ref());
+        write_verdicts(&mut out, &self.read_answers(name, &request).verdicts);
+        if self.has_ended(name) {
+            write_next(&mut out, &self.next_version(name, &request));
         } else {
-            let open = self.open_questions(name, &request, 0..request.files.len());
-            format!("{} {:?} {open:?}", self.compass_works(name), self.read_answer_state(name))
-        };
-        let digest = mark(&format!("{verdicts:?} {shown:?} {rest}"));
+            out.push_str(if self.compass_works(name) { "works" } else { "rests" });
+            out.push_str(self.read_answer_state(name).as_str());
+            write_open(&mut out, self.open_questions(name, &request, 0..request.files.len()).as_deref());
+        }
+        let digest = mark(&out);
         hex(&digest[..8])
     }
 }
@@ -767,51 +766,68 @@ pub fn print_statuses(args: &[OsString]) -> Option<io::Result<()>> {
 
 fn format_entry(reader: &mut Reader<'_>, name: &str) -> String {
     let request = reader.request(name);
+    let request = request.as_deref();
     let mut out = String::from("{\"id\":");
     write_string(&mut out, stem_of(name));
     let (shown, again) = reader.judge_status(name);
-    let shown = shown.as_ref().and_then(|shown| dumps(shown.value(), Form::Line));
+    out.push_str(",\"shown\":");
+    write_shown(&mut out, shown.as_ref());
     out.push_str(&format!(
-        ",\"shown\":{},\"again\":{},\"answer\":\"{}\",\"works\":{},\"mark\":\"{}\"",
-        shown.as_deref().unwrap_or("null"),
+        ",\"again\":{},\"answer\":\"{}\",\"works\":{},\"mark\":\"{}\",\"open\":",
         again.map_or_else(|| "null".to_string(), |seconds| seconds.to_string()),
         reader.read_answer_state(name).as_str(),
         reader.compass_works(name),
         reader.mark_bar(name),
     ));
-    let request = request.as_deref();
-    out.push_str(",\"open\":");
-    match request.and_then(|request| reader.open_questions(name, request, 0..request.files.len())) {
-        None => out.push_str("null"),
-        Some(open) => write_members(&mut out, &open, |out, ids| {
-            out.push_str(&format_list(ids, |out, id| write_string(out, id)));
-        }),
-    }
-    let verdicts = request.map(|request| reader.read_answers(name, request).verdicts).unwrap_or_default();
-    let verdicts: Vec<_> = verdicts.into_iter().enumerate().filter_map(|(at, word)| Some((at, word?))).collect();
+    let open = request.and_then(|request| reader.open_questions(name, request, 0..request.files.len()));
+    write_open(&mut out, open.as_deref());
     out.push_str(",\"verdicts\":");
-    write_members(&mut out, &verdicts, |out, verdict| write_string(out, verdict.as_str()));
+    let verdicts = request.map(|request| reader.read_answers(name, request).verdicts);
+    write_verdicts(&mut out, &verdicts.unwrap_or_default());
     out.push_str(",\"next\":");
-    match request.map_or(Next::Never, |request| reader.next_version(name, request)) {
+    write_next(&mut out, &request.map_or(Next::Never, |request| reader.next_version(name, request)));
+    out + "}"
+}
+
+fn write_shown(out: &mut String, shown: Option<&Shown>) {
+    let shown = shown.and_then(|shown| dumps(shown.value(), Form::Sorted));
+    out.push_str(shown.as_deref().unwrap_or("null"));
+}
+
+fn write_open(out: &mut String, open: Option<&[(usize, Vec<String>)]>) {
+    match open {
+        None => out.push_str("null"),
+        Some(open) => {
+            let lists = open.iter().map(|(at, ids)| (*at, format_list(ids, |out, id| write_string(out, id))));
+            write_members(out, lists);
+        }
+    }
+}
+
+fn write_verdicts(out: &mut String, verdicts: &[Option<Verdict>]) {
+    let held = verdicts.iter().enumerate().filter_map(|(at, verdict)| Some((at, (*verdict)?)));
+    write_members(out, held.map(|(at, verdict)| (at, format!("\"{}\"", verdict.as_str()))));
+}
+
+fn write_next(out: &mut String, next: &Next) {
+    match next {
         Next::Never => out.push_str("null"),
         Next::Awaited => out.push_str("{\"id\":null}"),
         Next::Ready(id) => {
             out.push_str("{\"id\":");
-            write_string(&mut out, &id);
+            write_string(out, id);
             out.push('}');
         }
     }
-    out + "}"
 }
 
-/// Appends an object whose keys are the positions of `members`.
-fn write_members<T>(out: &mut String, members: &[(usize, T)], write: impl Fn(&mut String, &T)) {
-    let list = format_list(members, |out, (position, value)| {
-        out.push_str(&format!("\"{position}\":"));
-        write(out, value);
-    });
+/// Appends an object of `members`, a position and its value in JSON.
+fn write_members(out: &mut String, members: impl Iterator<Item = (usize, String)>) {
     out.push('{');
-    out.push_str(&list[1..list.len() - 1]);
+    for (nth, (position, value)) in members.enumerate() {
+        let comma = if nth > 0 { "," } else { "" };
+        out.push_str(&format!("{comma}\"{position}\":{value}"));
+    }
     out.push('}');
 }
 
@@ -819,6 +835,7 @@ fn write_members<T>(out: &mut String, members: &[(usize, T)], write: impl Fn(&mu
 mod tests {
     use super::*;
     use crate::pyvalue::loads;
+    use crate::waiting::REQUEST;
     use crate::waiting::tests::{ID, make_vault, write};
 
     #[test]
