@@ -142,6 +142,9 @@ impl WaitingList {
     fn judge_again(&mut self, project: &mut Project, listing: &Listing) -> bool {
         let clock = (project.now() * 1000.0) as u64;
         let mut reader = project.read(listing);
+        if self.version == 0 {
+            reader.open_requests();
+        }
         let found = listing.reviews();
         let mut former = mem::take(&mut self.held).into_iter();
         self.held.reserve_exact(found.len());

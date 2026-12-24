@@ -18,12 +18,14 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fs, io};
 
 use crate::fault;
 use crate::order;
+use crate::project::STACK;
 use crate::pypath::{self, Resolver, plain};
 use crate::pytext::{parse_iso, read_number};
 use crate::pyvalue::{self, Value, codes, from_os, to_os};
@@ -33,6 +35,10 @@ use crate::status::Turns;
 /// How long an answered review takes revisions after its newest answer.
 pub const REVISE_SECONDS: f64 = 24.0 * 3600.0;
 const STAMP: usize = 15;
+/// The most request files whose first open is left to the one reading.
+const MANY_REQUESTS: usize = 32;
+/// The threads that open more of them.
+const OPENERS: usize = 8;
 /// A time younger than this may stay the same at the next change: a file
 /// system counts time in steps, of up to 2 s.
 const STEP: f64 = 2.0;
@@ -742,6 +748,7 @@ impl Project {
     pub fn list_open(&mut self) -> io::Result<OpenReviews> {
         let listing = self.list_folder()?;
         let mut reader = self.read(&listing).in_any_case();
+        reader.open_requests();
         let mut found = Vec::new();
         let mut last_aged: Option<f64> = None;
         for Entry { name, .. } in &listing.0 {
@@ -936,6 +943,29 @@ impl<'a> Reader<'a> {
             None => self.cache.turns.remove(session),
         };
         record
+    }
+
+    /// Opens the request files on several threads when none was read and they are
+    /// many: the first open of a file waits on the system, and a later one does not.
+    pub fn open_requests(&self) {
+        if !self.cache.requests.is_empty() || self.listing.requests().count() <= MANY_REQUESTS {
+            return;
+        }
+        let paths: Vec<PathBuf> = self.listing.requests().map(|name| self.review.join(to_os(name))).collect();
+        let (paths, next) = (Arc::new(paths), Arc::new(AtomicUsize::new(0)));
+        let start = |_| {
+            let (paths, next, progress) = (Arc::clone(&paths), Arc::clone(&next), fault::progress());
+            let open = move || {
+                progress.into_iter().for_each(fault::follow);
+                while let Some(path) = paths.get(next.fetch_add(1, Relaxed)) {
+                    fault::tick();
+                    let _ = fs::read(path);
+                }
+            };
+            fault::spawn("open", STACK, Box::new(open)).ok()
+        };
+        let threads: Vec<_> = (0..OPENERS).filter_map(start).collect();
+        threads.into_iter().for_each(|thread| drop(thread.join()));
     }
 
     /// Drops what was read from the files that are gone, and from the pages that no

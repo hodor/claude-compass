@@ -130,6 +130,11 @@ pub fn follow(progress: Arc<Progress>) {
     PROGRESS.with(|current| *current.borrow_mut() = Some(progress));
 }
 
+/// What this thread reports its reads to.
+pub fn progress() -> Option<Arc<Progress>> {
+    PROGRESS.with(|current| current.borrow().clone())
+}
+
 /// Whether this thread reports its reads.
 pub fn is_followed() -> bool {
     PROGRESS.with(|current| current.borrow().is_some())
