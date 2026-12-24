@@ -103,8 +103,8 @@ pub fn unique_end(end: &str) -> io::Result<String> {
 /// The turn to write a file, given back when it is dropped.
 pub struct Turn {
     lock: PathBuf,
-    /// The time of the lock. One that is `LOCK_TIME` later is of a writer that
-    /// took the turn over.
+    /// The time of the lock. One that is later by half of `LOCK_TIME` or more is of
+    /// a writer that took the turn over.
     made: Option<SystemTime>,
 }
 

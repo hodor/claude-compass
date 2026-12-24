@@ -236,7 +236,7 @@ impl Document<'_> {
     }
 }
 
-fn is_not_whole(path: &Path) -> Fault {
+fn refuse_not_whole(path: &Path) -> Fault {
     Fault::refused(format!("{} is absent or not yet whole", name_of(path)))
 }
 
@@ -257,7 +257,7 @@ fn read_notes(path: &Path) -> Result<Option<Value>, Fault> {
             fault::rest(REST);
         }
     }
-    Err(is_not_whole(path))
+    Err(refuse_not_whole(path))
 }
 
 /// Reads the notes file of `document` in its turn, lets `change` change what it
@@ -282,7 +282,7 @@ fn change_notes(
     if fs::read(&path).is_ok_and(|held| held == text.as_bytes()) {
         return Ok(());
     }
-    read_notes(&path)?.map(drop).ok_or_else(|| is_not_whole(&path))
+    read_notes(&path)?.map(drop).ok_or_else(|| refuse_not_whole(&path))
 }
 
 /// Moves the members of `from` to `to`.
@@ -488,7 +488,7 @@ fn index(notes: &[Value]) -> HashMap<String, usize> {
 }
 
 /// How many page loads `page_ids` of a notes file holds.
-const LOADS: usize = 64;
+const PAGES_KEPT: usize = 64;
 
 /// The name of the page load that `message` comes from, "" when it gives none.
 fn read_view(message: &Value) -> &str {
@@ -547,7 +547,7 @@ impl<'a> Names<'a> {
         }
         let mut pages = take_object(body, "page_ids");
         pages.remove(self.origin.view);
-        let extra = (pages.len() + 1).saturating_sub(LOADS);
+        let extra = (pages.len() + 1).saturating_sub(PAGES_KEPT);
         let oldest: Vec<String> = pages.iter().take(extra).map(|(view, _)| view.clone()).collect();
         for view in oldest {
             pages.remove(&view);
@@ -851,7 +851,7 @@ fn save_widget(document: &Document<'_>, record: Value, fields: Option<&Value>) -
         let choice = picked.filter(|picked| picked.as_str() != Some("-"));
         given = Some(check_answer(record.get("id"), choice, record.get("text"), fields)?);
     }
-    let refused = if given.is_some() { 409 } else { 400 };
+    let refused_status = if given.is_some() { 409 } else { 400 };
     // An answer is stored even when the rest of the record cannot be.
     let unstorable = write_json(&record).err();
     if let (Some(fault), None) = (&unstorable, &given) {
@@ -885,7 +885,7 @@ fn save_widget(document: &Document<'_>, record: Value, fields: Option<&Value>) -
         put_in(body, "widgets", &key, mem::take(&mut held));
         Ok(())
     });
-    saved.map_err(|fault| refusal(if fault.status == 409 { refused } else { fault.status }, &fault.words))?;
+    saved.map_err(|fault| refusal(if fault.status == 409 { refused_status } else { fault.status }, &fault.words))?;
     unstorable.map_or(Ok(()), |fault| refuse(400, &fault.words))
 }
 
@@ -1373,8 +1373,8 @@ mod tests {
         ))
     }
 
-    /// The ids that a page gets which holds `ids`, was loaded with `loaded` and
-    /// sends `sent`.
+    /// The ids of a page that holds `ids`, was loaded with `loaded` and sends
+    /// `sent`, once its notes are claimed among `held`.
     fn name_all(
         ids: &[(String, String)],
         loaded: Option<&[&str]>,
@@ -1478,14 +1478,14 @@ mod tests {
             Some(Value::Dict(pages)) => pages.iter().map(|(view, _)| view.clone()).collect::<Vec<_>>(),
             _ => Vec::new(),
         };
-        for number in 1..LOADS {
+        for number in 1..PAGES_KEPT {
             note(&mut body, &format!("loadnumber{number}"), "n1");
         }
-        assert_eq!((views(&body).len(), views(&body)[0].as_str()), (LOADS, "loadnumber0"), "the oldest went");
+        assert_eq!((views(&body).len(), views(&body)[0].as_str()), (PAGES_KEPT, "loadnumber0"), "the oldest went");
         note(&mut body, "loadnumber1", "n1");
         assert_eq!(views(&body)[1], "loadnumber1", "nothing changed");
         note(&mut body, "loadnumber0", "n3");
-        assert_eq!(views(&body)[LOADS - 1], "loadnumber0");
+        assert_eq!(views(&body)[PAGES_KEPT - 1], "loadnumber0");
         let origin = Origin { view: "loadnumber0", loaded: None, copies: &[] };
         let names = Names::read(&body, &origin);
         assert_eq!((names.get("n1"), names.get("n2"), names.get("n3")), (Some("n7"), None, Some("n9")));

@@ -801,8 +801,8 @@ pub struct Reader<'a> {
     is_deciding: bool,
     /// Why a file could not be read for the decision, None while each could.
     pub unread: Option<String>,
-    /// Why a file was read again for the decision. The folder may hold other files
-    /// by then than the listing says.
+    /// Why the decision waited for a file, None while it did not. The folder may
+    /// hold other files by then than the listing says.
     pub waited: Option<String>,
 }
 

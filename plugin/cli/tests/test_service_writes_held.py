@@ -38,17 +38,17 @@ def project(tmp_path):
     return make_project(tmp_path / "project")
 
 
-def open_answered(open_side, project, count=1, **options):
+def open_answered(open_side, project, count=1):
     """`(side, ids)`: `count` reviews whose questions are all answered."""
     ids = []
     for number in range(count):
         ids.append(project.pair(number, QUESTIONS))
         project.put_notes(ids[-1], [make_note("n1", resolved=True)], answers=ANSWERS)
-    return open_side(project.folder, **options), ids
+    return open_side(project.folder), ids
 
 
 @contextlib.contextmanager
-def held_by_another(path, share, seconds):
+def hold_by_another(path, share, seconds):
     """`test_review_web_edit_links.held_by_another`, tried again while a reader has
     the file open."""
     held, deadline = None, time.monotonic() + 5
@@ -67,11 +67,11 @@ def held_by_another(path, share, seconds):
         held.__exit__(None, None, None)
 
 
-def notes_file(side, rid):
+def find_notes_file(side, rid):
     return reviewlib.review_dir(side.vault) / f"{rid}.notes.{PAGE}.json"
 
 
-def in_thread(ask):
+def run_in_thread(ask):
     """`(thread, answers)` of `ask()`, already asked."""
     answers = []
     thread = threading.Thread(target=lambda: answers.append(ask()))
@@ -79,7 +79,7 @@ def in_thread(ask):
     return thread, answers
 
 
-def unread(why):
+def word_unread(why):
     return f"A file of this review cannot be read now. Try again. ({why})"
 
 
@@ -88,10 +88,10 @@ def test_a_decision_over_a_notes_file_that_stays_torn_says_so_and_writes_nothing
     """Adversarial where: a torn notes file reads as one with no answers, so the
     refusal says that questions are open."""
     side, (rid,) = open_answered(open_side, project)
-    notes_file(side, rid).write_text(TORN_TEXT, encoding="utf-8")
+    find_notes_file(side, rid).write_text(TORN_TEXT, encoding="utf-8")
     before = files_of(side, rid)
     answer = side.ask("POST", side.bar(rid, f"/{kind}"), DECISIONS[kind])
-    assert (answer.status, words(answer)) == (409, unread(f"{rid}.notes.{PAGE}.json is absent or not yet whole"))
+    assert (answer.status, words(answer)) == (409, word_unread(f"{rid}.notes.{PAGE}.json is absent or not yet whole"))
     assert files_of(side, rid) == before
 
 
@@ -99,10 +99,10 @@ def test_a_decision_over_a_notes_file_that_stays_torn_says_so_and_writes_nothing
 def test_a_decision_waits_for_a_notes_file_that_becomes_whole(open_side, project, kind):
     """Adversarial where: the file is read once, or the first reading is kept."""
     side, (rid,) = open_answered(open_side, project)
-    path = notes_file(side, rid)
+    path = find_notes_file(side, rid)
     whole = path.read_bytes()
     path.write_text(TORN_TEXT, encoding="utf-8")
-    thread, answers = in_thread(lambda: side.ask("POST", side.bar(rid, f"/{kind}"), DECISIONS[kind]))
+    thread, answers = run_in_thread(lambda: side.ask("POST", side.bar(rid, f"/{kind}"), DECISIONS[kind]))
     time.sleep(0.3)
     path.write_bytes(whole)
     thread.join()
@@ -119,11 +119,11 @@ def test_a_decision_over_a_held_answer_names_the_file(open_side, project):
         assert side.ask("POST", side.bar(rid, "/verdict"), first).status == 200
     held = [reviewlib.review_dir(side.vault) / f"{rid}.verdict.json" for rid in ids]
     before = files_of(side, ids[0])
-    with held_by_another(held[0], 0, 4):
+    with hold_by_another(held[0], 0, 4):
         answer = side.ask("POST", side.bar(ids[0], "/done"), {})
-    assert (answer.status, words(answer)) == (409, unread(f"{held[0].name} is held open by another process"))
+    assert (answer.status, words(answer)) == (409, word_unread(f"{held[0].name} is held open by another process"))
     assert files_of(side, ids[0]) == before
-    with held_by_another(held[1], 0, 0.3):
+    with hold_by_another(held[1], 0, 0.3):
         assert side.ask("POST", side.bar(ids[1], "/done"), {}).status == 200
 
 
@@ -131,8 +131,8 @@ def test_a_decision_that_waits_holds_up_no_other_request(open_side, project):
     """Adversarial where: the wait is made on the lane or the lock that the other
     reviews and the pages use."""
     side, (rid, other) = open_answered(open_side, project, 2)
-    notes_file(side, rid).write_text(TORN_TEXT, encoding="utf-8")
-    thread, answers = in_thread(lambda: side.ask("POST", side.bar(rid, "/done"), {}))
+    find_notes_file(side, rid).write_text(TORN_TEXT, encoding="utf-8")
+    thread, answers = run_in_thread(lambda: side.ask("POST", side.bar(rid, "/done"), {}))
     time.sleep(0.2)
     record = side.ask("GET", side.bar(other, "/record") + "?document=0")
     note = message(side, other, {"type": "draft", "note": "n1", "text": "typed", "rev": 1})
@@ -145,10 +145,10 @@ def test_a_decision_sees_what_was_written_while_it_waited(open_side, project):
     """Adversarial where: the folder is listed before the wait, so an approval is
     written for a document that a newer review took over during it."""
     side, (rid,) = open_answered(open_side, project)
-    path = notes_file(side, rid)
+    path = find_notes_file(side, rid)
     whole = path.read_bytes()
     path.write_text(TORN_TEXT, encoding="utf-8")
-    thread, answers = in_thread(lambda: side.ask("POST", side.bar(rid, "/verdict"), APPROVE))
+    thread, answers = run_in_thread(lambda: side.ask("POST", side.bar(rid, "/verdict"), APPROVE))
     time.sleep(0.2)
     path.with_name(f"{rid}.moved.0").write_text("", encoding="utf-8")
     path.write_bytes(whole)
@@ -171,11 +171,11 @@ def test_a_record_is_not_saved_over_a_newer_review_that_is_held(open_side, proje
     newer = reviewlib.review_dir(side.vault) / f"{later}.request.json"
     newer.write_text(json.dumps({**request, "id": later}), encoding="utf-8")
     body = {"document": 0, "text": "# Mine\n", "base": hashlib.sha256(b"# Record\n").hexdigest()}
-    with held_by_another(newer, 0, seconds):
+    with hold_by_another(newer, 0, seconds):
         answer = side.ask("POST", side.bar(rid, "/record"), body)
     if side.name == "python" and answer.status == 200:
         pytest.xfail("the Python service does not look again whether the review is over once it waited for the file")
-    said = (409, unread(f"{newer.name} is held open by another process"))
+    said = (409, word_unread(f"{newer.name} is held open by another process"))
     assert (answer.status, words(answer)) == ((410, "the review is closed") if seconds < 1 else said)
     assert record_of(side, 0).read_bytes() == b"# Record\n"
     assert side.ask("POST", side.bar(rid, "/record"), body).status == 410
@@ -193,10 +193,10 @@ def test_a_held_record_is_saved_once_it_is_free_or_left_as_it_was(open_side, pro
         if linked:
             (side.vault / f"other{number}.md").hardlink_to(record_of(side, number))
     body = {"document": 0, "text": "# Mine\n", "base": base}
-    with held_by_another(record_of(side, 0), share, 0.3):
+    with hold_by_another(record_of(side, 0), share, 0.3):
         answer = side.ask("POST", side.bar(ids[0], "/record"), body)
     assert (answer.status, record_of(side, 0).read_bytes()) == (200, b"# Mine\n"), words(answer)
-    with held_by_another(record_of(side, 1), share, 4):
+    with hold_by_another(record_of(side, 1), share, 4):
         answer = side.ask("POST", side.bar(ids[1], "/record"), body)
     assert (answer.status, record_of(side, 1).read_bytes()) == (503, b"# Record\n"), words(answer)
     assert leftovers(side) == []
@@ -208,15 +208,16 @@ def test_a_record_save_that_waited_sees_the_send_made_meanwhile(open_side, proje
     the text is saved while Compass works on a send."""
     side, (rid,) = open_answered(open_side, project)
     body = {"document": 0, "text": "# Mine\n", "base": hashlib.sha256(b"# Record\n").hexdigest()}
-    with held_by_another(record_of(side, 0), 0, 0.6):
-        thread, answers = in_thread(lambda: side.ask("POST", side.bar(rid, "/record"), body))
+    with hold_by_another(record_of(side, 0), 0, 0.6):
+        thread, answers = run_in_thread(lambda: side.ask("POST", side.bar(rid, "/record"), body))
         time.sleep(0.2)
         send = {"id": rid, "n": 1, "index": PAGE, "file": "specs/d0.html", "at": datetime.datetime.now(datetime.timezone.utc).isoformat()}
         side.put(f".compass/tmp/review/{rid}.send.1.json", json.dumps(send), time.time_ns())
     thread.join()
-    if side.name == "rust":
-        assert (answers[0].status, words(answers[0])) == (409, "Compass is working on your send")
-        assert record_of(side, 0).read_bytes() == b"# Record\n"
+    if side.name == "python" and answers[0].status == 200:
+        pytest.xfail("the Python service does not look again for a send once it waited for the record")
+    assert (answers[0].status, words(answers[0])) == (409, "Compass is working on your send")
+    assert record_of(side, 0).read_bytes() == b"# Record\n"
     assert leftovers(side) == []
 
 

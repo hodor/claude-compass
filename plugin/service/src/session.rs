@@ -205,8 +205,14 @@ impl Page {
     }
 }
 
+impl Default for Page {
+    fn default() -> Self {
+        Self::new(None, None)
+    }
+}
+
 /// How many named loads of one document have a session.
-const LOADS: usize = 16;
+const VIEWS_HELD: usize = 16;
 
 /// The sessions of one document: that of the pages which give no name, and those
 /// of the loads that have one, the newest last.
@@ -214,12 +220,6 @@ const LOADS: usize = 16;
 struct Loads {
     unnamed: Arc<Mutex<Page>>,
     named: Vec<(String, Arc<Mutex<Page>>)>,
-}
-
-impl Default for Page {
-    fn default() -> Self {
-        Self::new(None, None)
-    }
 }
 
 type Held = HashMap<(String, usize), Loads>;
@@ -251,7 +251,7 @@ impl Sessions {
         if let Some((_, page)) = loads.named.iter().find(|(name, _)| name == view) {
             return Arc::clone(page);
         }
-        if loads.named.len() == LOADS {
+        if loads.named.len() == VIEWS_HELD {
             loads.named.remove(0);
         }
         let page = Arc::default();
@@ -259,7 +259,7 @@ impl Sessions {
         page
     }
 
-    /// Begins the session of a page that was just served.
+    /// Begins anew the session of the pages with no name, for one just served.
     pub fn replace(&self, id: &str, position: usize, page: Page) {
         self.lock().entry((id.to_string(), position)).or_default().unnamed = Arc::new(Mutex::new(page));
     }
@@ -426,7 +426,7 @@ mod tests {
         let set = |view: &str, rev| sessions.get_load("r", 1, view).lock().unwrap().notes_rev = Some(rev);
         let get = |view: &str| sessions.get_load("r", 1, view).lock().unwrap().notes_rev;
         set("", 1);
-        for number in 0..LOADS as u64 {
+        for number in 0..VIEWS_HELD as u64 {
             set(&format!("load{number}"), number);
         }
         assert_eq!((get("load0"), get("load15"), get("")), (Some(0), Some(15), Some(1)));

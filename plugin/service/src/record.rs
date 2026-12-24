@@ -311,7 +311,7 @@ mod tests {
         fs::hard_link(&one, &two).unwrap();
         let base = digest(b"old words");
         assert_eq!(open_unchanged(&one, &base).err().map(|fault| fault.status), Some(409));
-        assert_eq!(replace(&one, b"mine", &base).err().map(|answer| answer.status), Some(409));
+        assert_eq!(replace(&one, b"mine", &base).err().map(|fault| fault.status), Some(409));
         assert_eq!(fs::read(&two).unwrap(), b"new words");
         assert_eq!(replace(&one, b"mine", &digest(b"new words")).ok(), Some(digest(b"mine")));
         assert_eq!(fs::read(&two).unwrap(), b"mine");

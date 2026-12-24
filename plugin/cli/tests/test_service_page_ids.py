@@ -42,7 +42,7 @@ def read_words(side, rid):
     return {note["id"]: [m["text"] for m in note["messages"]] for note in notes_of(side, rid)["notes"]}
 
 
-def test_the_shared_cases_hold_for_a_page_that_gives_its_name(open_side, project):
+def test_a_save_of_a_named_page_leaves_the_notes_and_ids_that_each_merge_case_gives(open_side, project):
     """Adversarial where: the ids in the file are not those the page is known by,
     or a change of them is not written."""
     cases = CASES["merge_cases"]
@@ -91,8 +91,8 @@ def test_a_note_made_on_a_page_is_sent_once_it_is_saved(open_side, project):
 
 
 def test_the_next_service_knows_the_notes_of_an_open_page(open_side, restart, project):  # noqa: F811
-    """Adversarial where: the map lived in the service that ended, so the words
-    of the page go to the other page's note with the same id."""
+    """Adversarial where: the map lives only in the service, so once that ends the
+    words of the page go to the other page's note with the same id."""
     rid = project.pair(0)
     side = open_side(project.folder, own_process=True)
     named = {"view": VIEW, "loaded": []}
@@ -153,8 +153,8 @@ def test_two_loads_of_a_page_keep_their_copies_and_their_revisions_apart(open_si
 
 
 class Pages:
-    """Random messages of a few loads of one page and of what else writes the
-    notes file."""
+    """A notes file as other writers left it, and random messages of three loads
+    of one page."""
 
     ODD = [None, 7, "n1", {}, [["n1"]]]
 
@@ -170,7 +170,7 @@ class Pages:
         self.ids = draw.choice([None, None, *self.ODD, {VIEW: draw.choice(maps), "": draw.choice(maps)},
                                 {f"load{at:04d}": {"n1": "n2"} for at in range(64)}])
 
-    def file(self):
+    def write_file(self):
         return json.dumps({"notes": self.held, **({} if self.ids is None else {"page_ids": self.ids})})
 
     def step(self, day):
@@ -207,7 +207,7 @@ def test_the_messages_of_several_loads_leave_the_same_files_in_both_services(ope
     ids = []
     for number, held in enumerate(pages):
         ids.append(project.pair(number))
-        project.put(f"{ids[-1]}.{NOTES_FILE}", held.file())
+        project.put(f"{ids[-1]}.{NOTES_FILE}", held.write_file())
     posts = [[held.step(day) for day in range(6, 13)] for held in pages]
     side = open_side(project.folder)
 
