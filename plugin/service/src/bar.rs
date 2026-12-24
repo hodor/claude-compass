@@ -10,7 +10,7 @@ use std::mem;
 use std::path::Path;
 
 use crate::fault;
-use crate::pages::{channel_key, refuse_unlisted};
+use crate::pages::{channel_key, refuse_missing, refuse_unlisted};
 use crate::project::Memory;
 use crate::proof::review_token;
 use crate::pytext::unescape;
@@ -22,10 +22,10 @@ use crate::status::{AnswerState, word_status};
 use crate::waiting::{Project, REQUEST, Reader, Request, Verdict, Waiting, beside, join_words, split_extension, strip};
 use crate::waitlist::{WaitingList, is_listed};
 
-pub const ROUTES: &[Route] = &[row("", open_bar), row("waiting", list_waiting)];
+pub const ROUTES: &[Route] = &[row("", Lane::Page, open_bar), row("waiting", Lane::Read, list_waiting)];
 
-const fn row(tail: &'static str, run: Run) -> Route {
-    Route { method: "GET", shape: Shape::Bar(tail), access: Access::Token, lane: Lane::Read, body: Body::None, run }
+const fn row(tail: &'static str, lane: Lane, run: Run) -> Route {
+    Route { method: "GET", shape: Shape::Bar(tail), access: Access::Token, lane, body: Body::None, run }
 }
 
 const FRAMES: &str = "Content-Security-Policy: frame-ancestors 'self'\r\nX-Frame-Options: SAMEORIGIN\r\n";
@@ -208,7 +208,7 @@ fn make_bar(call: &mut Call<'_>) -> Result<String, Answer> {
     let (listing, is_news) = list.list_again(files, changed.iter().map(String::as_str)).map_err(refuse_unlisted)?;
     call.ground.wakes |= is_news;
     let mut reader = files.read(&listing).in_any_case().for_one();
-    let (name, request) = reader.find(id).ok_or_else(|| Answer::refusal_with(404, "no such review"))?;
+    let (name, request) = reader.find(id).map_err(refuse_missing)?;
     if !reader.is_located(&request) {
         return Err(Answer::refusal_with(404, "the review's documents cannot be placed"));
     }

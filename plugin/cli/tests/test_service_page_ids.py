@@ -155,6 +155,83 @@ def test_two_loads_of_a_page_keep_their_copies_and_their_revisions_apart(open_si
     assert notes_of(side, rid)["notes"][0]["resolved"] is True
 
 
+def save_alone(side, rid, held, note, **fields):
+    """The notes of the file that holds `held` once a page the service does not
+    remember saved `note`."""
+    put_notes(side, rid, held)
+    assert message(side, rid, {"type": "notes", "notes": [note], **fields}).status == 200
+    return notes_of(side, rid)["notes"]
+
+
+def test_a_save_takes_from_a_page_the_fields_that_the_person_changed_there(open_side, project):
+    """Adversarial where: a page that the service forgot takes back what others
+    changed, or a place that the page worked out reads as a move."""
+    side = open_side(project.folder) if project.pair(0) else None
+    rid = project.name(0)
+    ours = make_note("n1", messages=[say("ours", 1)])
+    theirs = {**ours, "resolved": True, "anchor": {**ours["anchor"], "card_id": "c-moved"}}
+    views = iter(f"loadnumber{at:03d}" for at in range(100))
+
+    def save(held, note, **fields):
+        return save_alone(side, rid, [held], note, view=next(views), loaded=["n1"], **fields)[0]
+
+    for names, resolved, card in (([], True, "c-moved"), (["resolved", 5], False, "c-moved"),
+                                  (["anchor"], True, ours["anchor"]["card_id"])):
+        note = save(theirs, ours, changed={"n1": names})
+        assert (note["resolved"], note["anchor"]["card_id"]) == (resolved, card), names
+    for damaged in ({}, {"changed": None}, {"changed": ["n1"]}, {"changed": {"n1": "anchor"}}, {"changed": {}}):
+        assert save(theirs, ours, **damaged)["resolved"] is False, damaged
+    assert save_alone(side, rid, [theirs], ours, changed={"n1": []})[0]["resolved"] is False, "a page with no name"
+    spotted = {**ours, "anchor": {**ours["anchor"], "slide_id": "s1", "spot": {"x": 0.5, "y": 0.5}}}
+    assert save(ours, spotted, changed={"n1": []})["anchor"] == spotted["anchor"]
+    assert save(theirs, spotted, changed={"n1": []})["anchor"] == theirs["anchor"]
+
+
+def test_a_mark_of_another_load_is_not_that_of_a_page_with_no_name(open_side, project):
+    """Adversarial where: two empty marks on one card become one, and the words of
+    the older page go to the mark of the newer one."""
+    ids = [project.pair(number) for number in range(4)]
+    side = open_side(project.folder)
+    mark = make_note("n1", messages=[])
+    other = {**make_note("n1", messages=[say("words", 1)]), "anchor": {**mark["anchor"], "card_id": "c-other"}}
+    files = ([mark], [other, {**mark, "id": "n2"}])
+    cases = [(held, is_made) for held in files for is_made in (True, False)]
+    for rid, (held, is_made) in zip(ids, cases):
+        put_notes(side, rid, held, page_ids={VIEW: {"n1": held[-1]["id"]}} if is_made else {})
+        assert message(side, rid, {"type": "notes", "notes": [mark]}).status == 200
+        assert len(notes_of(side, rid)["notes"]) == len(held) + is_made
+
+
+def test_the_newest_loads_stay_in_the_file_and_each_one_with_an_empty_mark(open_side, project):
+    """Adversarial where: the file grows with each load, or a load whose mark has no
+    words is forgotten, so that its next save stores the mark again."""
+    rid = project.pair(0)
+    side = open_side(project.folder)
+    bare, deleted = make_note("n1", messages=[]), make_note("n2", messages=[], deleted=True)
+    emptied = {**make_note("n3", messages=[say("gone", 1)]), "removed": [{"author": "human", "at": say("gone", 1)["at"]}]}
+    said = make_note("n4", messages=[say("kept", 2)])
+    loads = {f"loadnumber{at:03d}": {"n1": f"n{1 + at % 4}"} for at in range(70)}
+    put_notes(side, rid, [bare, deleted, emptied, said], page_ids=loads)
+    mine = make_note("n1", messages=[say("mine", 3)])
+    assert message(side, rid, {"type": "notes", "notes": [mine], "view": VIEW, "loaded": []}).status == 200
+    kept = [view for at, view in enumerate(loads) if at >= 7 or at % 4 in (0, 2)]
+    assert list(notes_of(side, rid)["page_ids"]) == [*kept, VIEW]
+
+
+def test_a_draft_is_older_only_than_one_of_the_same_note(open_side, project):
+    rid = project.pair(0)
+    project.put_notes(rid, [make_note("n1"), make_note("n2")])
+    side = open_side(project.folder)
+
+    def draft(note, text, rev):
+        post = {"type": "draft", "note": note, "text": text, "view": VIEW, "loaded": ["n1", "n2"]}
+        return message(side, rid, post if rev is None else {**post, "rev": rev}).status
+
+    assert [draft("n2", "later", 7), draft("n1", "first", 6), draft("n1", "older", 5), draft("n1", "same", 6),
+            draft("n1", "no rev", None), draft("n2", "old", 6)] == [200, 200, 409, 200, 200, 409]
+    assert notes_of(side, rid)["drafts"] == {"n2": "later", "n1": "no rev"}
+
+
 def load_page(side, review):
     """What the page of `review` starts from, as one more load of it is served."""
     return read_state(side.ask("GET", side.page(review.rid, 0)))

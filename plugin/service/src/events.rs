@@ -14,6 +14,7 @@ use std::{fs, io, iter, mem};
 use sha2::{Digest, Sha256};
 
 use crate::http::{Head, write_head, write_stream_head};
+use crate::pages::refuse_missing;
 use crate::project::{Memory, PAGES, next_serial, note_change};
 use crate::pyvalue::{Form, Value, dumps, loads, to_os, write_string};
 use crate::routes::{Access, Body, Call, Check, Ground, Hold, Lane, News, Route, Served, Shape};
@@ -63,12 +64,11 @@ const LOOK_LASTS: Duration = Duration::from_millis(100);
 /// The folder of the document of the page that `call` addresses, a page of a
 /// review that is not over; None when it is not watched.
 pub fn find_page_folder(call: &mut Call<'_>) -> Result<Option<PathBuf>, Answer> {
-    call.ground.memory.files.open_page(&call.address.id, &call.address.position).map_err(|refused| {
-        Answer::refusal(match refused {
-            NoPage::Over => 410,
-            NoPage::NotANumber => 400,
-            NoPage::Unknown | NoPage::NotListed => 404,
-        })
+    call.ground.memory.files.open_page(&call.address.id, &call.address.position).map_err(|refused| match refused {
+        NoPage::Missing(why) => refuse_missing(why),
+        NoPage::Over => Answer::refusal(410),
+        NoPage::NotANumber => Answer::refusal(400),
+        NoPage::NotListed => Answer::refusal(404),
     })
 }
 
@@ -96,7 +96,7 @@ fn open_stream(call: &mut Call<'_>) -> Result<Served, Answer> {
         let files = &mut ground.memory.files;
         let listing = files.list_folder().unwrap_or_else(|_| files.list_request(&address.id));
         let mut reader = files.read(&listing);
-        let (_, request) = reader.find(&address.id)?;
+        let (_, request) = reader.find(&address.id).ok()?;
         Some(Document { path: reader.locate(&request, position)?, served, seen: None, differs: false })
     });
     let notes = format!("{}.notes.{position}.json", address.id);

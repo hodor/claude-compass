@@ -12,6 +12,7 @@ import datetime
 import hashlib
 import json
 import random
+import re
 import sys
 import threading
 import time
@@ -129,41 +130,54 @@ def test_a_decision_over_a_held_answer_names_the_file(open_side, project):
 
 
 @WINDOWS_ONLY
-def test_a_review_whose_request_is_held_is_no_unknown_review(open_side, project):
-    """Adversarial where: a held request file reads as one that is not there, so
-    the page is told that its review is unknown and drops what it had to say."""
-    side, ids = open_answered(open_side, project, 2)
-    held = [reviewlib.review_dir(side.vault) / f"{rid}.request.json" for rid in ids]
+def ask_for_review(side, rid):
+    """What each kind of request for the review `rid` is answered: a post of the
+    page and of the bar, then what is read of it."""
     typed = {"type": "draft", "note": "n1", "text": "typed", "rev": 1}
-    with hold_by_another(held[0], 0, 0.3):
-        short = message(side, ids[0], typed)
-    with hold_by_another(held[1], 0, 4):
-        answers = [message(side, ids[1], typed), side.ask("POST", side.bar(ids[1], "/done"), {}),
-                   side.ask("GET", side.bar(ids[1], "/record") + "?document=0")]
-    assert message(side, project.name(7), typed).status == 404
-    if side.name == "python" and answers[0].status == 404:
-        pytest.xfail("the Python service says that a review whose request is held is unknown")
+    posts = [message(side, rid, typed), side.ask("POST", side.bar(rid, "/done"), {})]
+    return posts, [side.ask("GET", path) for path in (
+        side.page(rid, PAGE), side.bar(rid), side.bar(rid, "/record") + "?document=0")]
+
+
+def test_a_review_whose_request_cannot_be_read_is_no_unknown_review(open_side, project):
+    """Adversarial where: a held or torn request file reads as one that is not
+    there, so the page is told that its review is unknown and drops what it had to
+    say."""
+    side, ids = open_answered(open_side, project, 3)
+    paths = [reviewlib.review_dir(side.vault) / f"{rid}.request.json" for rid in ids]
+    with hold_by_another(paths[0], 0, 0.3):
+        short = message(side, ids[0], {"type": "draft", "note": "n1", "text": "typed", "rev": 1})
     assert short.status == 200, words(short)
-    assert [(answer.status, words(answer)) for answer in answers] == [
-        (409, word_unread(f"{held[1].name} is held open by another process"))] * 3
+    with hold_by_another(paths[1], 0, 6):
+        posts, _ = ask_for_review(side, ids[1])
+    assert [(answer.status, words(answer)) for answer in posts] == [
+        (409, word_unread(f"{paths[1].name} is held open by another process"))] * 2
     assert "drafts" not in notes_of(side, ids[1])
+    paths[2].write_bytes(b"{torn")
+    for answer in sum(ask_for_review(side, ids[2]), []):
+        assert (answer.status, words(answer)) == (409, word_unread(paths[2].name))
+    assert side.ask("GET", side.page(ids[2], PAGE, "/events")).status == 409
+    for answer in sum(ask_for_review(side, project.name(7)), []):
+        assert (answer.status, words(answer)) == (404, "no such review")
 
 
-def test_a_page_whose_notes_are_held_is_not_shown_as_one_without_notes(open_side, project):
+def test_a_page_whose_notes_cannot_be_read_says_so_and_loads_again(open_side, project):
     """Adversarial where: the page is drawn empty over a file that holds words, and
     the human believes that they are lost."""
     side, ids = open_answered(open_side, project, 2)
-    held = [find_notes_file(side, rid) for rid in ids]
-    with hold_by_another(held[0], 0, 0.3):
-        short = side.ask("GET", side.page(ids[0], PAGE))
-    with hold_by_another(held[1], 0, 4):
-        long = side.ask("GET", side.page(ids[1], PAGE))
-    again = side.ask("GET", side.page(ids[1], PAGE))
-    if side.name == "python" and long.status == 200:
-        pytest.xfail("the Python service shows a page whose notes are held as one without notes")
-    assert (long.status, words(long)) == (503, "the notes of this page cannot be read now")
-    for rid, answer in ((ids[0], short), (ids[1], again)):
-        shown = [note["id"] for note in read_state(answer)["saved"]["notes"]]
+    held, torn = (find_notes_file(side, rid) for rid in ids)
+    whole = torn.read_bytes()
+    torn.write_text(TORN_TEXT, encoding="utf-8")
+    with hold_by_another(held, 0, 2):
+        answers = [side.ask("GET", side.page(rid, PAGE)) for rid in ids]
+    for answer in answers:
+        text = answer.body.decode("utf-8")
+        assert answer.status == 503 and read_state(answer) is None
+        assert "Your notes cannot be read at this moment." in text
+        assert re.search('http-equiv="refresh" content="1"', text)
+    torn.write_bytes(whole)
+    for rid in ids:
+        shown = [note["id"] for note in read_state(side.ask("GET", side.page(rid, PAGE)))["saved"]["notes"]]
         assert shown and shown == [note["id"] for note in notes_of(side, rid)["notes"]]
 
 

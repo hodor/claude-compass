@@ -1247,7 +1247,7 @@ impl Server {
         };
         project.worker.refused = project.worker.refused.saturating_add(1);
         let (assets, refused) = (Arc::clone(&project.shared.assets), project.worker.refused);
-        let read = Box::new(move || Done::Answer(reload::build(&assets, refused)));
+        let read = Box::new(move || Done::Answer(reload::build(&assets, "unreachable", reload::wait_after(refused))));
         let whom = For { port, token, limit: READ_LIMIT };
         if !self.apart.start(whom, Context::Service, read, &self.reply_sender, &self.waker) {
             self.reply(token, reload::build_bare(refused));

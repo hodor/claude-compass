@@ -46,6 +46,20 @@ impl Fault {
     }
 }
 
+/// `error` with the name of the file `path` that it is about.
+#[cold]
+#[inline(never)]
+pub fn name_error(error: &io::Error, path: &Path) -> String {
+    format!("{error}: {}", name_of(path))
+}
+
+/// The refusal of a write to `path`, a file of a review, that `error` stopped.
+#[cold]
+fn cannot_write(error: &io::Error, path: &Path) -> Fault {
+    let words = format!("the review files could not be written ({})", name_error(error, path));
+    Fault { status: 503, words, is_taken: error.kind() == io::ErrorKind::AlreadyExists }
+}
+
 impl From<io::Error> for Fault {
     #[cold]
     #[inline(never)]
@@ -218,19 +232,19 @@ fn write_draft(path: &Path, text: &str) -> io::Result<Draft> {
 /// Replaces the file `path` by one that holds `text`: a reader meets the old file
 /// or the new one.
 pub fn write_whole(path: &Path, text: &str) -> Result<(), Fault> {
-    let draft = write_draft(path, text)?;
+    let draft = write_draft(path, text).map_err(|error| cannot_write(&error, path))?;
     persist(&mut || fs::rename(&draft.0, path)).map_err(|error| match is_held(&error) {
         true => Fault::refused(format!("{} is held open by another process", name_of(path))),
-        false => error.into(),
+        false => cannot_write(&error, path),
     })
 }
 
 /// Makes the file `path`, whole from its first moment. A fault that `is_taken`
 /// when it is there, and it is left as it is.
 pub fn write_new(path: &Path, text: &str) -> Result<(), Fault> {
-    let draft = write_draft(path, text)?;
+    let draft = write_draft(path, text).map_err(|error| cannot_write(&error, path))?;
     fault::tick();
-    Ok(fs::hard_link(&draft.0, path)?)
+    fs::hard_link(&draft.0, path).map_err(|error| cannot_write(&error, path))
 }
 
 #[cfg(test)]

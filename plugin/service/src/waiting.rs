@@ -414,10 +414,22 @@ pub enum Standing {
     Over,
 }
 
+/// What a request is told that needs a file which cannot be read, for the reason
+/// `why`.
+pub fn word_unread(why: &str) -> String {
+    format!("A file of this review cannot be read now. Try again. ({why})")
+}
+
+/// The status and the words of the answer to a request for a review that
+/// `Reader::find` did not find, for the reason `why`.
+pub fn word_missing(why: Option<String>) -> (u16, String) {
+    why.map_or_else(|| (404, "no such review".to_string()), |why| (409, word_unread(&why)))
+}
+
 /// Why the page of a review is not to be opened.
 pub enum NoPage {
-    /// No request file names the review.
-    Unknown,
+    /// The review was not found, for the reason that `Reader::find` gives.
+    Missing(Option<String>),
     /// The review is over.
     Over,
     /// The place of the document in the request is not written as a number.
@@ -781,7 +793,10 @@ impl Project {
     pub fn open_page(&mut self, id: &str, position: &str) -> Result<Option<PathBuf>, NoPage> {
         let listing = self.list_folder().unwrap_or_else(|_| self.list_request(id));
         let mut reader = self.read(&listing).in_any_case().for_one();
-        let (name, request) = reader.find(id).ok_or(NoPage::Unknown)?;
+        // A held request is waited for, once for a page.
+        reader.decide(true);
+        let (name, request) = reader.find(id).map_err(NoPage::Missing)?;
+        reader.decide(false);
         // With a file that cannot be read now, nothing says that it is over.
         if reader.has_ended(&name) && reader.is_whole {
             return Err(NoPage::Over);
@@ -930,10 +945,13 @@ impl<'a> Reader<'a> {
     }
 
     /// Reads for a decision from here on, or no longer. The newer requests are
-    /// looked for again: one that was held is not in the index.
+    /// looked for again where a file could not be read: a request that was held is
+    /// not in the index.
     pub fn decide(&mut self, is_deciding: bool) {
         self.is_deciding = is_deciding;
-        self.later = None;
+        if !self.is_whole {
+            self.later = None;
+        }
     }
 
     /// The request in the file `name`, None for one that is not there or is not a
@@ -1581,7 +1599,7 @@ pub mod tests {
         assert!(project.list_folder().is_err() && project.list_open().is_err());
         assert!(project.read_waiting().is_err() && project.read_rows(1.0, 1).is_err());
         assert!(project.open_page(ID, "0").is_ok(), "the request file says that the review is open");
-        assert!(matches!(project.open_page("other", "0"), Err(NoPage::Unknown)));
+        assert!(matches!(project.open_page("other", "0"), Err(NoPage::Missing(None))));
         drop(held);
         assert_eq!(project.list_open().unwrap().0.len(), 1);
         fs::remove_dir_all(&folder).unwrap();

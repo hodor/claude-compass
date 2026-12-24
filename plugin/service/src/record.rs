@@ -10,7 +10,7 @@ use std::time::Instant;
 use sha2::{Digest, Sha256};
 
 use crate::fault;
-use crate::locks::{Draft, Fault, LOCK_TIME, REST, name_of, persist, refusal, unique_end, write_bytes};
+use crate::locks::{Draft, Fault, LOCK_TIME, REST, name_error, name_of, persist, refusal, unique_end, write_bytes};
 use crate::proof::hex;
 use crate::pyvalue::{Form, Value, codes, dumps, hold};
 use crate::routes::Call;
@@ -25,12 +25,13 @@ use crate::writes::{
 /// and number.
 static SAVING: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
-fn cannot_read(error: io::Error) -> Fault {
-    refusal(503, &format!("the record could not be read ({error})"))
+/// The refusals of a record `path` that `error` keeps from being read, or written.
+fn cannot_read(path: &Path) -> impl Fn(io::Error) -> Fault {
+    move |error| refusal(503, &format!("the record could not be read ({})", name_error(&error, path)))
 }
 
-fn cannot_write(error: impl std::fmt::Display) -> Fault {
-    refusal(503, &format!("the record could not be written ({error})"))
+fn cannot_write(path: &Path) -> impl Fn(io::Error) -> Fault {
+    move |error| refusal(503, &format!("the record could not be written ({})", name_error(&error, path)))
 }
 
 fn is_changed() -> Fault {
@@ -90,7 +91,7 @@ pub fn load(call: &mut Call<'_>) -> Result<String, Fault> {
     }
     let record = find_record(&mut reader, &request, position)?;
     fault::tick();
-    let data = fs::read(record).map_err(cannot_read)?;
+    let data = fs::read(&record).map_err(cannot_read(&record))?;
     let hash = digest(&data);
     let text = String::from_utf8(data).map_err(|_| refusal(422, "the record is not UTF-8 text"))?;
     let text = dumps(&Value::Str(hold(text)), Form::Line).unwrap_or_default();
@@ -144,7 +145,7 @@ struct Saving((u64, u64));
 
 impl Saving {
     fn take(path: &Path) -> Result<Self, Fault> {
-        let (file, _) = identify(path).map_err(cannot_read)?;
+        let (file, _) = identify(path).map_err(cannot_read(path))?;
         let until = Instant::now() + LOCK_TIME;
         loop {
             let mut held = SAVING.lock().unwrap_or_else(PoisonError::into_inner);
@@ -207,39 +208,39 @@ fn look_at(path: &Path) -> io::Result<((u64, u64), u64)> {
 /// with several is written in place, so that each name shows it, with a copy of
 /// its old bytes beside it until the disk has the new ones.
 fn replace(path: &Path, data: &[u8], base: &str) -> Result<String, Fault> {
-    let (_, names) = identify(path).map_err(cannot_read)?;
+    let (_, names) = identify(path).map_err(cannot_read(path))?;
     let beside = |end: &str| {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         unique_end(end).map(|end| path.with_file_name(format!(".{name}{end}")))
     };
-    let old = read_whole(path).map_err(cannot_read)?;
+    let old = read_whole(path).map_err(cannot_read(path))?;
     if digest(&old) != base {
         return Err(is_changed());
     }
     if names > 1 {
         let backup = beside(".compass-backup").and_then(|backup| Draft::write(backup, &old, true));
-        let backup = backup.map_err(cannot_write)?;
+        let backup = backup.map_err(cannot_write(path))?;
         let mut file = open_unchanged(path, base)?;
         // It stays when this process ends or fails before the disk has the new text.
         let backup = backup.keep();
         if let Err(error) = write_over(path, &mut file, data) {
             let kept = name_of(&backup);
-            return Err(cannot_write(format!(
-                "the record may be half written; its old text is kept in {kept} ({error})"
-            )));
+            let why = name_error(&error, path);
+            let words = format!("the record may be half written; its old text is kept in {kept} ({why})");
+            return Err(refusal(503, &format!("the record could not be written ({words})")));
         }
         drop(file);
         let _ = persist(&mut || fs::remove_file(&backup));
     } else {
         let staged = beside(".compass-save").and_then(|staged| Draft::write(staged, data, true));
-        let staged = staged.map_err(cannot_write)?;
+        let staged = staged.map_err(cannot_write(path))?;
         let mut is_stale = false;
         let moved = persist(&mut || {
             // Another program that held the file may have written to it.
             is_stale = digest(&fs::read(path)?) != base;
             if is_stale { Ok(()) } else { fs::rename(&staged.0, path) }
         });
-        moved.map_err(cannot_write)?;
+        moved.map_err(cannot_write(path))?;
         if is_stale {
             return Err(is_changed());
         }
@@ -266,7 +267,7 @@ fn open_unchanged(path: &Path, base: &str) -> Result<File, Fault> {
         let file = opened.insert(OpenOptions::new().read(true).write(true).open(path)?);
         file.read_to_end(&mut held).map(drop)
     });
-    read.map_err(cannot_write)?;
+    read.map_err(cannot_write(path))?;
     opened.filter(|_| digest(&held) == base).ok_or_else(is_changed)
 }
 

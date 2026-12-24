@@ -161,9 +161,10 @@ pub fn proposals_of(notes: &[Value]) -> BTreeSet<Proposal> {
 
 /// One open page.
 pub struct Page {
-    /// The highest revision saved of the notes and of the draft.
+    /// The highest revision saved of the notes, and that of the draft of each note
+    /// by the page's id of it.
     pub notes_rev: Option<u64>,
-    pub draft_rev: Option<u64>,
+    pub draft_revs: Vec<(String, u64)>,
     /// The JSON of each note as the page last had it, by the page's id of it.
     pub base: HashMap<String, String>,
     pub known: Known,
@@ -183,7 +184,7 @@ impl Page {
     pub fn new(text: Option<&str>, body: Option<&Value>) -> Self {
         let mut page = Self {
             notes_rev: None,
-            draft_rev: None,
+            draft_revs: Vec::new(),
             base: HashMap::new(),
             known: Known::new(),
             text: text.map(mark),

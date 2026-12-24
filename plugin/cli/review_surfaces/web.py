@@ -2630,6 +2630,7 @@ def _build_words(types):
     """What `words.json` holds: the words, limits, icons and file types that the
     review service shows or applies. `types` are the widget type names."""
     import reviewfiles
+    import reviewserve
 
     return {
         "states": STATE_WORDS,
@@ -2658,6 +2659,7 @@ def _build_words(types):
         "finish_hint": FINISH_HINT,
         "open_go_words": OPEN_GO_WORDS,
         "unreachable": UNREACHABLE_WORDS,
+        "unread": reviewserve.UNREAD_WORDS,
         "landing": LANDING,
         "limits": {"waiting_shown": WAITING_SHOWN, "title_bytes": TITLE_BYTES, "title_chars": TITLE_CHARS,
                    "activity_chars": ACTIVITY_CHARS},
