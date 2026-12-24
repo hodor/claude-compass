@@ -62,6 +62,12 @@ import proctree
 
 BINARY = "compass-review-service"
 SERVICE_BIN = Path(__file__).resolve().parent.parent / "service" / "bin"
+# The scripts, styles and words that the service shows, as `web.write_assets`
+# writes them.
+SERVICE_ASSETS = SERVICE_BIN.with_name("assets")
+# `{"digest", "stamp"}` of the assets beside it; in the Compass home, of those
+# the service shows.
+ASSETS_RECORD = "assets.json"
 MANIFEST = "manifest.json"
 STAGING_PREFIX = ".new-"
 # Far longer than a client takes to write one binary.
@@ -207,27 +213,28 @@ def retry_while_refused(action):
             time.sleep(0.01)
 
 
-def _write_copy(folder, name, data, digest):
-    """Puts an executable `name` holding `data`, whose SHA-256 is `digest`, into
-    `folder`. The folder is built under a temporary name and renamed into place.
-    Where that rename is refused, the file is moved into the folder, unless the
-    folder already holds it, as after another client's write."""
+def _write_copy(folder, files, mode):
+    """Puts `files`, `{name: bytes}`, into `folder` with the mode `mode`. The
+    folder is built under a temporary name and renamed into place. Where that
+    rename is refused, each file is moved into the folder, unless the folder
+    already holds it, as after another client's write."""
     folder.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=STAGING_PREFIX, dir=folder.parent))
     try:
-        binary = staging / name
-        binary.write_bytes(data)
-        binary.chmod(0o755)
+        for name, data in files.items():
+            (staging / name).write_bytes(data)
+            (staging / name).chmod(mode)
         try:
             os.rename(staging, folder)
         except OSError:
             folder.mkdir(exist_ok=True)
 
-            def put():
-                if not _holds(folder / name, digest):
-                    os.replace(binary, folder / name)
+            def put(name, data):
+                if not _holds(folder / name, hashlib.sha256(data).hexdigest()):
+                    os.replace(staging / name, folder / name)
 
-            retry_while_refused(put)
+            for name, data in files.items():
+                retry_while_refused(lambda name=name, data=data: put(name, data))
     finally:
         shutil.rmtree(staging, ignore_errors=True)
 
@@ -255,9 +262,9 @@ def _is_own_folder(path):
 
 
 def _remove_unused_copies(root, kept):
-    """Removes under `root` each copy, other than `kept`, that no live process
-    uses, and each staging folder older than `STAGING_SECONDS`. A copy is a
-    folder named by a SHA-256. Its binary goes first, so where the removal of a
+    """Removes under `root` each copy, of a binary or of the assets, that is not
+    in `kept` and no live process uses, and each staging folder older than
+    `STAGING_SECONDS`. A copy is a folder named by a SHA-256. A binary goes first, so where the removal of a
     running binary is refused the copy stays whole."""
     try:
         folders = list(root.iterdir())
@@ -265,7 +272,7 @@ def _remove_unused_copies(root, kept):
         return
     for folder in folders:
         staging = folder.name.startswith(STAGING_PREFIX)
-        if folder.name == kept or not (staging or _DIGEST.fullmatch(folder.name)):
+        if folder.name in kept or not (staging or _DIGEST.fullmatch(folder.name)):
             continue
         try:
             if not _is_own_folder(folder):
@@ -293,7 +300,7 @@ def _place_copy():
     try:
         folder = find_compass_home() / "service" / digest
         if not _holds(folder / path.name, digest):
-            _write_copy(folder, path.name, data, digest)
+            _write_copy(folder, {path.name: data}, 0o755)
     except (OSError, RuntimeError):
         return None
     return folder
@@ -304,7 +311,7 @@ def code_home():
     caller holds the start lock."""
     folder = _place_copy()
     if folder is not None:
-        _remove_unused_copies(folder.parent, folder.name)
+        _remove_unused_copies(folder.parent, {folder.name})
     return folder
 
 
@@ -447,6 +454,62 @@ def _is_later(mine, theirs):
     if at != their_at:
         return at > their_at
     return commit == their_commit and edited > their_edited
+
+
+def compute_assets_digest(files):
+    """The hex SHA-256 over the assets `files`, `{name: bytes}`, but their
+    record: for each, by name, the line `<name> <size>` and its bytes."""
+    digest = hashlib.sha256()
+    for name in sorted(set(files) - {ASSETS_RECORD}):
+        digest.update(f"{name} {len(files[name])}\n".encode("utf-8"))
+        digest.update(files[name])
+    return digest.hexdigest()
+
+
+def _read_assets_record(path):
+    """`(digest, order, bytes)` of the `assets.json` at `path`, the order as
+    `_is_later` takes it, or None when it cannot be read or names no folder."""
+    try:
+        data = path.read_bytes()
+        held = json.loads(data)
+        digest, order = held["digest"], _read_order({"protocol": 0, "stamp": held["stamp"]})
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if order is None or not isinstance(digest, str) or not _DIGEST.fullmatch(digest):
+        return None
+    return digest, order, data
+
+
+def _place_assets():
+    """Puts this install's assets into `<COMPASS_HOME>/service/assets/<digest>/`
+    and names that folder in `<COMPASS_HOME>/service/assets.json`, when none is
+    named there or this install's are later. The caller holds the start lock. The
+    folder named before stays, for the pages that show it; older ones go. Assets
+    that cannot be placed leave the ones that are, and the log says why."""
+    mine = _read_assets_record(SERVICE_ASSETS / ASSETS_RECORD)
+    if mine is None:
+        return
+    digest, order, record = mine
+    try:
+        service = find_compass_home() / "service"
+        root, pointer = service / "assets", service / ASSETS_RECORD
+        held = _read_assets_record(pointer)
+        if held is not None and (root / held[0]).is_dir() and not _is_later(order, held[1]):
+            return
+        # A name that starts with a dot is the install's own list of what it copied.
+        files = {path.name: path.read_bytes() for path in SERVICE_ASSETS.iterdir()
+                 if path.is_file() and not path.name.startswith(".")}
+        if compute_assets_digest(files) != digest:
+            log(f"{SERVICE_ASSETS}: the files differ from the digest in {ASSETS_RECORD}")
+            return
+        _write_copy(root / digest, files, 0o644)
+        draft = pointer.with_name(f"{pointer.name}.{os.getpid()}.new")
+        draft.write_bytes(record)
+        retry_while_refused(lambda: os.replace(draft, pointer))
+    except (OSError, RuntimeError) as error:
+        log(f"the scripts and words of the review service cannot be placed: {error}")
+        return
+    _remove_unused_copies(root, {digest, held[0] if held else digest})
 
 
 def _find_image(pid):
@@ -741,6 +804,7 @@ def _reach_service():
         if (failed is not None and failed != seen and not failed.get("replacing")
                 and failed.get("build") in (None, build)):
             raise _NoService(f"the start this send waited for failed: {failed.get('why')}")
+        _place_assets()
         try:
             service, challenge = _ask_recorded_service()
             if (challenge and not _is_held_back(failed, build)
