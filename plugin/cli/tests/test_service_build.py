@@ -1,7 +1,7 @@
 """The review service binary `compass-review-service`, built from
 `plugin/service/` and spoken to as a process: its `serve` main port over raw
-sockets, `--version`, `parity waiting <vault>`, its idle cost, and the builds
-of `build.py --all`.
+sockets, `--version`, `parity waiting <vault>`, its idle cost, the builds of
+`build.py --all`, and the oldest macOS the committed binaries run on.
 
 Adversarial themes: a Host that only looks like the port's own, a limit off by
 one byte, a request whose framing two readers would read differently, a loop
@@ -536,6 +536,31 @@ def read_system(data):
         cpu = struct.unpack_from("<I", data, 4)[0]
         return "macos", {0x01000007: "x86_64", 0x0100000C: "aarch64"}.get(cpu, hex(cpu))
     return "unknown", data[:4].hex()
+
+
+def read_macos_minimum(data):
+    """The `(major, minor)` of the oldest macOS that a 64-bit Mach-O binary
+    says it runs on."""
+    assert data[:4] == b"\xcf\xfa\xed\xfe", "not a 64-bit Mach-O file"
+    at, found = 32, []
+    for _ in range(struct.unpack_from("<I", data, 16)[0]):
+        command, size = struct.unpack_from("<2I", data, at)
+        # `LC_BUILD_VERSION` names the platform before the version, `LC_VERSION_MIN_MACOSX` does not.
+        if command in (0x32, 0x24):
+            version = struct.unpack_from("<I", data, at + (12 if command == 0x32 else 8))[0]
+            found.append((version >> 16, version >> 8 & 0xFF))
+        at += size
+    assert len(found) == 1, f"one minimum version, not {found}"
+    return found[0]
+
+
+@pytest.mark.parametrize("target", [target for target in TARGETS if "apple" in target])
+def test_a_committed_macos_binary_runs_on_macos_11(target):
+    """Adversarial where: the cross linker sets its own default, a recent
+    release, so the binary does not load on an older Mac."""
+    shipped = servicebin.SERVICE / "bin"
+    manifest = json.loads((shipped / "manifest.json").read_text(encoding="utf-8"))
+    assert read_macos_minimum((shipped / manifest[target]["file"]).read_bytes()) <= (11, 0)
 
 
 def test_build_all_makes_five_small_binaries():

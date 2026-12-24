@@ -23,7 +23,7 @@ git's index.
 A macOS binary links the CoreServices and CoreFoundation frameworks. A build on
 a Mac uses the system's own; a build elsewhere links the stubs under
 `macos-stubs/`, which name each framework's install path and the symbols the
-binary imports.
+binary imports. A macOS binary runs on macOS 11.0 and later.
 
 A service binary of `--host` or `--all` names no folder of the machine that
 built it: the compiler writes the
@@ -61,6 +61,8 @@ TARGETS = (WINDOWS, LINUX_X64, LINUX_ARM, MACOS_X64, MACOS_ARM)
 
 CROSS_TOOLS = {"cargo-zigbuild": "0.25.0", "ziglang": "0.17.1"}
 MACOS = (MACOS_X64, MACOS_ARM)
+# The oldest macOS a macOS binary runs on, the first that runs on arm64.
+MACOS_MINIMUM = "11.0"
 STUBS = SERVICE / "macos-stubs"
 SOURCES = ("src", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo", STUBS.name)
 
@@ -124,6 +126,8 @@ def make_env(home):
     env.pop("RUSTFLAGS", None)
     env.pop("CARGO_ENCODED_RUSTFLAGS", None)
     env.update(read_code_stamp())
+    # The linker reads it for the macOS targets alone.
+    env["MACOSX_DEPLOYMENT_TARGET"] = MACOS_MINIMUM
     if home is not None:
         env["CARGO_HOME"] = str(home / "cargo")
     return env
