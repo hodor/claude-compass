@@ -361,6 +361,16 @@ class Bytes(ServeProject):
                 self.assertEqual(status, 200)
                 self.page_state(page)
 
+    def test_half_an_emoji_in_a_title_breaks_no_bar(self):
+        """Adversarial where: a title cut inside an emoji ends the bar with a 500,
+        for its own review and for each one that lists it."""
+        service = self.serve()
+        request = json.loads(self.request_path(self.rid).read_text(encoding="utf-8"))
+        self.request_path(self.rid).write_text(json.dumps({**request, "title": "half \ud83d title"}), encoding="utf-8")
+        status, _, bar = http_request(service.port, "GET", f"/r/{self.rid}/{self.token()}")
+        self.assertEqual(status, 200)
+        self.assertIn("half ? title", bar.decode("utf-8"))
+
 
 @unittest.skipUnless(sys.platform == "win32", "Windows process handling")
 class Detach(ServeProject):

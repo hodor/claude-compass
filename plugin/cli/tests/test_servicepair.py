@@ -1,13 +1,16 @@
-"""The comparison that the cases of both review services rest on: a difference it
-does not see makes every one of them green.
+"""The comparison that the cases of both review services rest on, and the two
+copies it compares: a difference it does not see, or a side that is the other
+one, makes every one of them green.
 """
 
+import json
 import re
 from types import SimpleNamespace
 
 import pytest
 
-from tests.servicepair import Accepted, Answer, compare
+from tests.servicepair import Accepted, Answer, compare, open_side, rust_service  # noqa: F401  (fixtures)
+from tests.servicevaults import Reviews
 
 PAGE = Answer(200, {"etag": '"1"', "server": "CompassReview", "date": "now"}, b"<p>one</p>")
 BLANK = Accepted("each service stamps its own time", lambda value: re.sub(rb"at \d+", b"at", value)
@@ -46,3 +49,27 @@ def test_a_comparison_fails_at_each_difference_that_is_not_accepted(name):
     with pytest.raises(AssertionError) as failure:
         compare(side, lambda one: one.gives, accepted)
     assert place in str(failure.value)
+
+
+@pytest.mark.parametrize("own_process", [False, True])
+def test_each_side_serves_a_copy_of_its_own_with_one_secret(open_side, tmp_path, own_process):  # noqa: F811
+    """Adversarial where: a second project is answered by the service of the first,
+    both sides are one service or one folder, the secrets differ, or a file
+    written on both sides has two times of change."""
+    opened = []
+    for name in ("one", "two"):
+        reviews = Reviews(tmp_path / name)
+        reviews.request(1, [reviews.page("a.html")])
+        opened.append(open_side(tmp_path / name, own_process))
+
+    def case(side):
+        said = side.ask("GET", "/ping?nonce=" + "a" * 32)
+        path = side.put("beside.png", b"x")
+        return said.status, json.loads(said.body)["proof"], path.stat().st_mtime_ns, side.review_files()
+
+    proofs = {compare(side, case)[1] for side in opened}
+    assert len(proofs) == 2
+    for side in opened:
+        assert not (tmp_path / side.folder.name / "beside.png").exists(), "the folder that was built is served"
+        if side.twin is not None:
+            assert side.pid != side.twin.pid and side.port != side.twin.port and side.folder != side.twin.folder
