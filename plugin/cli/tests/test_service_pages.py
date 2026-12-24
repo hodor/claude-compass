@@ -102,6 +102,8 @@ PLACES = {
     "a comment that never ends": "<html><head>{base}</head><body>a{tail}</body><!-- </body>",
     "a script that never ends": "<html><head>{base}</head><body>a{tail}</body><SCRIPT></body></scripts>",
     "a script with an end tag in capitals": "<html><head>{base}</head><script>1</SCRIPT ><body>{tail}</body>",
+    "a tag that only starts like a script": "<html><scripty><head>{base}</head><body>a{tail}</body></html>",
+    "a tag that only starts like a title": "<html><titles><head>{base}</head><body>a{tail}</body></html>",
     "a base of its own": "<html><head><base href=\"https://example.invalid/\"></head><body>{tail}</body></html>",
     "a base of its own on two lines": "<html><head><BASE target=\"_top\"\n HREF = x></head><body>{tail}</body></html>",
     "a base with no address": "<html><head>{base}<base target=\"_top\" data-href=\"x\"></head><body>{tail}</body>",
@@ -446,6 +448,24 @@ def test_a_page_marks_its_review_as_seen_once_and_writes_nothing_else(open_side,
     assert read_state(seen[1]) is None
 
 
+def test_a_later_request_in_other_letter_case_replaces_the_review(open_side, reviews):  # noqa: F811
+    """Adversarial where: a later request is looked for by the exact end of its
+    name, so on a disk that ignores case the page of a replaced review still takes
+    answers."""
+    rid = write_review(reviews)
+    reviews.answer(rid)
+    later = reviews.request(2, [reviews.page("p1.html", text=PLAIN)], revisable=True)
+    (reviews.review / f"{later}.request.json").rename(reviews.review / f"{later}.REQUEST.JSON")
+
+    def case(side):
+        return side.ask("GET", side.page(rid, 0)), f"{rid}.seen" in side.review_files()
+
+    answer, is_marked = compare(open_side(reviews.vault.parent), case)
+    assert answer.status == 200
+    if sys.platform == "win32":
+        assert read_state(answer).get("finished") is True and not is_marked
+
+
 # -- the files beside the page ------------------------------------------------
 
 def write_files(side):
@@ -590,7 +610,7 @@ def test_no_address_reaches_a_file_that_is_not_the_pages(open_side, reviews):  #
         "beside.png%00.png", "%00", "beside.png::$DATA", "beside.png%3A%3A%24DATA", "beside.png/", "", "%FF.png",
         "%20beside.png", "NUL.png", "a.txt", "a.html", "a.jpeg", "plain", ".env", ".png",
         "a.png.bak", "dir.png", "sub", "missing.png", "p1.html", "x" * 300 + ".png", "linked/secret.png",
-        "%6C%69nked/secret.png"]
+        "%6C%69nked/secret.png", "sub%2Fdeep%2Fin.png", "sub%5Cdeep%5Cin.png"]
 
     def case(side):
         write_files(side)
@@ -697,7 +717,8 @@ def test_a_page_in_the_compass_home_does_not_read_the_secret_of_the_machine(  # 
     page.write_text(PLAIN, encoding="utf-8")
     (home / "beside.json").write_text("{}", encoding="utf-8")
     secret = json.loads((home / "review-service.json").read_bytes())["secret"]
-    seen = {name: side.ask("GET", side.page(rid, 0, "/files/" + name)) for name in ("beside.json", "review-service.json")}
+    seen = {name: side.ask("GET", side.page(rid, 0, "/files/" + name))
+            for name in ("beside.json", "review-service.json")}
     assert not [name for name, answer in seen.items() if secret.encode() in answer.body]
     assert {name: answer.status for name, answer in seen.items()} == {"beside.json": 200, "review-service.json": 404}
 
