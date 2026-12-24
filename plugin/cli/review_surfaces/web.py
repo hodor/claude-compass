@@ -2057,13 +2057,20 @@ def deliver(context, request_path):
     """Start the service when none answers, then hand the review to a live page
     of the project (`reviewserve.arrive`), or open its address in the browser
     when no page took it. A service that does not start leaves the request in
-    place for the waiter's hint."""
+    place for the waiter's hint, and one that keeps the project without
+    answering is named with the way to stop it."""
     import reviewmachine
     import reviewserve
 
     request_path = Path(request_path)
     vault = reviewlib.vault_of_request(request_path)
-    info = reviewmachine.start_selected(vault)
+
+    def report_silent(silent):
+        sys.stderr.write("compass review: the review is saved, but its service does not answer; stop it with "
+                         f"`compass review --serve --stop`, or end process {silent['pid']} if that gets no answer "
+                         "either\n")
+
+    info = reviewmachine.start_selected(vault, report_silent)
     if info is None:
         sys.stderr.write("compass review: the review service did not start; run compass review --serve\n")
         return

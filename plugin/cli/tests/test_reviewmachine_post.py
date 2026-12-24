@@ -32,6 +32,8 @@ from tests.test_review_serve import free_start_port, http_request, token_for  # 
 from tests.test_review_serve_projects import proves, read_image, wait_until  # noqa: E402
 from tests.test_reviewmachine import (  # noqa: E402,F401
     HOME_PORT_VARIABLE,
+    PAGE_REL,
+    RECORD_REL,
     attach_again,
     check_served,
     export_release,
@@ -616,3 +618,88 @@ def test_a_hung_python_service_does_not_take_the_project_from_a_working_one(worl
     assert answers, (f"the send was given pid {used['pid']} on port {used['port']}, which does not answer; "
                      f"the machine service's copy was on port {working['port']}")
 
+
+def test_a_send_that_stays_with_a_silent_service_says_it_is_saved_and_how_to_stop_it(world):
+    """Adversarial where: a send to a hung service of the project's own ends
+    with exit 0 and no word, so the person waits on a page that never answers."""
+    vault = world.reviewed("alpha")
+    older = reviewserve.start_detached(vault, reviewserve.default_port())
+    world.pids.add(older["pid"])
+
+    thaw = freeze(older["pid"])
+    try:
+        done = world.run(vault, str(vault / RECORD_REL), str(vault / PAGE_REL), "--no-wait")
+    finally:
+        thaw()
+
+    assert done.returncode == 0, (done.returncode, done.stdout, done.stderr)
+    lines = [line for line in done.stderr.split("\n") if "does not answer" in line]
+    assert len(lines) == 1, done.stderr
+    assert all(words in lines[0] for words in ("saved", "compass review --serve --stop", str(older["pid"]))), lines
+
+
+def test_a_silent_service_that_keeps_the_project_after_an_attach_is_reported(world, monkeypatch):
+    """Adversarial where: a Python service that writes `serve.json` over every
+    attach and then hangs keeps the send, which names it to nobody."""
+    world.start(world.project("alpha"))
+    vault = world.project("beta")
+    monkeypatch.setattr(reviewmachine, "SILENT_SECONDS", 2)
+    post, older, frozen, said = reviewserve.post_call, [], [], []
+
+    def overwritten(info, name, *args):
+        if name != "attach":
+            return post(info, name, *args)
+        if not older:
+            older.append(reviewserve.start_detached(vault, reviewserve.default_port()))
+            world.pids.add(older[0]["pid"])
+        answer = post(info, name, *args)
+        if not frozen:
+            frozen.append(freeze(older[0]["pid"]))
+        reviewserve.write_info(vault, older[0])
+        return answer
+
+    monkeypatch.setattr(reviewserve, "post_call", overwritten)
+    try:
+        used = reviewmachine.start(vault, said.append)
+    finally:
+        for thaw in frozen:
+            thaw()
+
+    assert used == older[0], (used, older, world.month_log())
+    assert said == [older[0]], (said, world.month_log())
+
+
+def test_a_service_silent_after_a_late_attach_gets_only_the_time_the_attach_left(world, monkeypatch):
+    """Adversarial where: the wait for a silent service starts over after an
+    attach that used up its limit, so the send takes both."""
+    machine = world.start(world.project("alpha"))
+    vault = world.project("beta")
+    monkeypatch.setattr(reviewmachine, "ATTACH_SECONDS", 6)
+    post, detached = reviewserve.post_call, reviewserve.start_detached
+    frozen, moments = [], {}
+
+    def late(info, name, *args):
+        if name != "attach" or frozen:
+            return post(info, name, *args)
+        time.sleep(reviewmachine.ATTACH_SECONDS)
+        answer = post(info, name, *args)
+        frozen.append(freeze(machine["pid"]))
+        moments["silent"] = time.monotonic()
+        return answer
+
+    def fallback(*args):
+        moments["fallback"] = time.monotonic()
+        return detached(*args)
+
+    monkeypatch.setattr(reviewserve, "post_call", late)
+    monkeypatch.setattr(reviewserve, "start_detached", fallback)
+    try:
+        used = world.start(vault)
+        answers = proves(used["port"], used["secret"])
+    finally:
+        for thaw in frozen:
+            thaw()
+
+    assert answers and used["pid"] != machine["pid"], used
+    waited = moments["fallback"] - moments["silent"]
+    assert waited < 2.0, f"{waited:.1f} s of waiting after an attach that left none"

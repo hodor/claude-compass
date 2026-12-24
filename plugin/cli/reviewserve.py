@@ -336,6 +336,8 @@ STOP_ANSWER_SECONDS = 10
 # What `wait_for_service` finds.
 PROVED, SILENT, ABSENT = "proved", "silent", "absent"
 PROBE_SECONDS = 3
+# The shortest ping of a wait whose pings end with it.
+SHORT_PING_SECONDS = 1.0
 CHALLENGE_SECONDS = 30
 LIVE_SECONDS = 3
 # A `live` request is held until there is news; a number of seconds bounds it.
@@ -3323,15 +3325,19 @@ def ask_service_challenge(info):
     return ping_service(info)[1]
 
 
-def wait_for_service(info, seconds, is_ours):
+def wait_for_service(info, seconds, is_ours, ping_past_end=True):
     """`(state, challenge)` of the service `info` names. `PROVED`, with its
     challenge, once it proves the secret. `SILENT` when its process runs,
     `is_ours(info, answered)` holds and no proof came within `seconds`; `answered`
     says whether the last ping got any answer. `ABSENT` when the process has
-    ended, or runs and is not that service."""
+    ended, or runs and is not that service. Without `ping_past_end`, a ping ends
+    with the wait, or after `SHORT_PING_SECONDS` when less than that is left, so
+    the limit of the wait is `seconds` plus about 1.2 s: one pause between pings
+    and one short ping."""
     deadline = time.monotonic() + seconds
     while reviewpost.is_alive(info["pid"]):
-        answered, challenge = ping_service(info)
+        left = PROBE_SECONDS if ping_past_end else deadline - time.monotonic()
+        answered, challenge = ping_service(info, min(PROBE_SECONDS, max(SHORT_PING_SECONDS, left)))
         if challenge is not None:
             return PROVED, challenge
         if not is_ours(info, answered):
@@ -3342,14 +3348,14 @@ def wait_for_service(info, seconds, is_ours):
     return ABSENT, None
 
 
-def ping_service(info):
+def ping_service(info, timeout=PROBE_SECONDS):
     """`(answered, challenge)` of one `/ping` of the service `info` names:
     whether any answer came, and the challenge as `ask_service_challenge` gives
     it."""
     import http.client
 
     nonce = secrets.token_hex(32)
-    connection = http.client.HTTPConnection(HOST, info["port"], timeout=PROBE_SECONDS)
+    connection = http.client.HTTPConnection(HOST, info["port"], timeout=timeout)
     try:
         connection.request("GET", f"/ping?nonce={nonce}")
         response = connection.getresponse()
