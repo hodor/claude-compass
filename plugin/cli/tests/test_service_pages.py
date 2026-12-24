@@ -756,6 +756,61 @@ def test_the_files_route_asks_for_a_page_of_the_review(open_side, reviews):  # n
     assert seen["a link to a place in the page"].headers["location"] == side.page(rid, 1)
 
 
+def test_the_files_of_a_page_are_those_of_the_folder_it_lies_in(open_side, reviews):  # noqa: F811
+    """Adversarial where: the folder of a page that is a link is taken to be the
+    link's, a page whose file is gone loses its pictures, or a page is placed by
+    the letters of its request and not by those of the disk."""
+    vault = reviews.vault
+    for folder in ("specs", "away"):
+        (vault / folder / "deep").mkdir(parents=True)
+        (vault / folder / "p.html").write_text(PLAIN, encoding="utf-8")
+    try:
+        os.symlink(os.path.join("..", "away", "p.html"), vault / "specs" / "link.html")
+    except OSError:
+        pytest.skip("this account makes no links to files")
+    rows = {"specs/p.html": "specs", "specs/link.html": "away", "specs/gone.html": "specs", "none/gone.html": None,
+            "specs/deep/../p.html": "specs", "specs/./p.html": "specs", "none/../away/p.html": "away"}
+    if sys.platform == "win32":
+        rows.update({"SPECS/P.HTML": "specs", "specs/LINK.html": "away", "specs./p.html": "specs"})
+    ids = {file: reviews.request(number, [file], revisable=True) for number, file in enumerate(rows, 1)}
+
+    def case(side):
+        for folder in ("specs", "away"):
+            side.put(f".compass/{folder}/where.json", folder)
+        return {file: side.ask("GET", side.page(rid, 0, "/files/where.json")) for file, rid in ids.items()}
+
+    seen = compare(open_side(vault.parent), case)
+    if sys.platform != "win32":
+        seen.pop("none/../away/p.html")  # the system leaves a folder that is not there in its own way
+        rows.pop("none/../away/p.html")
+    assert {file: answer.body.decode() if answer.status == 200 else None for file, answer in seen.items()} == rows
+
+
+def test_a_review_that_ends_while_its_notes_are_awaited_is_shown_as_over(open_side, reviews):  # noqa: F811
+    """Adversarial where: the wait for a notes file that is half written ends with
+    the folder as it was before, and the page of a review closed meanwhile takes
+    answers nobody reads."""
+    rid = write_review(reviews)
+    side = open_side(reviews.vault.parent)
+    folder = reviewlib.review_dir(side.vault)
+    notes = folder / f"{rid}.notes.0.json"
+    notes.write_text('{"notes": [', encoding="utf-8")
+
+    def finish():
+        (folder / f"{rid}.closed").write_text("", encoding="utf-8")
+        notes.write_text('{"notes": []}', encoding="utf-8")
+
+    writer = threading.Timer(0.4, finish)
+    writer.start()
+    try:
+        answer = side.ask("GET", side.page(rid, 0))
+    finally:
+        writer.join()
+    assert answer.status == 200
+    assert read_state(answer).get("finished") is True
+    assert not (folder / f"{rid}.seen").exists()
+
+
 # -- large files --------------------------------------------------------------
 
 def make_block(at):
