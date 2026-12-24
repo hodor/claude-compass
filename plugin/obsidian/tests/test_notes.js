@@ -2913,6 +2913,40 @@ describe("layer adversarial: nothing the human wrote is lost", () => {
     assert.equal(kit.descendants(threadOf(ctx, id)).filter((e) => e.getAttribute("data-author") === "compass").length, 5);
   });
 
+  it("takes nothing from another page's note that the file holds under the id of one of its own", () => {
+    /** Adversarial where: two pages number their notes alike, and the words or the proposal of the
+     *  other page's note join this one, whose next save writes them as its own. */
+    const ctx = startLayer();
+    const theirs = (id) => replyTo(id, [msg("human", "their words", -500), msg("compass", "an answer to them", 3600)],
+      { anchor: { card_id: "c3", quote: "their quote" }, proposal: { card_id: "c3", at: isoMicro(T0) } });
+    const written = writeNote(ctx, "c1", AREA.first, "my words");
+    const bare = ctx.layer.draw({ cardId: "c1", area: AREA.first, kind: "note" });
+    ctx.layer.receive({ type: "replies", notes: [theirs(written), theirs(bare)] });
+    ctx.layer.say(bare, "my second words");
+    assert.deepEqual(savedNote(ctx, written).messages.map((m) => m.text), ["my words"]);
+    assert.deepEqual(savedNote(ctx, bare).messages.map((m) => m.text), ["my second words"]);
+    assert.equal(savedNote(ctx, written).proposal, undefined);
+    const own = savedNote(ctx, written).messages;
+    ctx.layer.receive({ type: "replies", notes: [replyTo(written, [...own, msg("compass", "an answer to me", 3601)])] });
+    ctx.layer.say(bare, "one more");
+    assert.deepEqual(savedNote(ctx, written).messages.map((m) => m.text), ["my words", "an answer to me"]);
+  });
+
+  it("takes the answer to a message he deleted since, on a note another writer moved", () => {
+    /** Adversarial where: a note left with no words is told from another page's note by its place
+     *  alone, so the answer to what he had said is dropped. */
+    const ctx = startLayer();
+    const id = writeNote(ctx, "c1", AREA.first, "my words");
+    const said = savedNote(ctx, id).messages;
+    const button = ctx.doc.querySelector(".cn-msg-delete");
+    assert.ok(button, "a message of his can be deleted");
+    button.click();
+    assert.deepEqual(savedNote(ctx, id).messages, []);
+    ctx.layer.receive({ type: "replies", notes: [replyTo(id, [...said, msg("compass", "an answer", 3600)], { anchor: { card_id: "c3", quote: "elsewhere" } })] });
+    ctx.layer.say(id, "thanks");
+    assert.deepEqual(savedNote(ctx, id).messages.map((m) => m.text), ["an answer", "thanks"]);
+  });
+
   it("does not drop a note he created and the host has not yet seen saved when replies omit it or hold fewer of its messages", () => {
     /** Adversarial where: `replies` is taken as the whole truth, so a note created after the file was
      *  read vanishes, or a stale copy with fewer messages truncates a thread. */

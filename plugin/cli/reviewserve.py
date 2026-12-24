@@ -48,7 +48,8 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
     GET  /r/<id>/<i>/<token>           the page, the layer, its saved state and
                                        the script that connects them; the state
                                        block's `page` is the lowercase hex
-                                       SHA-256 of the page file served. Each GET
+                                       SHA-256 of the page file served and `view`
+                                       the name of this load. Each GET
                                        is a new page session; the first one of a
                                        review writes `<id>.seen`.
     POST /r/<id>/<i>/<token>/message   one message of the layer (notes, draft,
@@ -60,8 +61,13 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        is answered 400), saved through
                                        `reviewlib` and answered
                                        `{"type": "saved", "rev"}` once the file is
-                                       written and read back.
-    GET  /r/<id>/<i>/<token>/events[?page=<hash>]
+                                       written and read back. `view` names the
+                                       page load, whose own note ids the file
+                                       holds in `page_ids`; a draft, a send and a
+                                       move carry in `of` the notes they name as
+                                       the page last posted them, for a note no
+                                       save of the page stored.
+    GET  /r/<id>/<i>/<token>/events[?page=<hash>&view=<view>]
                                        a server-sent event stream of the layer's
                                        host messages (`replies`, `status`,
                                        `tour`, `move-proposal`), sent as the
@@ -325,6 +331,9 @@ REWATCH_SECONDS = 1
 SETTLE_SECONDS = 0.02
 SETTLE_LIMIT_SECONDS = 0.5
 PAGE_WAIT_SECONDS = 0.5
+# How many loads of one page the service remembers; an older one that is still open is known by the
+# notes file alone.
+VIEWS_HELD = 16
 # The first and the longest pause before an open stream reads again what was held from it.
 HELD_READ_SECONDS = 0.02
 HELD_READ_LIMIT_SECONDS = 1.0
@@ -422,6 +431,17 @@ HOST_SCRIPT = r"""
     state = {};
   }
   var served = typeof state.page === "string" && /^[0-9a-f]{64}$/.test(state.page) ? state.page : "";
+  // The name of this load of the page, which each message carries, and the notes as last posted: a
+  // message that names a note takes it along, so the service knows the note though no save reached it.
+  var view = typeof state.view === "string" ? state.view : "";
+  var posted = [];
+  function nameNotes(message) {
+    if (message.type === "notes") posted = message.notes || [];
+    var ids = message.type === "send" ? message.notes || []
+      : message.type === "draft" || message.type === "move-accepted" ? [message.note] : null;
+    if (!ids) return { view: view };
+    return { view: view, of: posted.filter(function (note) { return ids.indexOf(note.id) >= 0; }) };
+  }
   var channel = typeof state.channel === "string" ? state.channel : "";
   var instance = Date.now().toString(36) + Math.random().toString(36).slice(2);
   // A message posted to a bar that does not listen yet is lost, so what the layer posts waits here
@@ -448,7 +468,7 @@ HOST_SCRIPT = r"""
     });
   }
   function announce() {
-    tellBar({ type: "compass-ready", channel: channel, instance: instance, page: served,
+    tellBar({ type: "compass-ready", channel: channel, instance: instance, page: served, view: view,
       finished: state.finished === true, toured: toured });
   }
   var host = {
@@ -474,6 +494,7 @@ HOST_SCRIPT = r"""
         failSend(message, "the page is outside its review bar");
         return;
       }
+      if (view && body) body = Object.assign({}, body, nameNotes(body));
       // The message crosses as its JSON text would read, the form the service takes.
       var carried = { type: "compass-post", channel: channel, message: JSON.parse(JSON.stringify(body)) };
       if (relayed) tellBar(carried); else held.push(carried);
@@ -817,6 +838,12 @@ def tour_key(body):
     return json.dumps([tour if isinstance(tour, list) else [], tour_plan(body)], sort_keys=True)
 
 
+def view_of(value):
+    """`value` when it is the name of a page load, else "", the name of a page
+    that gives none."""
+    return value if isinstance(value, str) and _PAGE.fullmatch(value) else ""
+
+
 def frame_notes(id_map, file_notes):
     """The file's notes as a page whose renamed notes are `id_map` (the page's id
     to the file's id) knows them: a note under a renamed id carries the page's
@@ -986,16 +1013,16 @@ def refuse_unreadable():
 
 
 class Page:
-    """What the service knows of one open page: the revisions saved in its
-    session, the note ids it renamed, the copies of its notes last saved, and
-    the notes file as the page was served."""
+    """What the service knows of one open page: its name `view`, the revisions
+    saved in its session, the copies of its notes last saved, and the notes file
+    as the page was served."""
 
-    def __init__(self, body=None, text=None):
+    def __init__(self, body=None, text=None, view=""):
+        self.view = view
         self.lock = threading.RLock()
         self.notes_rev = None
         self.draft_rev = None
         self.base = {}
-        self.id_map = {}
         self.known = {}
         self.text = text
         self.status = "null"
@@ -1031,7 +1058,8 @@ def answer_reading(request_path):
 class Stream:
     """The state of one open event stream: what it has already sent."""
 
-    def __init__(self, page, document=None, page_sha=None):
+    def __init__(self, page, document=None, page_sha=None, view=""):
+        self.view = view
         with page.lock:
             self.text = page.text
             self.status = page.status
@@ -1077,11 +1105,10 @@ class Stream:
         if not page.lock.acquire(timeout=PAGE_WAIT_SECONDS):
             return None
         try:
-            ids = dict(page.id_map)
             known = {key: set(value) for key, value in page.known.items()}
         finally:
             page.lock.release()
-        notes = frame_notes(ids, body["notes"])
+        notes = frame_notes(reviewlib.page_ids(body, self.view), body["notes"])
         out = []
         if holds_more(notes, [known, self.sent]):
             out.append({"type": "replies", "notes": notes})
@@ -1097,18 +1124,14 @@ class Stream:
         while a save holds the page."""
         if not page.lock.acquire(timeout=PAGE_WAIT_SECONDS):
             return None
-        try:
-            ids = dict(page.id_map)
-        finally:
-            page.lock.release()
+        page.lock.release()
         out = []
         status = shown or body.get("status")
         if isinstance(status, dict):
             out.extend(self.tell_status(status))
-        back = {file_id: page_id for page_id, file_id in ids.items()}
-        current = proposals_of(body["notes"])
+        current = proposals_of(frame_notes(reviewlib.page_ids(body, self.view), body["notes"]))
         for note_id, card_id, _ in sorted(current - self.proposals, key=str):
-            out.append({"type": "move-proposal", "note": back.get(note_id, note_id), "card_id": card_id})
+            out.append({"type": "move-proposal", "note": note_id, "card_id": card_id})
         self.proposals = current
         return out
 
@@ -1576,9 +1599,10 @@ class Handler:
         if closed:
             state["finished"] = True
         else:
-            page = Page(body, text)
-            service.replace_page(review_id, index, page)
+            page = Page(body, text, secrets.token_hex(8))
+            state["view"] = page.view
             page.fields = reviewlib.page_fields(page_text)
+            service.replace_page(review_id, index, page)
         html = build_page(shown, layer, state)
         if not closed:
             with contextlib.suppress(OSError):
@@ -1839,12 +1863,13 @@ class Handler:
             message = json.loads(raw.decode("utf-8"), parse_constant=refuse_constant)
         except (ValueError, UnicodeDecodeError, RecursionError):
             raise Refusal(400, "the body is not JSON")
-        page = service.page(review_id, index)
+        view = view_of(message.get("view")) if isinstance(message, dict) else ""
+        page = service.page(review_id, index, view)
         if isinstance(message, dict) and message.get("type") in ("answer", "widget") and page.fields is None:
             page.fields = self.read_fields(service, request_path, index)
         try:
             with reviewlib.while_open(request_path):
-                rev = self.save_message(page, message, request_path, index)
+                rev = self.save_message(page, message, request_path, index, view)
         except reviewlib.AnswerRefused as refused:
             raise Refusal(409 if refused.reason == "read_only" else 410, str(refused))
         except reviewlib.LockTimeout as error:
@@ -1870,9 +1895,13 @@ class Handler:
             return {}
         return reviewlib.page_fields(text)
 
-    def save_message(self, page, message, request_path, index):
+    def save_message(self, page, message, request_path, index, view=""):
         """Check one message of the layer and write it; the rev it carries."""
         kind = message.get("type") if isinstance(message, dict) else None
+        named = message.get("of") if isinstance(message, dict) else None
+        # A note the page was served, or saved here, is in the file; one it only sends along may not be.
+        sent = [n for n in named if isinstance(n, dict) and isinstance(n.get("id"), str)
+                and n["id"] not in page.base] if view and isinstance(named, list) else []
         rev = message.get("rev") if isinstance(message, dict) else None
         if kind in ("notes", "draft", "answer", "widget") and rev is not None and (type(rev) is not int or rev < 0):
             raise Refusal(400, "a rev is a whole number")
@@ -1913,7 +1942,7 @@ class Handler:
             with page.lock:
                 if page.notes_rev is not None and rev is not None and rev < page.notes_rev:
                     raise Refusal(409, "a newer save of the notes is already written")
-                body = reviewlib.save_page_notes(request_path, index, message["notes"], page.base, page.id_map)
+                reviewlib.save_page_notes(request_path, index, message["notes"], page.base, {}, view)
                 sent = [n for n in message["notes"] if isinstance(n, dict) and isinstance(n.get("id"), str) and n["id"]]
                 for note in sent:
                     page.base[note["id"]] = copy.deepcopy(note)
@@ -1927,8 +1956,7 @@ class Handler:
             with page.lock:
                 if page.draft_rev is not None and rev is not None and rev < page.draft_rev:
                     raise Refusal(409, "a newer draft is already written")
-                reviewlib.save_draft(request_path, index, page.id_map.get(message["note"], message["note"]),
-                                     message["text"])
+                reviewlib.save_draft(request_path, index, message["note"], message["text"], view, sent)
                 if rev is not None:
                     page.draft_rev = rev if page.draft_rev is None else max(page.draft_rev, rev)
             return rev
@@ -1939,7 +1967,7 @@ class Handler:
             if message.get("at") is not None and not isinstance(message.get("at"), str):
                 raise Refusal(400, "a send's time is text")
             with page.lock:
-                reviewlib.write_send(request_path, index, [page.id_map.get(i, i) for i in names], message.get("at"))
+                reviewlib.write_send(request_path, index, names, message.get("at"), view, sent)
             return None
         if kind == "tour":
             if message.get("seen") is not True or type(message.get("round")) is not int or message["round"] < 1:
@@ -1954,16 +1982,18 @@ class Handler:
             if not isinstance(note, str) or not note or not isinstance(card, str) or not card:
                 raise Refusal(400, "a move names a note and a card")
             with page.lock:
-                reviewlib.accept_move(request_path, index, page.id_map.get(note, note), card)
+                reviewlib.accept_move(request_path, index, note, card, view, sent)
             return None
         raise Refusal(400, "an unknown message")
 
     def stream_events(self, service, review_id, index, request_path, request):
-        page = service.page(review_id, index)
-        served = parse_qs(urlsplit(self.path).query).get("page", [""])[0]
+        query = parse_qs(urlsplit(self.path).query)
+        view = view_of(query.get("view", [""])[0])
+        page = service.page(review_id, index, view)
+        served = query.get("page", [""])[0]
         located = reviewlib.locate(service.vault, request)
         document = Path(located[1][index][1]) if located is not None and _TOKEN.fullmatch(served) else None
-        stream = Stream(page, document, served if document is not None else None)
+        stream = Stream(page, document, served if document is not None else None, view)
         EventRequest(service, self.connection, review_id, index, request_path, page, stream).open()
 
 
@@ -2315,7 +2345,9 @@ class Service:
         self.assets = {}
         # Held while an answer's files are written, so they are told as one change.
         self.writing = threading.Lock()
+        # The page last served of each document, and each one held by its name.
         self.pages = {}
+        self.views = {}
         self.connections = 0
         self.httpd = None
         self.thread = None
@@ -2377,7 +2409,7 @@ class Service:
             tabs = sum(1 for viewer in self.viewers.values()
                        if viewer.get("review") == review_id and viewer["moving"] is None
                        and self.is_live(viewer, now))
-            pages = sum(1 for held, _ in self.pages if held == review_id)
+            pages = sum(1 for held, _ in {**self.pages, **self.views} if held == review_id)
         live = {"agent": "unknown", "connection": "connected" if tabs or pages else "unknown",
                 "page": "unknown", "tab": "owner" if tabs == 1 else "unknown"}
         return {"review": review_id, "live": live, "tabs": tabs, "pages": pages}
@@ -2444,6 +2476,13 @@ class Service:
         a page of it is open, so writes elsewhere in the vault wake nothing."""
         hub.watch.add(reviewlib.review_dir(self.vault))
 
+    def forget_pages(self, is_over):
+        """Drop the page sessions of each review `is_over` names. The caller
+        holds the lock."""
+        for held in (self.pages, self.views):
+            for key in [key for key in held if is_over(key[0])]:
+                del held[key]
+
     def prune_pages(self):
         """Drop the page sessions of reviews that are withdrawn, closed or gone."""
         self.catch_up()
@@ -2451,8 +2490,7 @@ class Service:
         if not index.ready:
             return
         with self.lock:
-            for key in [key for key in self.pages if key[0] not in index.open]:
-                del self.pages[key]
+            self.forget_pages(lambda review_id: review_id not in index.open)
 
     def keep_asset(self, extension, text):
         """Keep `text` to be served as a `.<extension>` file; its address."""
@@ -2550,12 +2588,30 @@ class Service:
         return added, removed, reset, named
 
     def replace_page(self, review_id, index, page):
+        """Hold `page` as the one last served of its document, beside those
+        served before it."""
         with self.lock:
             self.pages[(review_id, index)] = page
+            self.keep_view(review_id, index, page)
 
-    def page(self, review_id, index):
+    def page(self, review_id, index, view=""):
+        """The page load `view` of a document, a new one when it is not held;
+        for a page that gives no name, the one last served."""
         with self.lock:
-            return self.pages.setdefault((review_id, index), Page())
+            if not view:
+                return self.pages.setdefault((review_id, index), Page())
+            page = self.views.get((review_id, index), {}).get(view)
+            if page is None:
+                page = Page(view=view)
+                self.keep_view(review_id, index, page)
+            return page
+
+    def keep_view(self, review_id, index, page):
+        """Hold `page` by its name, the newest `VIEWS_HELD` of its document."""
+        views = self.views.setdefault((review_id, index), {})
+        views[page.view] = page
+        while len(views) > VIEWS_HELD:
+            del views[next(iter(views))]
 
     def beat(self, page_id, review_id):
         """Note that the page `page_id` is showing review `review_id` and is
@@ -3114,8 +3170,7 @@ class Service:
             self.tell_waiting(hub.live - told)
         with self.lock:
             gone = judged - index.open if index.ready else set()
-            for key in [key for key in self.pages if key[0] in gone]:
-                del self.pages[key]
+            self.forget_pages(gone.__contains__)
         self.schedule()
 
     def tell_waiting(self, requests):

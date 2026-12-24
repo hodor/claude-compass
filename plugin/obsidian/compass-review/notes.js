@@ -3243,9 +3243,21 @@
     }
 
     // ---- messages from the host ----
+    // Whether the file's note `entry` is another page's, stored under the id this page gave its note
+    // `n`: the human's words in it are none of those said here, or, on a mark with no words yet, it
+    // marks another place.
+    function isAnothers(n, entry) {
+      const words = entry.messages.map(cleanMessage).filter((m) => m && m.author === "human").map(messageKey);
+      const own = n.messages.concat(n.removed).filter((m) => m.author === "human").map(messageKey);
+      if (words.length === 0) return false;
+      if (own.length > 0) return !own.some((key) => words.includes(key));
+      const place = isObject(entry.anchor) ? entry.anchor : n.anchor;
+      return place.card_id !== n.anchor.card_id || place.quote !== n.anchor.quote;
+    }
+
     function mergeReplies(entry) {
       const n = isObject(entry) ? find(entry.id) : null;
-      if (!n || !Array.isArray(entry.messages)) return false;
+      if (!n || !Array.isArray(entry.messages) || isAnothers(n, entry)) return false;
       const merged = unionMessages(n.messages, entry.messages, n.removed.map(messageKey));
       const confidence = Object.prototype.hasOwnProperty.call(entry, "confidence") ? entry.confidence : undefined;
       if ((confidence === null || CONFIDENCES.includes(confidence)) && nonEmptyString(entry.confidence_at) &&

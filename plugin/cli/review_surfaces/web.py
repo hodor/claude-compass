@@ -886,9 +886,10 @@ RELAY_SCRIPT = r"""
       else if (!link.unsaved) tell(link, { type: "compass-reload-now" });
     });
   }
-  function listen(link, served) {
+  function listen(link, served, view) {
     var dropped = false;
-    var source = new EventSource(link.frame.getAttribute("src") + "/events" + (served ? "?page=" + served : ""));
+    var asked = [served && "page=" + served, view && "view=" + view].filter(Boolean).join("&");
+    var source = new EventSource(link.frame.getAttribute("src") + "/events" + (asked ? "?" + asked : ""));
     link.source = source;
     source.onopen = function () {
       notice(link, false);
@@ -960,7 +961,8 @@ RELAY_SCRIPT = r"""
       link.instance = data.instance;
       link.open = true;
       var served = typeof data.page === "string" && /^[0-9a-f]{64}$/.test(data.page) ? data.page : "";
-      if (data.finished !== true) listen(link, served);
+      var view = typeof data.view === "string" && /^[A-Za-z0-9]{8,40}$/.test(data.view) ? data.view : "";
+      if (data.finished !== true) listen(link, served, view);
     } else if (data.type === "compass-bye") leave(link);
     else if (data.type === "compass-post" && data.message && typeof data.message === "object" &&
              RELAYED.indexOf(data.message.type) >= 0) {
