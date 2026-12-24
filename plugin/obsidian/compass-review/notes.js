@@ -132,7 +132,9 @@
 // { note, text }, widget { record, rev }, tour { seen, round },
 // tour-hand { position, order } (the next step of the tour is on another document),
 // move-accepted { note, card_id }.
-// Messages from the host: question-go { id } (bring that question into view), saved { rev }, replies { notes },
+// Messages from the host: question-go { id } (bring that question into view), field-go { field, focus }
+// (open the note or answer of `field`, which `heldField()` of another copy of the page gave, with the
+// cursor where it was), saved { rev }, replies { notes },
 // status { status }, send-saved { n } (the host
 // wrote send n), connection { state: "reconnecting" | "connected" } and page { state: "stale" |
 // "reloading" } (the web host's stream and page file)
@@ -3422,6 +3424,8 @@
         renderStatus();
       } else if (message.type === "question-go") {
         if (nonEmptyString(message.id)) goToQuestion(message.id);
+      } else if (message.type === "field-go") {
+        goToField(message.field, message.focus === true);
       } else if (message.type === "send-saved") {
         if (finished || !sendPosting || message.n !== sends) return;
         sendPosting = false;
@@ -3446,6 +3450,51 @@
         if (n && !(entry && isAnothers(n, entry))) setProposal(n, message.card_id, null);
         refreshView();
       }
+    }
+
+    // The field that has the focus: its note as the page holds it, or the id of its answer, with the text
+    // and the place of the cursor. Null when no such field has it.
+    function heldField() {
+      const at = doc.activeElement;
+      const n = live().find((held) => held.view && held.view.ta === at);
+      const answer = Array.from(answerViews.values()).find((view) => view.area && view.area === at);
+      if (!n && !answer) return null;
+      const field = { text: at.value, start: at.selectionStart, end: at.selectionEnd };
+      if (!n) return { ...field, answer: answer.id };
+      return { ...field, note: { id: n.id, anchor: n.anchor, words: humanKeys(n.messages) } };
+    }
+
+    // The note that a field of another copy of the page was in. Two copies may name one note by two ids, so
+    // it is known by a message of the person, or, for a note with none, by its half typed text or its place.
+    function noteOfField(field) {
+      const was = field.note;
+      if (!isObject(was) || !Array.isArray(was.words) || !isObject(was.anchor)) return null;
+      const place = (anchor) => JSON.stringify(recordOf(anchorFields({ ...recordOf(anchor), slideId: null })));
+      const found = live().filter((n) => {
+        const words = humanKeys(n.messages);
+        if (was.words.length > 0) return words.some((key) => was.words.includes(key));
+        return words.length === 0 && (field.text !== "" ? n.view.ta.value === field.text : place(n.anchor) === place(was.anchor));
+      });
+      return found.find((n) => n.id === was.id) || found[0] || null;
+    }
+
+    function goToField(field, focus) {
+      if (finished || !isObject(field)) return;
+      const n = noteOfField(field);
+      const answer = nonEmptyString(field.answer) ? answerViews.get(field.answer) : null;
+      const area = n ? n.view.ta : answer && answer.area;
+      if (!area) return;
+      if (n) {
+        showStepSlide(noteSlide(n));
+        openNote(n, focus);
+      } else {
+        const held = answer.set.closest("[data-slide-id]");
+        if (held) showStepSlide(held.getAttribute("data-slide-id"));
+        if (focus) area.focus();
+      }
+      if (!focus || !Number.isInteger(field.start) || !Number.isInteger(field.end)) return;
+      const last = area.value.length;
+      area.setSelectionRange(Math.min(field.start, last), Math.min(field.end, last));
     }
 
     // ---- start ----
@@ -3496,7 +3545,53 @@
     if (status && status.state === "done" && !finished && tourUnseen && tourSteps.length > 0) speakRoundEnd();
     if (finished) finish();
 
-    return { draw, say, setKind: changeKind, placeMark, markBox, viewSlide, refresh: relayout, reposition: refreshView, receive, goWithRecommended, openQuestions, widgets, addWidget };
+    return { draw, say, setKind: changeKind, placeMark, markBox, viewSlide, refresh: relayout, reposition: refreshView, receive, heldField, goWithRecommended, openQuestions, widgets, addWidget };
+  }
+
+  const NOT_TEXT = ["button", "checkbox", "color", "file", "hidden", "image", "radio", "range", "reset", "submit"];
+  // Whether `element` is a field that a person types text in.
+  function takesText(element) {
+    if (!element) return false;
+    if (element.isContentEditable === true || element.localName === "textarea") return true;
+    return element.localName === "input" && !NOT_TEXT.includes(element.getAttribute("type"));
+  }
+
+  // How long after the last key a person who is still in the field counts as typing.
+  const TYPING_REST = 5000;
+
+  // Tells when a person types in a text field of `doc`: `tell(true)` at each key, input or step of a
+  // composition in the field that has the focus, and `tell(false)` once, when the field is left or
+  // nothing came for `TYPING_REST` milliseconds. An open composition counts as typing for as long as
+  // its field has the focus. A window that loses the focus has not left its field. Returns a function
+  // that ends the typing at once.
+  function watchTyping(doc, tell) {
+    let field = null;
+    let composing = false;
+    let timer = null;
+    const end = () => {
+      clearTimeout(timer);
+      composing = false;
+      if (field === null) return;
+      field = null;
+      tell(false);
+    };
+    const rest = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => (composing && doc.activeElement === field ? rest() : end()), TYPING_REST);
+    };
+    const typed = (ev) => {
+      if (ev.target !== doc.activeElement || !takesText(ev.target)) return;
+      field = ev.target;
+      if (ev.type === "compositionstart") composing = true;
+      if (ev.type === "compositionend") composing = false;
+      tell(true);
+      rest();
+    };
+    for (const type of ["keydown", "input", "compositionstart", "compositionupdate", "compositionend"]) doc.addEventListener(type, typed, true);
+    doc.addEventListener("focusout", (ev) => {
+      if (ev.target === field && doc.activeElement !== field) end();
+    }, true);
+    return end;
   }
 
   const bootedLayers = new WeakMap();
@@ -3649,6 +3744,6 @@
     return layer;
   }
 
-  const api = { recordAnchor, findAnchor, moveAnchor, placePanel, hostBottomInset, mount, boot, createWidgetRegistry, notesInPageOrder };
+  const api = { recordAnchor, findAnchor, moveAnchor, placePanel, hostBottomInset, mount, boot, createWidgetRegistry, notesInPageOrder, watchTyping };
   return api;
 });

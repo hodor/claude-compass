@@ -882,39 +882,87 @@ RELAY_SCRIPT = r"""
     link.open = false;
     link.instance = null;
     forget(link);
+    showWaiting();
   }
   // Of the page in the frame: the newest post of each thing it writes (`newest`, by `placeOf`), the posts
-  // that were not stored (`failed`), and whether its file changed since it loaded.
+  // that were not stored (`failed`), whether its file changed since it loaded, and whether the person
+  // types in one of its fields.
   function forget(link) {
     (link.failed || []).forEach(function (post) { clearTimeout(post.timer); });
     stopAsking(link);
     link.newest = {};
     link.failed = [];
     link.changed = false;
+    link.typing = false;
   }
-  // How often the page in `frame` wrote something so far.
-  scope.compassWritten = function (frame) { return linkOf(frame).written; };
-  // Asks whether the page in `frame` can be taken away: `go()` when it wrote nothing since `written` and
-  // nothing it wrote waits, else `stay()`, and the page is told to load again once all is saved. The page
-  // takes no more input before it answers, so what it wrote until then has arrived. One that does not
-  // answer is judged after a moment.
+  // Whether the person types in a field of the bar.
+  var typingHere = false;
+  // The one rule for when a page may give way to its new copy: all it posted is stored, the service
+  // answers, and the person types neither on it nor in the bar.
+  function mayGo(link) {
+    return link.posting === 0 && link.failed.length === 0 && !link.away && !link.typing && !typingHere;
+  }
+  // The line of the bar that says why a changed page is still the one on screen.
+  var waiting = null;
+  function showWaiting() {
+    var on = links.some(function (link) {
+      return link.changed && link.failed.length === 0 && !link.away && (link.typing || typingHere);
+    });
+    if (on === (waiting !== null)) return;
+    if (!on) {
+      waiting.remove();
+      waiting = null;
+      return;
+    }
+    waiting = document.createElement("p");
+    waiting.setAttribute("role", "status");
+    waiting.setAttribute("data-new-version", "");
+    waiting.setAttribute("style", "position:fixed;left:50%;top:56px;transform:translateX(-50%);z-index:50;margin:0;" +
+      "padding:6px 12px;border-radius:8px;background:#1d2a44;color:#9dc0ff;font-size:13px;pointer-events:none");
+    waiting.textContent = "New version ready. It loads when you stop typing.";
+    document.body.appendChild(waiting);
+  }
+  function setTyping(link, on) {
+    if (link) link.typing = on;
+    else typingHere = on;
+    if (!on) links.forEach(function (held) { if (held.changed) reloadWhenSaved(held); });
+    showWaiting();
+  }
+  if (scope.CompassNotes && scope.CompassNotes.watchTyping) {
+    scope.CompassNotes.watchTyping(document, function (on) { setTyping(null, on); });
+    // A page is not told that its field was left for the bar: the field keeps the focus inside its frame.
+    document.addEventListener("focusin", function (event) {
+      if (event.target && event.target.localName === "iframe") return;
+      links.forEach(function (link) { if (link.typing) setTyping(link, false); });
+    });
+  }
+  // How often the page in `frame` wrote something so far, or -1 while something it wrote is on its way: a
+  // copy asked for now may be made before that is stored.
+  scope.compassWritten = function (frame) {
+    var link = linkOf(frame);
+    return link.posting > 0 ? -1 : link.written;
+  };
+  // Asks whether the page in `frame` can be taken away: `go(field)` when it wrote nothing since `written`
+  // and `mayGo` allows it, else `stay()`, and the page is told to load again once `mayGo` does. `field` is
+  // the one the person has the cursor in, or null. The page takes no more input before it answers, so
+  // what it wrote until then has arrived. One that does not answer is judged after a moment.
   scope.compassLeave = function (frame, written, go, stay) {
     var link = linkOf(frame);
     var timer = null;
-    function wrote() { return link.written !== written || link.posting > 0 || link.failed.length > 0; }
-    function end() {
+    function mustStay() { return link.written !== written || !mayGo(link); }
+    function end(field) {
       if (link.left !== end) return;
       link.left = null;
       clearTimeout(timer);
-      if (!wrote()) return go();
+      if (!mustStay()) return go(field && typeof field === "object" ? field : null);
       tell(link, { type: "compass-stay" });
       link.changed = true;
       reloadWhenSaved(link);
       stay();
     }
     link.left = end;
-    if (wrote() || !link.open) return end();
-    timer = setTimeout(end, 500);
+    if (mustStay() || !link.open) return end();
+    timer = setTimeout(function () { end(); }, 500);
     tell(link, { type: "compass-leave" });
   };
   scope.compassDrop = function (frame) {
@@ -936,16 +984,17 @@ RELAY_SCRIPT = r"""
     return held && held.id ? "answer " + held.id : "last";
   }
   function isNewest(link, message) { return link.newest[placeOf(message)] === message; }
-  // A changed page loads again once what it posted is saved and the service answers. One with a failed
-  // post stays until that post is saved or something newer is written in its place.
+  // A changed page loads again once `mayGo` allows it. One with a failed post stays until that post is
+  // saved or something newer is written in its place.
   function reloadWhenSaved(link) {
     var waited = link.turn;
     waited.then(function () {
       if (link.turn !== waited) reloadWhenSaved(link);
-      else if (link.changed && link.failed.length === 0 && !link.away) {
+      else if (link.changed && mayGo(link)) {
         link.changed = false;
         tell(link, { type: "compass-reload-now" });
       }
+      showWaiting();
     });
   }
   function listen(link, served, view) {
@@ -961,6 +1010,7 @@ RELAY_SCRIPT = r"""
         link.failed.slice().forEach(function (post) { if (post.timer) again(link, post); });
       }
       dropped = false;
+      if (link.changed) reloadWhenSaved(link);
     };
     source.onerror = function () {
       link.away = true;
@@ -1087,7 +1137,8 @@ RELAY_SCRIPT = r"""
       var view = typeof data.view === "string" && /^[A-Za-z0-9]{8,40}$/.test(data.view) ? data.view : "";
       if (data.finished !== true) listen(link, served, view);
     } else if (data.type === "compass-bye") leave(link);
-    else if (data.type === "compass-left") { if (link.left) link.left(); }
+    else if (data.type === "compass-left") { if (link.left) link.left(data.field); }
+    else if (data.type === "compass-typing") setTyping(link, data.on === true);
     else if (data.type === "compass-post" && data.message && typeof data.message === "object" &&
              RELAYED.indexOf(data.message.type) >= 0) {
       link.open = true;
@@ -1276,10 +1327,16 @@ BAR_SCRIPT = r"""
     old.queued = null;
     held.forEach(function (message) { tellPage(frame, message); });
   }
+  // Opens in the page of `frame` the field the person had the cursor in, with the focus when they had it.
+  function giveField(frame, field, focused) {
+    if (!field) return;
+    if (focused) frame.focus();
+    tellPage(frame, { type: "compass-field", field: field, focus: focused });
+  }
   // A page that is about to reload asks for it here: the new copy loads in a frame nobody sees and
   // takes the old one's place once it has loaded, so the stage never shows a blank frame. The new
   // frame stays where it was added: a frame moved in the document loads its page again. A page on which
-  // something was written meanwhile stays, and asks again once that is saved.
+  // something was written meanwhile, or the person types, stays and asks again later (`compassLeave`).
   function swapFrame(old, source) {
     source.postMessage({ type: "compass-reload-ack" }, "*");
     if (old.swapping) return;
@@ -1310,12 +1367,15 @@ BAR_SCRIPT = r"""
     var timer = setTimeout(function () {
       if (settled) return;
       settled = true;
-      takeAway(function () {
+      takeAway(function (field) {
+        var focused = document.activeElement === old;
         dropNext();
         old.swapping = false;
         old.onload = function () {
           old.onload = null;
-          if (!old.swapping) handOver(old, old);
+          if (old.swapping) return;
+          handOver(old, old);
+          giveField(old, field, focused);
         };
         old.setAttribute("src", old.getAttribute("src"));
       });
@@ -1324,12 +1384,14 @@ BAR_SCRIPT = r"""
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      takeAway(function () {
+      takeAway(function (field) {
+        var focused = document.activeElement === old;
         next.removeAttribute("style");
         if (scope.compassDrop) scope.compassDrop(old);
         old.remove();
         handOver(old, next);
         renderDeck();
+        giveField(next, field, focused);
       });
     });
     next.setAttribute("src", old.getAttribute("src"));
