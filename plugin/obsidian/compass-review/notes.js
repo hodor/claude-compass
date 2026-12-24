@@ -1093,6 +1093,9 @@
       place: null,
       view: null,
       suppressClick: false,
+      // Whether the page was loaded with the note, and the rev of the first save that held it.
+      loaded: false,
+      savedAt: null,
     };
     adoptConfidenceWords(note);
     const stamp = parseStamp(note.confidenceAt);
@@ -1674,6 +1677,7 @@
 
     function commit() {
       rev += 1;
+      for (const n of notes) if (n.savedAt === null) n.savedAt = rev;
       hintEl.hidden = true;
       post({ type: "notes", rev, notes: notes.map(serialize) });
       updateSaveState();
@@ -3243,19 +3247,27 @@
     }
 
     // ---- messages from the host ----
+    // The file's notes as the host last sent them, by id.
+    const heard = new Map();
+
     // Whether the file's note `entry` is another page's, stored under the id this page gave its note
-    // `n`: the human's words in it are none of those said here, or, on a mark with no words yet, it
-    // marks another place.
+    // `n`. A note the page was loaded with is the file's. The human's words in the entry, those deleted
+    // since included, are otherwise none of the words said here; on a mark with no words here, a save
+    // of it was not confirmed or the entry marks another place.
     function isAnothers(n, entry) {
-      const words = entry.messages.map(cleanMessage).filter((m) => m && m.author === "human").map(messageKey);
-      const own = n.messages.concat(n.removed).filter((m) => m.author === "human").map(messageKey);
+      if (n.loaded || !Array.isArray(entry.messages)) return false;
+      const human = (list) => list.filter((m) => m && m.author === "human").map(messageKey);
+      const words = human(entry.messages.map(cleanMessage).concat(cleanRemoved(entry.removed)));
+      const own = human(n.messages.concat(n.removed));
       if (words.length === 0) return false;
       if (own.length > 0) return !own.some((key) => words.includes(key));
       const place = isObject(entry.anchor) ? entry.anchor : n.anchor;
-      return place.card_id !== n.anchor.card_id || place.quote !== n.anchor.quote;
+      return n.savedAt === null || n.savedAt > savedRev ||
+        place.card_id !== n.anchor.card_id || place.quote !== n.anchor.quote;
     }
 
     function mergeReplies(entry) {
+      if (isObject(entry) && nonEmptyString(entry.id)) heard.set(entry.id, entry);
       const n = isObject(entry) ? find(entry.id) : null;
       if (!n || !Array.isArray(entry.messages) || isAnothers(n, entry)) return false;
       const merged = unionMessages(n.messages, entry.messages, n.removed.map(messageKey));
@@ -3407,7 +3419,8 @@
         tourAt(message.order);
       } else if (message.type === "move-proposal") {
         const n = nonEmptyString(message.note) ? find(message.note) : null;
-        if (n) setProposal(n, message.card_id, null);
+        const entry = n && heard.get(n.id);
+        if (n && !(entry && isAnothers(n, entry))) setProposal(n, message.card_id, null);
         refreshView();
       }
     }
@@ -3416,6 +3429,7 @@
     for (const raw of Array.isArray(saved.notes) ? saved.notes : []) {
       const n = normalizeNote(raw);
       if (!n || find(n.id)) continue;
+      n.loaded = true;
       notes.push(n);
       if (!n.deleted) {
         n.view = buildView(n);

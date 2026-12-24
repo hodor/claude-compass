@@ -63,8 +63,9 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        `{"type": "saved", "rev"}` once the file is
                                        written and read back. `view` names the
                                        page load, whose own note ids the file
-                                       holds in `page_ids`; a draft, a send and a
-                                       move carry in `of` the notes they name as
+                                       holds in `page_ids`; `loaded` lists the ids
+                                       it was loaded with, and a draft, a send and
+                                       a move carry in `of` the notes they name as
                                        the page last posted them, for a note no
                                        save of the page stored.
     GET  /r/<id>/<i>/<token>/events[?page=<hash>&view=<view>]
@@ -431,16 +432,18 @@ HOST_SCRIPT = r"""
     state = {};
   }
   var served = typeof state.page === "string" && /^[0-9a-f]{64}$/.test(state.page) ? state.page : "";
-  // The name of this load of the page, which each message carries, and the notes as last posted: a
-  // message that names a note takes it along, so the service knows the note though no save reached it.
+  // The name of this load of the page, which each message carries. A message about notes says which
+  // ids the page was loaded with, and one that names notes takes along their copies as last posted,
+  // so the service knows a note the page made though no save of it arrived.
   var view = typeof state.view === "string" ? state.view : "";
+  var loaded = ((state.saved && state.saved.notes) || []).map(function (note) { return note && note.id; });
   var posted = [];
   function nameNotes(message) {
     if (message.type === "notes") posted = message.notes || [];
     var ids = message.type === "send" ? message.notes || []
       : message.type === "draft" || message.type === "move-accepted" ? [message.note] : null;
-    if (!ids) return { view: view };
-    return { view: view, of: posted.filter(function (note) { return ids.indexOf(note.id) >= 0; }) };
+    if (!ids) return message.type === "notes" ? { view: view, loaded: loaded } : { view: view };
+    return { view: view, loaded: loaded, of: posted.filter(function (note) { return ids.indexOf(note.id) >= 0; }) };
   }
   var channel = typeof state.channel === "string" ? state.channel : "";
   var instance = Date.now().toString(36) + Math.random().toString(36).slice(2);
@@ -1013,11 +1016,11 @@ def refuse_unreadable():
 
 
 class Page:
-    """What the service knows of one open page: its name `view`, the revisions
-    saved in its session, the copies of its notes last saved, and the notes file
-    as the page was served."""
+    """What the service knows of one page load, named `view`, or of the pages
+    that give no name: the revisions saved in its session, the copies of its
+    notes last saved, and the notes file as the page was served."""
 
-    def __init__(self, body=None, text=None, view=""):
+    def __init__(self, body=None, text=None, fields=None, view=""):
         self.view = view
         self.lock = threading.RLock()
         self.notes_rev = None
@@ -1028,7 +1031,7 @@ class Page:
         self.status = "null"
         self.tour = tour_key(None)
         self.proposals = set()
-        self.fields = None
+        self.fields = fields
         if body is not None:
             self.note_body(body)
 
@@ -1599,10 +1602,9 @@ class Handler:
         if closed:
             state["finished"] = True
         else:
-            page = Page(body, text, secrets.token_hex(8))
-            state["view"] = page.view
-            page.fields = reviewlib.page_fields(page_text)
-            service.replace_page(review_id, index, page)
+            state["view"] = secrets.token_hex(8)
+            fields = reviewlib.page_fields(page_text)
+            service.add_page(review_id, index, Page(body, text, fields), Page(body, text, fields, state["view"]))
         html = build_page(shown, layer, state)
         if not closed:
             with contextlib.suppress(OSError):
@@ -1898,10 +1900,11 @@ class Handler:
     def save_message(self, page, message, request_path, index, view=""):
         """Check one message of the layer and write it; the rev it carries."""
         kind = message.get("type") if isinstance(message, dict) else None
-        named = message.get("of") if isinstance(message, dict) else None
-        # A note the page was served, or saved here, is in the file; one it only sends along may not be.
-        sent = [n for n in named if isinstance(n, dict) and isinstance(n.get("id"), str)
-                and n["id"] not in page.base] if view and isinstance(named, list) else []
+        sent, loaded = (), None
+        if view:
+            listed = {key: message[key] if isinstance(message.get(key), list) else [] for key in ("of", "loaded")}
+            sent = [n for n in listed["of"] if isinstance(n, dict) and isinstance(n.get("id"), str)]
+            loaded = {i for i in listed["loaded"] if isinstance(i, str)}
         rev = message.get("rev") if isinstance(message, dict) else None
         if kind in ("notes", "draft", "answer", "widget") and rev is not None and (type(rev) is not int or rev < 0):
             raise Refusal(400, "a rev is a whole number")
@@ -1942,7 +1945,7 @@ class Handler:
             with page.lock:
                 if page.notes_rev is not None and rev is not None and rev < page.notes_rev:
                     raise Refusal(409, "a newer save of the notes is already written")
-                reviewlib.save_page_notes(request_path, index, message["notes"], page.base, {}, view)
+                reviewlib.save_page_notes(request_path, index, message["notes"], page.base, {}, view, loaded)
                 sent = [n for n in message["notes"] if isinstance(n, dict) and isinstance(n.get("id"), str) and n["id"]]
                 for note in sent:
                     page.base[note["id"]] = copy.deepcopy(note)
@@ -1956,7 +1959,7 @@ class Handler:
             with page.lock:
                 if page.draft_rev is not None and rev is not None and rev < page.draft_rev:
                     raise Refusal(409, "a newer draft is already written")
-                reviewlib.save_draft(request_path, index, message["note"], message["text"], view, sent)
+                reviewlib.save_draft(request_path, index, message["note"], message["text"], view, sent, loaded)
                 if rev is not None:
                     page.draft_rev = rev if page.draft_rev is None else max(page.draft_rev, rev)
             return rev
@@ -1967,7 +1970,7 @@ class Handler:
             if message.get("at") is not None and not isinstance(message.get("at"), str):
                 raise Refusal(400, "a send's time is text")
             with page.lock:
-                reviewlib.write_send(request_path, index, names, message.get("at"), view, sent)
+                reviewlib.write_send(request_path, index, names, message.get("at"), view, sent, loaded)
             return None
         if kind == "tour":
             if message.get("seen") is not True or type(message.get("round")) is not int or message["round"] < 1:
@@ -1982,7 +1985,7 @@ class Handler:
             if not isinstance(note, str) or not note or not isinstance(card, str) or not card:
                 raise Refusal(400, "a move names a note and a card")
             with page.lock:
-                reviewlib.accept_move(request_path, index, note, card, view, sent)
+                reviewlib.accept_move(request_path, index, note, card, view, sent, loaded)
             return None
         raise Refusal(400, "an unknown message")
 
@@ -2345,7 +2348,7 @@ class Service:
         self.assets = {}
         # Held while an answer's files are written, so they are told as one change.
         self.writing = threading.Lock()
-        # The page last served of each document, and each one held by its name.
+        # For each document, the pages that give no name, and the page loads by their name.
         self.pages = {}
         self.views = {}
         self.connections = 0
@@ -2587,16 +2590,17 @@ class Service:
             return None
         return added, removed, reset, named
 
-    def replace_page(self, review_id, index, page):
-        """Hold `page` as the one last served of its document, beside those
-        served before it."""
+    def add_page(self, review_id, index, unnamed, named):
+        """Hold what is known of a document as it was just served: `named` for
+        the page load it was served to, beside those served before it, and
+        `unnamed` for the pages that give no name."""
         with self.lock:
-            self.pages[(review_id, index)] = page
-            self.keep_view(review_id, index, page)
+            self.pages[(review_id, index)] = unnamed
+            self.keep_view(review_id, index, named)
 
     def page(self, review_id, index, view=""):
-        """The page load `view` of a document, a new one when it is not held;
-        for a page that gives no name, the one last served."""
+        """The page load `view` of a document, a new one when it is not held.
+        The pages that give no name share one."""
         with self.lock:
             if not view:
                 return self.pages.setdefault((review_id, index), Page())

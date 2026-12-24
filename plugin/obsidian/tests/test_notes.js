@@ -2947,6 +2947,61 @@ describe("layer adversarial: nothing the human wrote is lost", () => {
     assert.deepEqual(savedNote(ctx, id).messages.map((m) => m.text), ["an answer", "thanks"]);
   });
 
+  it("takes the answers to a note it was loaded with, or whose message he deleted elsewhere", () => {
+    /** Adversarial where: the words the page shows were deleted in another tab, so none of them is in
+     *  the file, and the page takes its own note for another page's from then on. */
+    const first = msg("human", "one", -500);
+    const saved = { notes: [{ id: "n1", kind: "note", anchor: { card_id: "c1", quote: "" }, resolved: false, deleted: false, messages: [first] }], draft: "", status: null, tour: [] };
+    const loaded = startLayer({ options: { saved } });
+    const made = startLayer();
+    const id = writeNote(made, "c1", AREA.first, "one");
+    for (const [ctx, note, gone] of [[loaded, "n1", []], [made, id, savedNote(made, id).messages]]) {
+      ctx.layer.receive({ type: "replies", notes: [replyTo(note, [msg("human", "two", 3600), msg("compass", "an answer", 3601)],
+        { removed: gone.map((m) => ({ author: m.author, at: m.at })) })] });
+      ctx.layer.say(note, "thanks");
+      assert.deepEqual(savedNote(ctx, note).messages.map((m) => m.text).slice(-3), ["two", "an answer", "thanks"]);
+    }
+  });
+
+  it("takes a mark with no words here for another page's at the same place until its save is confirmed", () => {
+    /** Adversarial where: marks over pictures of one card have one place and no quote, so the words
+     *  said on the other page's mark, or the answer to words deleted there, join this one. */
+    const theirWords = [msg("human", "their words", 3600), msg("compass", "an answer to them", 3601)];
+    const entries = {
+      said: { messages: theirWords },
+      deleted: { messages: theirWords.slice(1), removed: [{ author: "human", at: theirWords[0].at }] },
+    };
+    for (const [name, entry] of Object.entries(entries)) {
+      const ctx = startLayer();
+      const id = ctx.layer.draw({ cardId: "c1", area: AREA.first, kind: "note" });
+      const { anchor } = savedNote(ctx, id);
+      const told = { type: "replies", notes: [{ id, anchor, ...entry }] };
+      ctx.layer.receive(told);
+      ctx.layer.say(id, "mine");
+      assert.deepEqual(savedNote(ctx, id).messages.map((m) => m.text), ["mine"], `${name}: not confirmed`);
+      const own = startLayer();
+      const mark = own.layer.draw({ cardId: "c1", area: AREA.first, kind: "note" });
+      own.layer.receive({ type: "saved", rev: own.host.last("notes").rev });
+      own.layer.receive({ ...told, notes: [{ ...told.notes[0], id: mark }] });
+      own.layer.say(mark, "more");
+      assert.deepEqual(savedNote(own, mark).messages.map((m) => m.text), [...entry.messages.map((m) => m.text), "more"], `${name}: confirmed`);
+    }
+  });
+
+  it("does not take a move proposed for another page's note under the id of its own", () => {
+    /** Adversarial where: the note told first is left out as another page's, and the move proposed for
+     *  it comes in a message that names only the id. */
+    const ctx = startLayer();
+    const id = writeNote(ctx, "c1", AREA.first, "my words");
+    const proposals = () => kit.descendants(ctx.root).filter((e) => e.classList && e.classList.contains("cn-proposal") && !e.hidden).length;
+    ctx.layer.receive({ type: "replies", notes: [replyTo(id, [msg("human", "their words", -500)])] });
+    ctx.layer.receive({ type: "move-proposal", note: id, card_id: "c3" });
+    const taken = proposals();
+    ctx.layer.receive({ type: "replies", notes: [replyTo(id, savedNote(ctx, id).messages)] });
+    ctx.layer.receive({ type: "move-proposal", note: id, card_id: "c3" });
+    assert.deepEqual([taken, proposals()], [0, 1]);
+  });
+
   it("does not drop a note he created and the host has not yet seen saved when replies omit it or hold fewer of its messages", () => {
     /** Adversarial where: `replies` is taken as the whole truth, so a note created after the file was
      *  read vanishes, or a stale copy with fewer messages truncates a thread. */

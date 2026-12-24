@@ -850,7 +850,7 @@ RELAY_SCRIPT = r"""
   function frames() { return Array.prototype.slice.call(document.querySelectorAll(".stage iframe")); }
   function linkOf(frame) {
     for (var k = 0; k < links.length; k++) if (links[k].frame === frame) return links[k];
-    var link = { frame: frame, turn: Promise.resolve(), unsaved: false, source: null, instance: null, open: false };
+    var link = { frame: frame, turn: Promise.resolve(), unsaved: false, notesUnsaved: false, source: null, instance: null, open: false };
     links.push(link);
     return link;
   }
@@ -878,12 +878,13 @@ RELAY_SCRIPT = r"""
   function lost(status) {
     return status >= 500 || status === 403 || status === 404 || status === 410;
   }
-  // A changed page loads again once what it posted is saved; one whose last post failed stays.
+  // A changed page loads again once what it posted is saved. One whose last post failed stays, and so
+  // does one whose last save of notes failed: a draft that is saved after it does not hold their words.
   function reloadWhenSaved(link) {
     var waited = link.turn;
     waited.then(function () {
       if (link.turn !== waited) reloadWhenSaved(link);
-      else if (!link.unsaved) tell(link, { type: "compass-reload-now" });
+      else if (!link.unsaved && !link.notesUnsaved) tell(link, { type: "compass-reload-now" });
     });
   }
   function listen(link, served, view) {
@@ -912,6 +913,10 @@ RELAY_SCRIPT = r"""
       } else if (message.type === "finished") close(link);
     };
   }
+  function markSaved(link, type, saved) {
+    link.unsaved = !saved;
+    if (type === "notes") link.notesUnsaved = !saved;
+  }
   // The posts of one page follow one another, in the order the page made them.
   function post(link, message) {
     var address = link.frame.getAttribute("src") + "/message";
@@ -927,7 +932,7 @@ RELAY_SCRIPT = r"""
         referrerPolicy: "no-referrer"
       }).then(function (response) {
         notice(link, lost(response.status));
-        link.unsaved = !response.ok;
+        markSaved(link, message.type, response.ok);
         if (!response.ok) {
           if (message.type !== "send") return null;
           return response.json().catch(function () { return null; }).then(function (refusal) {
@@ -940,7 +945,7 @@ RELAY_SCRIPT = r"""
         });
       });
     }).catch(function () {
-      link.unsaved = true;
+      markSaved(link, message.type, false);
       notice(link, true);
       failed("the review service did not answer");
     });

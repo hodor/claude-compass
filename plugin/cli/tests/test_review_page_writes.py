@@ -148,7 +148,7 @@ class SharedMergeCases(PageProject):
                 self.write_notes(rid, copy.deepcopy(case["file_before"]))
                 id_map = copy.deepcopy(case["id_map"])
                 body = save(self.request_path(rid), 0, copy.deepcopy(case["page_notes"]),
-                            copy.deepcopy(case["frame_base"]), id_map)
+                            copy.deepcopy(case["frame_base"]), id_map, loaded=case.get("loaded"))
                 self.assertEqual(body["notes"], case["file_after"])
                 self.assertEqual(self.read_notes(rid)["notes"], case["file_after"])
                 self.assertEqual(id_map, case.get("id_map_after", case["id_map"]))

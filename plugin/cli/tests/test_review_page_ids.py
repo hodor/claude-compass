@@ -34,17 +34,20 @@ def write_words(text, day, note_id="n1", **fields):
 
 class OpenPage:
     """What one open page posts and hears, as the script the service serves does
-    it: its name goes with every message, and a note it names in a message goes
-    along. A page of an `older` version sends neither."""
+    it: its name goes with every message, a message about notes says which ids the
+    page was loaded with, and a note it names in a message goes along. A page of an
+    `older` version sends none of them."""
 
     def __init__(self, test, older=False):
         self.test, self.older, self.rev = test, older, 0
-        self.view = None if older else test.page_state(test.get_page(test.service)[2]).get("view")
+        state = {} if older else test.page_state(test.get_page(test.service)[2])
+        self.view = state.get("view")
+        self.loaded = [note["id"] for note in state.get("saved", {}).get("notes", [])]
         self.last = []
 
     def post(self, message, names=()):
         if not self.older:
-            message = {**message, "view": self.view}
+            message = {**message, "view": self.view, "loaded": self.loaded}
             if names:
                 message["of"] = [copy.deepcopy(n) for n in self.last if n["id"] in names]
         return self.test.post(self.test.service, message)[0]
@@ -223,7 +226,7 @@ class PageIds(ServeProject):
         pages = [OpenPage(self) for _ in range(reviewserve.VIEWS_HELD + 3)]
         held = self.service.views[(self.rid, PAGE_INDEX)]
         self.assertEqual(list(held), [page.view for page in pages[3:]])
-        self.assertEqual(self.service.pages[(self.rid, PAGE_INDEX)].view, pages[-1].view)
+        self.assertEqual(self.service.pages[(self.rid, PAGE_INDEX)].view, "")
         self.service.forget_pages(lambda review_id: review_id == self.rid)
         self.assertEqual((self.service.pages, self.service.views), ({}, {}))
         pages[-1].save(write_words(MINE, 2))
@@ -253,6 +256,86 @@ class PageIds(ServeProject):
         self.assertEqual(second.hear(streams[second], "an answer")["n1"][-1], "an answer")
         self.assertEqual(first.hear(streams[first], "an answer")["n1"][0], "first tab")
 
+    def test_an_older_tab_and_a_new_one_keep_their_saves_and_their_notes_apart(self):
+        """Adversarial where: the older tab's count of saves is taken for the new
+        tab's, whose save is refused and whose send passes on the older tab's note."""
+        self.write_notes(self.rid, [], index=PAGE_INDEX, file="specs/SPEC-001-x.html")
+        older = OpenPage(self, older=True)
+        older.rev = 20
+        self.restart()
+        new = OpenPage(self)
+        older.save(write_words(THEIRS, 1))
+        new.save(write_words(MINE, 2), reaches=False)
+        self.assertEqual(new.send("n1"), 409)
+        self.assertEqual(new.draft("n1", "half typed"), 200)
+        new.save(write_words(MINE, 2))
+        self.assertEqual(new.send("n1"), 200)
+        older.save(write_words(THEIRS, 1))
+        self.assertEqual(self.words(), {"n1": [THEIRS], "n2": [MINE]})
+        self.assertEqual(self.notes_body()["drafts"], {"n2": "half typed"})
+
+    def test_two_older_tabs_do_not_take_each_others_renamed_note(self):
+        """Adversarial where: neither tab gives a name, so both read one map, and
+        the id of the first tab's renamed note is used for the second tab's."""
+        self.write_notes(self.rid, [write_words(THEIRS, 1), write_words(MINE, 2, note_id="n2")],
+                         index=PAGE_INDEX, file="specs/SPEC-001-x.html")
+        first, second = OpenPage(self, older=True), OpenPage(self, older=True)
+        for turn in range(2):
+            first.save(write_words(MINE, 2))
+            second.save(write_words(THEIRS, 1))
+            self.assertEqual(self.words(), {"n1": [THEIRS], "n2": [MINE]}, f"turn {turn}")
+
+    def test_a_send_is_refused_until_every_message_of_its_notes_is_in_the_file(self):
+        """Adversarial where: the mark was stored before its words, the save of the
+        words failed, and the send is taken with the words in no file."""
+        page = self.open_beside(saved=False)
+        page.save(make_note("n1", messages=[]))
+        page.save(write_words(MINE, 2), reaches=False)
+        self.assertEqual(page.send("n1"), 409)
+        page.save(write_words(MINE, 2))
+        self.assertEqual(page.send("n1"), 200)
+        body = self.notes_body()
+        note = next(n for n in body["notes"] if n["id"] == "n2")
+        note["removed"] = [{"author": m["author"], "at": m["at"]} for m in note["messages"]]
+        note["messages"] = []
+        reviewlib.notes_path(self.request_path(self.rid), PAGE_INDEX).write_text(json.dumps(body), encoding="utf-8")
+        self.assertEqual(page.send("n1"), 200, "a message deleted since is not missing")
+
+    def test_a_send_of_a_mark_with_no_words_that_no_save_stored_is_refused(self):
+        page = self.open_beside(saved=False)
+        page.save(make_note("n1", messages=[]), reaches=False)
+        self.assertEqual(page.send("n1"), 409)
+
+    def test_marks_that_cover_no_text_on_one_card_stay_two_notes(self):
+        """Adversarial where: two tabs each draw a mark over a picture of one card,
+        and card and quote are all that is compared, so the two become one."""
+        first, second = OpenPage(self), OpenPage(self)
+        def mark(page, x, *messages):
+            note = {**make_note("n1", quote="", messages=list(messages)),
+                    "anchor": {"card_id": "c-a", "quote": "", "share": {"x": x, "y": 0.1, "w": 0.2, "h": 0.2}}}
+            page.save(note)
+        mark(first, 0.1)
+        mark(second, 0.6)
+        mark(first, 0.1, make_message("human", "first", 1))
+        mark(second, 0.6, make_message("human", "second", 2))
+        self.assertEqual(self.words(), {"n1": ["first"], "n2": ["second"]})
+        self.assertEqual([n["anchor"]["share"]["x"] for n in self.notes_body()["notes"]], [0.1, 0.6])
+
+    def test_a_mark_moved_before_it_has_words_is_one_note_with_its_draft(self):
+        """Adversarial where: the mark keeps the id the page gave it, so nothing
+        says it was stored, and its new place reads as another note."""
+        self.write_notes(self.rid, [], index=PAGE_INDEX, file="specs/SPEC-001-x.html")
+        page = OpenPage(self)
+        page.save(make_note("n1", quote="here", messages=[]))
+        page.draft("n1", "half typed")
+        for restarted in (False, True):
+            if restarted:
+                self.restart()
+            page.save(make_note("n1", quote=f"there {restarted}", messages=[]))
+            self.assertEqual([n["id"] for n in self.notes_body()["notes"]], ["n1"])
+        self.assertEqual(page.draft("n1", ""), 200)
+        self.assertEqual(self.notes_body().get("drafts"), {})
+
     def test_a_page_loaded_again_knows_the_notes_by_the_files_ids(self):
         """Adversarial where: the ids of the load before are used for the new
         one, whose `n1` is the other page's note."""
@@ -272,20 +355,26 @@ class PageIds(ServeProject):
         found = stream.wait_for(lambda m: m.get("type") == "move-proposal", 10)
         self.assertEqual(found and found[1], {"type": "move-proposal", "note": "n1", "card_id": "c-own"})
 
-    def test_the_file_names_only_renamed_notes_and_a_bounded_number_of_pages(self):
+    def test_the_file_names_the_notes_a_page_made_and_a_bounded_number_of_pages(self):
         """Adversarial where: each load of the page adds to the file, or a field
         another program damaged stops every save."""
         page = OpenPage(self)
         page.save(write_words(MINE, 2))
-        self.assertNotIn("page_ids", self.notes_body())
+        self.assertEqual(self.notes_body()["page_ids"], {page.view: {"n1": "n1"}})
+        again = OpenPage(self)
+        again.save(write_words(MINE, 2))
+        self.assertEqual(self.notes_body()["page_ids"], {page.view: {"n1": "n1"}}, "it was loaded with n1")
+        self.write_notes(self.rid, [], index=PAGE_INDEX, file="specs/SPEC-001-x.html")
         other = OpenPage(self)
+        page.save(write_words(MINE, 2))
         other.save(write_words(THEIRS, 1))
-        self.assertEqual(self.notes_body()["page_ids"], {other.view: {"n1": "n2"}})
+        self.assertEqual(self.notes_body()["page_ids"], {page.view: {"n1": "n1"}, other.view: {"n1": "n2"}})
         path = reviewlib.notes_path(self.request_path(self.rid), PAGE_INDEX)
         body = self.notes_body()
         body["page_ids"] = {f"page{n:08d}": {"n1": "n9"} for n in range(500)}
         path.write_text(json.dumps(body), encoding="utf-8")
         last = OpenPage(self)
+        last.loaded = []
         last.save(write_words("third", 3))
         held = self.notes_body()["page_ids"]
         self.assertEqual((len(held), list(held)[-1], held[last.view]), (reviewlib.PAGES_KEPT, last.view, {"n1": "n3"}))
@@ -307,16 +396,21 @@ class PageIds(ServeProject):
 HARNESS = PAGE_IN_BAR + r"""
 const posted = [];
 const page = pageInBar({ host: process.env.HOST_SCRIPT, relay: process.env.RELAY_SCRIPT,
-  state: { view: process.env.VIEW, page: "b".repeat(64) },
+  state: { view: process.env.VIEW, page: "b".repeat(64), saved: { notes: [{ id: "n5" }] } },
   fetch: (url, init) => {
-    posted.push(JSON.parse(init.body));
-    return Promise.resolve({ status: 200, ok: true, json: () => Promise.resolve({ type: "saved", rev: null }) });
+    const message = JSON.parse(init.body);
+    posted.push(message);
+    const status = message.fails ? 503 : 200;
+    return Promise.resolve({ status, ok: status === 200, json: () => Promise.resolve({ type: "saved", rev: null }) });
   } });
 (async () => {
   await settle();
   for (const m of JSON.parse(process.env.MESSAGES)) page.layer.post(m);
   await settle();
-  console.log(JSON.stringify({ posted, events: page.sources.map((s) => s.url) }));
+  const events = page.sources.map((s) => s.url);
+  page.sources[0].onmessage({ data: JSON.stringify({ type: "page-changed" }) });
+  await settle();
+  console.log(JSON.stringify({ posted, reloads: page.toBar.filter((m) => m.type === "compass-reload").length, events }));
 })();
 """
 
@@ -341,8 +435,18 @@ class PageNamesItself(unittest.TestCase):
             {"type": "draft", "note": "n1", "text": "b"}, {"type": "move-accepted", "note": "n2", "card_id": "c"},
             {"type": "send", "n": 1, "notes": ["n1", "n2"]}])
         self.assertEqual({m["view"] for m in ran["posted"]}, {"0123456789abcdef"})
+        self.assertEqual({json.dumps(m["loaded"]) for m in ran["posted"]}, {'["n5"]'})
         self.assertEqual([m.get("of") for m in ran["posted"]], [[], None, None, [newer], [other], [newer, other]])
         self.assertEqual(ran["events"], [f"/r/abc/1/{'a' * 64}/events?page={'b' * 64}&view=0123456789abcdef"])
+
+    def test_a_changed_page_stays_while_the_words_of_its_notes_are_not_saved(self):
+        """Adversarial where: a draft saved after a failed save of notes says that
+        all is saved, and the reload drops the words."""
+        fails, draft = {"type": "notes", "rev": 1, "notes": [], "fails": True}, {"type": "draft", "note": "n1", "text": ""}
+        saved = {"type": "notes", "rev": 2, "notes": []}
+        for messages, reloads in (([fails, draft], 0), ([fails, draft, saved], 1), ([saved, {**draft, "fails": True}], 0)):
+            with self.subTest(messages=messages):
+                self.assertEqual(self.run_page("", messages)["reloads"], reloads)
 
     def test_a_page_with_no_name_of_the_right_shape_opens_the_stream_without_one(self):
         self.assertEqual(self.run_page("a&b", [])["events"], [f"/r/abc/1/{'a' * 64}/events?page={'b' * 64}"])

@@ -1,5 +1,5 @@
 {
-  "about": "Cases for merging the notes a page sends into a review's notes file. A reader (the Obsidian add-on's main.js, a later Python port) runs each merge case as: take a frame whose id_map is `id_map` and whose per-note base copies are `frame_base`; claim_note_ids(frame, page_notes, file_before) gives the claimed notes, the bases per file id and may add to the frame's id_map; merge_notes(file_before, claimed, bases) gives the notes of the file after. The result must equal file_after, the frame's id_map must equal id_map_after (or id_map when absent) and, where frame_view is given, notes_for_frame(id_map_after, file_after) must equal it. A message is keyed by author and time; messages are kept in time order, a time with no time zone is read as UTC. Fields compare as data, so key order never matters. holds_cases give holds_notes(whole, notes) with whole = {notes: file_notes}.",
+  "about": "Cases for merging the notes a page sends into a review's notes file. A reader (the Obsidian add-on's main.js, a later Python port) runs each merge case as: take a frame whose id_map is `id_map` and whose per-note base copies are `frame_base`; where `loaded` is given, it holds the ids of the notes the frame was loaded with; claim_note_ids(frame, page_notes, file_before) gives the claimed notes, the bases per file id and may add to the frame's id_map; merge_notes(file_before, claimed, bases) gives the notes of the file after. The result must equal file_after, the frame's id_map must equal id_map_after (or id_map when absent) and, where frame_view is given, notes_for_frame(id_map_after, file_after) must equal it. A message is keyed by author and time; messages are kept in time order, a time with no time zone is read as UTC. Fields compare as data, so key order never matters. holds_cases give holds_notes(whole, notes) with whole = {notes: file_notes}.",
   "merge_cases": [
     {
       "id_map": {},
@@ -3205,6 +3205,307 @@
       ],
       "id_map_after": {
         "n1": "n3"
+      }
+    },
+    {
+      "name": "a mark with no words made on the page is not one another page drew at its place",
+      "why": "Two marks over a picture have one card and no quote; only what the page was loaded with and what it saved tell whose they are.",
+      "loaded": [],
+      "id_map": {},
+      "frame_base": {},
+      "file_before": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-a",
+            "card": "Findings",
+            "quote": ""
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        }
+      ],
+      "page_notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-a",
+            "card": "Findings",
+            "quote": ""
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        }
+      ],
+      "file_after": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-a",
+            "card": "Findings",
+            "quote": ""
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        },
+        {
+          "id": "n2",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-a",
+            "card": "Findings",
+            "quote": ""
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        }
+      ],
+      "id_map_after": {
+        "n1": "n2"
+      }
+    },
+    {
+      "name": "a note the page was loaded with keeps its id when nothing it says or marks is in the file's",
+      "why": "The note was moved and its first message deleted by another writer since the page was loaded.",
+      "loaded": [
+        "n1"
+      ],
+      "id_map": {},
+      "frame_base": {},
+      "file_before": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-b",
+            "card": "Findings",
+            "quote": "b"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:02:00.000+00:00",
+              "text": "two"
+            }
+          ],
+          "removed": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00"
+            }
+          ]
+        }
+      ],
+      "page_notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-a",
+            "card": "Findings",
+            "quote": "a"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "one"
+            }
+          ]
+        }
+      ],
+      "file_after": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-a",
+            "card": "Findings",
+            "quote": "a"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:02:00.000+00:00",
+              "text": "two"
+            }
+          ],
+          "removed": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00"
+            }
+          ]
+        }
+      ],
+      "id_map_after": {}
+    },
+    {
+      "name": "a note made on the page is found again by its first message",
+      "why": "The save that stored the note was one the page had no answer to, and its ids are gone.",
+      "loaded": [],
+      "id_map": {},
+      "frame_base": {},
+      "file_before": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-a",
+            "card": "Findings",
+            "quote": "a"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "theirs"
+            }
+          ]
+        },
+        {
+          "id": "n2",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-b",
+            "card": "Findings",
+            "quote": "b"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:01:00.000+00:00",
+              "text": "mine"
+            }
+          ]
+        }
+      ],
+      "page_notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-b",
+            "card": "Findings",
+            "quote": "b"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:01:00.000+00:00",
+              "text": "mine"
+            },
+            {
+              "author": "human",
+              "at": "2026-03-04T10:02:00.000+00:00",
+              "text": "more"
+            }
+          ]
+        }
+      ],
+      "file_after": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-a",
+            "card": "Findings",
+            "quote": "a"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "theirs"
+            }
+          ]
+        },
+        {
+          "id": "n2",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-b",
+            "card": "Findings",
+            "quote": "b"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:01:00.000+00:00",
+              "text": "mine"
+            },
+            {
+              "author": "human",
+              "at": "2026-03-04T10:02:00.000+00:00",
+              "text": "more"
+            }
+          ]
+        }
+      ],
+      "id_map_after": {
+        "n1": "n2"
+      }
+    },
+    {
+      "name": "a note made on the page is in its ids though it keeps its own",
+      "why": "What tells later that the note was stored is its place in the ids, since the page may move a mark before it has words.",
+      "loaded": [],
+      "id_map": {},
+      "frame_base": {},
+      "file_before": [],
+      "page_notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-a",
+            "card": "Findings",
+            "quote": ""
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        }
+      ],
+      "file_after": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-a",
+            "card": "Findings",
+            "quote": ""
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        }
+      ],
+      "id_map_after": {
+        "n1": "n1"
       }
     }
   ],
