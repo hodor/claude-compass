@@ -23,6 +23,7 @@ mod fault;
 mod home;
 mod http;
 mod locks;
+mod order;
 mod pages;
 mod parity;
 mod pending;

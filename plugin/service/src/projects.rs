@@ -21,7 +21,7 @@ use crate::pytext::parse_iso;
 use crate::pyvalue::{self, Value, to_os, write_string};
 use crate::records::{self, Info};
 use crate::waiting::{Meta, Project, Row, Rows};
-use crate::{fault, project, proof};
+use crate::{fault, order, project, proof};
 
 const LIST: &str = "projects.json";
 /// How many days back reviews that are over and finished tasks are listed.
@@ -118,7 +118,7 @@ fn read_entries(text: &str) -> Vec<Arc<Entry>> {
     let Some(Value::Dict(projects)) = body.as_ref().and_then(|body| body.get("projects")) else {
         return Vec::new();
     };
-    let mut entries: Vec<Arc<Entry>> = projects
+    let mut entries: Vec<(String, Arc<Entry>)> = projects
         .iter()
         .filter(|(_, entry)| !matches!(entry.get("hidden"), Some(Value::Bool(true))))
         .filter_map(|(key, entry)| {
@@ -129,11 +129,11 @@ fn read_entries(text: &str) -> Vec<Arc<Entry>> {
                 name => name.to_string(),
             };
             let key = proof::hex(&Sha256::digest(key.as_bytes())[..8]);
-            folder.is_absolute().then(|| Arc::new(Entry { key, path, name, folder }))
+            folder.is_absolute().then(|| (name.to_lowercase(), Arc::new(Entry { key, path, name, folder })))
         })
         .collect();
-    entries.sort_by_cached_key(|entry| (entry.name.to_lowercase(), entry.path.clone()));
-    entries
+    order::sort_by(&mut entries, |(a, first), (b, second)| (a, &first.path).cmp(&(b, &second.path)));
+    entries.into_iter().map(|(_, entry)| entry).collect()
 }
 
 /// The linked worktrees of the checkout that holds a project folder.
@@ -167,7 +167,7 @@ impl Trees {
         fault::tick();
         let records = fs::read_dir(&trees.seen[0].path).into_iter().flatten().filter_map(Result::ok);
         let mut records: Vec<PathBuf> = records.map(|record| record.path()).collect();
-        records.sort();
+        order::sort(&mut records);
         let inside = folder.strip_prefix(&root).unwrap_or(Path::new(""));
         for record in records {
             let named = Seen::look(record.join("gitdir"));
@@ -370,10 +370,10 @@ fn format_project(entry: &Entry, state: &str, kept: Option<&Kept>) -> String {
         vaults.filter(|vault| vault.place.as_ref().is_some_and(|place| places.insert(place))).collect();
     let mut waiting: Vec<&Row> = vaults.iter().flat_map(|vault| &vault.rows.waiting).collect();
     // Two of one time stay in the order their vault gives them.
-    waiting.sort_by(|a, b| b.at.total_cmp(&a.at));
+    order::sort_by(&mut waiting, |a, b| b.at.total_cmp(&a.at));
     write_rows(&mut out, "waiting", "sent", &waiting);
     let mut ended: Vec<&Row> = vaults.iter().flat_map(|vault| &vault.rows.ended).collect();
-    ended.sort_by(|a, b| b.at.total_cmp(&a.at));
+    order::sort_by(&mut ended, |a, b| b.at.total_cmp(&a.at));
     ended.truncate(MOST);
     write_rows(&mut out, "ended", "answered_at", &ended);
     out.push_str("\"tasks\":[");
@@ -453,7 +453,7 @@ fn read_tasks(text: &str, today: i64) -> Vec<(String, String)> {
             found.push((day, at, date, task));
         }
     }
-    found.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+    order::sort_by(&mut found, |a, b| (b.0, b.1).cmp(&(a.0, a.1)));
     found.into_iter().take(MOST).map(|(_, _, date, task)| (date.to_string(), task.to_string())).collect()
 }
 
