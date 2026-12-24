@@ -52,6 +52,11 @@ ENABLE_KEY = "compass.privacyGuard"
 _UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 _EDGE_L = r"(?<![A-Za-z0-9])"
 _EDGE_R = r"(?![A-Za-z0-9])"
+# A line break or tab spelled out, as in a `repr` or JSON text, ends with a
+# letter that is no part of the word after it.
+_AFTER_BREAK = r"(?<=\\[nrt])"
+_TOKEN_EDGE = rf"(?:{_EDGE_L}|{_AFTER_BREAK})"
+_WORD_EDGE = rf"(?:\b|{_AFTER_BREAK})"
 
 # A home directory is a drive path, a Git Bash path, a POSIX path or Claude
 # Code's encoded project folder, followed by one account name.
@@ -79,34 +84,36 @@ def _is_generic_name(name: str) -> bool:
     return low in _GENERIC_NAMES or (base in _GENERIC_NAMES and ext in _FILE_EXTENSIONS)
 
 
-_EMAIL = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9][A-Za-z0-9._%+-]*@(?P<domain>[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})(?![A-Za-z0-9_(-])")
+_EMAIL = re.compile(
+    rf"(?:(?<![A-Za-z0-9._%+-])(?:(?<!\\)|(?![nrt][A-Za-z0-9]))|{_AFTER_BREAK})"
+    r"[A-Za-z0-9][A-Za-z0-9._%+-]*@(?P<domain>[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})(?![A-Za-z0-9_(-])")
 _RESERVED_DOMAINS = ("example.com", "example.org", "example.net", "example.edu")
 _RESERVED_TLDS = ("invalid", "test", "localhost", "example")
 # Image and source-file extensions, as in `logo@2x.png`, are file names, not mail domains.
 _FILE_TLDS = frozenset("png jpg jpeg gif svg webp ico css js ts py json md txt html yml yaml".split())
 
 _TOKEN_PATTERNS = (
-    ("anthropic-key", re.compile(_EDGE_L + r"sk-ant-[A-Za-z0-9_\-]{20,}")),
-    ("sk-key", re.compile(_EDGE_L + r"sk-(?!ant-)(?=[A-Za-z0-9_\-]*\d)[A-Za-z0-9_\-]{20,}")),
-    ("github-token", re.compile(_EDGE_L + r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}")),
-    ("github-pat", re.compile(_EDGE_L + r"github_pat_[A-Za-z0-9_]{22,}")),
-    ("slack-token", re.compile(_EDGE_L + r"xox[abprs]-[A-Za-z0-9\-]{10,}")),
-    ("aws-access-key", re.compile(_EDGE_L + r"(?:AKIA|ASIA)[0-9A-Z]{16}" + _EDGE_R)),
-    ("google-key", re.compile(_EDGE_L + r"AIza[0-9A-Za-z_\-]{35}")),
-    ("jwt", re.compile(_EDGE_L + r"eyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}")),
+    ("anthropic-key", re.compile(_TOKEN_EDGE + r"sk-ant-[A-Za-z0-9_\-]{20,}")),
+    ("sk-key", re.compile(_TOKEN_EDGE + r"sk-(?!ant-)(?=[A-Za-z0-9_\-]*\d)[A-Za-z0-9_\-]{20,}")),
+    ("github-token", re.compile(_TOKEN_EDGE + r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}")),
+    ("github-pat", re.compile(_TOKEN_EDGE + r"github_pat_[A-Za-z0-9_]{22,}")),
+    ("slack-token", re.compile(_TOKEN_EDGE + r"xox[abprs]-[A-Za-z0-9\-]{10,}")),
+    ("aws-access-key", re.compile(_TOKEN_EDGE + r"(?:AKIA|ASIA)[0-9A-Z]{16}" + _EDGE_R)),
+    ("google-key", re.compile(_TOKEN_EDGE + r"AIza[0-9A-Za-z_\-]{35}")),
+    ("jwt", re.compile(_TOKEN_EDGE + r"eyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}")),
     ("private-key", re.compile("-" * 5 + r"BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY" + "-" * 5)),
-    ("bearer", re.compile(r"\bBearer\s+[A-Za-z0-9._~+/\-]{24,}=*")),
+    ("bearer", re.compile(_WORD_EDGE + r"Bearer\s+[A-Za-z0-9._~+/\-]{24,}=*")),
     (
         "secret-assignment",
         re.compile(
-            r"(?i)\b(?:api[_-]?key|secret|access[_-]?token|auth[_-]?token|password|passwd)\b"
+            r"(?i)" + _WORD_EDGE + r"(?:api[_-]?key|secret|access[_-]?token|auth[_-]?token|password|passwd)\b"
             r"[\"']?\s*[:=]\s*[\"'](?=[A-Za-z0-9/+_\-]*\d)(?=[A-Za-z0-9/+_\-]*[A-Za-z])[A-Za-z0-9/+_\-]{24,}[\"']"
         ),
     ),
     (
         "secret-assignment",
         re.compile(
-            r"(?i:\b(?:api[_-]?key|secret|access[_-]?token|auth[_-]?token|password|passwd)\b)\s*[:=]\s*"
+            _WORD_EDGE + r"(?i:(?:api[_-]?key|secret|access[_-]?token|auth[_-]?token|password|passwd)\b)\s*[:=]\s*"
             r"(?=[A-Za-z0-9/+_\-]*\d)(?=[A-Za-z0-9/+_\-]*[a-z])(?=[A-Za-z0-9/+_\-]*[A-Z])[A-Za-z0-9/+_\-]{24,}(?![A-Za-z0-9/+_\-(.])"
         ),
     ),
