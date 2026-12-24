@@ -32,6 +32,19 @@
     state = {};
   }
   var served = typeof state.page === "string" && /^[0-9a-f]{64}$/.test(state.page) ? state.page : "";
+  // The name of this load of the page, which each message carries. A message about notes says which
+  // ids the page was loaded with, and one that names notes takes along their copies as last posted,
+  // so the service knows a note the page made though no save of it arrived.
+  var view = typeof state.view === "string" ? state.view : "";
+  var loaded = ((state.saved && state.saved.notes) || []).map(function (note) { return note && note.id; });
+  var posted = [];
+  function nameNotes(message) {
+    if (message.type === "notes") posted = message.notes || [];
+    var ids = message.type === "send" ? message.notes || []
+      : message.type === "draft" || message.type === "move-accepted" ? [message.note] : null;
+    if (!ids) return message.type === "notes" ? { view: view, loaded: loaded } : { view: view };
+    return { view: view, loaded: loaded, of: posted.filter(function (note) { return ids.indexOf(note.id) >= 0; }) };
+  }
   var channel = typeof state.channel === "string" ? state.channel : "";
   var instance = Date.now().toString(36) + Math.random().toString(36).slice(2);
   // A message posted to a bar that does not listen yet is lost, so what the layer posts waits here
@@ -58,7 +71,7 @@
     });
   }
   function announce() {
-    tellBar({ type: "compass-ready", channel: channel, instance: instance, page: served,
+    tellBar({ type: "compass-ready", channel: channel, instance: instance, page: served, view: view,
       finished: state.finished === true, toured: toured });
   }
   var host = {
@@ -84,6 +97,7 @@
         failSend(message, "the page is outside its review bar");
         return;
       }
+      if (view && body) body = Object.assign({}, body, nameNotes(body));
       // The message crosses as its JSON text would read, the form the service takes.
       var carried = { type: "compass-post", channel: channel, message: JSON.parse(JSON.stringify(body)) };
       if (relayed) tellBar(carried); else held.push(carried);

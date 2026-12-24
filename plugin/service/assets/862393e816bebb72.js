@@ -1094,6 +1094,9 @@
       place: null,
       view: null,
       suppressClick: false,
+      // Whether the page was loaded with the note, and the rev of the first save that held it.
+      loaded: false,
+      savedAt: null,
     };
     adoptConfidenceWords(note);
     const stamp = parseStamp(note.confidenceAt);
@@ -1675,6 +1678,7 @@
 
     function commit() {
       rev += 1;
+      for (const n of notes) if (n.savedAt === null) n.savedAt = rev;
       hintEl.hidden = true;
       post({ type: "notes", rev, notes: notes.map(serialize) });
       updateSaveState();
@@ -3244,9 +3248,29 @@
     }
 
     // ---- messages from the host ----
+    // The file's notes as the host last sent them, by id.
+    const heard = new Map();
+
+    // Whether the file's note `entry` is another page's, stored under the id this page gave its note
+    // `n`. A note the page was loaded with is the file's. The human's words in the entry, those deleted
+    // since included, are otherwise none of the words said here; on a mark with no words here, a save
+    // of it was not confirmed or the entry marks another place.
+    function isAnothers(n, entry) {
+      if (n.loaded || !Array.isArray(entry.messages)) return false;
+      const human = (list) => list.filter((m) => m && m.author === "human").map(messageKey);
+      const words = human(entry.messages.map(cleanMessage).concat(cleanRemoved(entry.removed)));
+      const own = human(n.messages.concat(n.removed));
+      if (words.length === 0) return false;
+      if (own.length > 0) return !own.some((key) => words.includes(key));
+      const place = isObject(entry.anchor) ? entry.anchor : n.anchor;
+      return n.savedAt === null || n.savedAt > savedRev ||
+        place.card_id !== n.anchor.card_id || place.quote !== n.anchor.quote;
+    }
+
     function mergeReplies(entry) {
+      if (isObject(entry) && nonEmptyString(entry.id)) heard.set(entry.id, entry);
       const n = isObject(entry) ? find(entry.id) : null;
-      if (!n || !Array.isArray(entry.messages)) return false;
+      if (!n || !Array.isArray(entry.messages) || isAnothers(n, entry)) return false;
       const merged = unionMessages(n.messages, entry.messages, n.removed.map(messageKey));
       const confidence = Object.prototype.hasOwnProperty.call(entry, "confidence") ? entry.confidence : undefined;
       if ((confidence === null || CONFIDENCES.includes(confidence)) && nonEmptyString(entry.confidence_at) &&
@@ -3396,7 +3420,8 @@
         tourAt(message.order);
       } else if (message.type === "move-proposal") {
         const n = nonEmptyString(message.note) ? find(message.note) : null;
-        if (n) setProposal(n, message.card_id, null);
+        const entry = n && heard.get(n.id);
+        if (n && !(entry && isAnothers(n, entry))) setProposal(n, message.card_id, null);
         refreshView();
       }
     }
@@ -3405,6 +3430,7 @@
     for (const raw of Array.isArray(saved.notes) ? saved.notes : []) {
       const n = normalizeNote(raw);
       if (!n || find(n.id)) continue;
+      n.loaded = true;
       notes.push(n);
       if (!n.deleted) {
         n.view = buildView(n);
@@ -4208,7 +4234,7 @@
   function frames() { return Array.prototype.slice.call(document.querySelectorAll(".stage iframe")); }
   function linkOf(frame) {
     for (var k = 0; k < links.length; k++) if (links[k].frame === frame) return links[k];
-    var link = { frame: frame, turn: Promise.resolve(), unsaved: false, source: null, instance: null, open: false };
+    var link = { frame: frame, turn: Promise.resolve(), unsaved: false, notesUnsaved: false, source: null, instance: null, open: false };
     links.push(link);
     return link;
   }
@@ -4236,17 +4262,19 @@
   function lost(status) {
     return status >= 500 || status === 403 || status === 404 || status === 410;
   }
-  // A changed page loads again once what it posted is saved; one whose last post failed stays.
+  // A changed page loads again once what it posted is saved. One whose last post failed stays, and so
+  // does one whose last save of notes failed: a draft that is saved after it does not hold their words.
   function reloadWhenSaved(link) {
     var waited = link.turn;
     waited.then(function () {
       if (link.turn !== waited) reloadWhenSaved(link);
-      else if (!link.unsaved) tell(link, { type: "compass-reload-now" });
+      else if (!link.unsaved && !link.notesUnsaved) tell(link, { type: "compass-reload-now" });
     });
   }
-  function listen(link, served) {
+  function listen(link, served, view) {
     var dropped = false;
-    var source = new EventSource(link.frame.getAttribute("src") + "/events" + (served ? "?page=" + served : ""));
+    var asked = [served && "page=" + served, view && "view=" + view].filter(Boolean).join("&");
+    var source = new EventSource(link.frame.getAttribute("src") + "/events" + (asked ? "?" + asked : ""));
     link.source = source;
     source.onopen = function () {
       notice(link, false);
@@ -4269,6 +4297,10 @@
       } else if (message.type === "finished") close(link);
     };
   }
+  function markSaved(link, type, saved) {
+    link.unsaved = !saved;
+    if (type === "notes") link.notesUnsaved = !saved;
+  }
   // The posts of one page follow one another, in the order the page made them.
   function post(link, message) {
     var address = link.frame.getAttribute("src") + "/message";
@@ -4284,7 +4316,7 @@
         referrerPolicy: "no-referrer"
       }).then(function (response) {
         notice(link, lost(response.status));
-        link.unsaved = !response.ok;
+        markSaved(link, message.type, response.ok);
         if (!response.ok) {
           if (message.type !== "send") return null;
           return response.json().catch(function () { return null; }).then(function (refusal) {
@@ -4297,7 +4329,7 @@
         });
       });
     }).catch(function () {
-      link.unsaved = true;
+      markSaved(link, message.type, false);
       notice(link, true);
       failed("the review service did not answer");
     });
@@ -4318,7 +4350,8 @@
       link.instance = data.instance;
       link.open = true;
       var served = typeof data.page === "string" && /^[0-9a-f]{64}$/.test(data.page) ? data.page : "";
-      if (data.finished !== true) listen(link, served);
+      var view = typeof data.view === "string" && /^[A-Za-z0-9]{8,40}$/.test(data.view) ? data.view : "";
+      if (data.finished !== true) listen(link, served, view);
     } else if (data.type === "compass-bye") leave(link);
     else if (data.type === "compass-post" && data.message && typeof data.message === "object" &&
              RELAYED.indexOf(data.message.type) >= 0) {
