@@ -793,25 +793,20 @@ fn merge_notes(notes: &mut Vec<Value>, sent: &[Value], page: &Page, names: &Name
     }
 }
 
-/// Saves the notes that a page sends, and takes them as the page's last copies.
+/// Saves the notes that a page sends, each with an id, and takes them as the
+/// page's last copies.
 #[inline(never)]
-fn save_notes(
-    document: &Document<'_>,
-    page: &mut Page,
-    origin: &Origin<'_>,
-    mut sent: Vec<Value>,
-) -> Result<(), Fault> {
-    sent.retain(|note| id_of(note).is_some_and(|id| !id.is_empty()));
+fn save_notes(document: &Document<'_>, page: &mut Page, origin: &Origin<'_>, sent: &[Value]) -> Result<(), Fault> {
     change_notes(document, &mut |body| {
         let mut names = Names::read(body, origin);
         let mut notes = take_list(body, "notes");
-        names.claim(&notes, &sent);
-        merge_notes(&mut notes, &sent, page, &names);
+        names.claim(&notes, sent);
+        merge_notes(&mut notes, sent, page, &names);
         set(body, "notes", Value::List(notes));
         names.keep(body);
         Ok(())
     })?;
-    page.keep(&sent);
+    page.keep(sent);
     Ok(())
 }
 
@@ -901,8 +896,8 @@ fn put_in(body: &mut Members, key: &str, id: &str, value: Members) {
 /// Stores the record of a widget, and what it picked as the answer of the page's
 /// question of the same id.
 #[inline(never)]
-fn save_widget(document: &Document<'_>, record: Value, fields: Option<&Value>) -> Result<(), Fault> {
-    let part = |key| read_named(&record, key).filter(|part| !strip(part).is_empty());
+fn save_widget(document: &Document<'_>, record: &Value, fields: Option<&Value>) -> Result<(), Fault> {
+    let part = |key| read_named(record, key).filter(|part| !strip(part).is_empty());
     let (Some(kind), Some(id)) = (part("type"), part("id")) else {
         return refuse(400, "a widget message holds a record with a type and an id");
     };
@@ -915,7 +910,7 @@ fn save_widget(document: &Document<'_>, record: Value, fields: Option<&Value>) -
     }
     let refused_status = if given.is_some() { 409 } else { 400 };
     // An answer is stored even when the rest of the record cannot be.
-    let unstorable = write_json(&record).err();
+    let unstorable = write_json(record).err();
     if let (Some(fault), None) = (&unstorable, &given) {
         return refuse(400, &fault.words);
     }
@@ -927,7 +922,7 @@ fn save_widget(document: &Document<'_>, record: Value, fields: Option<&Value>) -
     // A file can also hold the record under its type and id with a colon between.
     let old = format!("{kind}:{id}");
     let mut held = Members::default();
-    set(&mut held, "record", record);
+    set(&mut held, "record", copy(record));
     set(&mut held, "at", Value::Str(format_now()));
 
     let saved = change_notes(document, &mut |body| {
@@ -1093,6 +1088,12 @@ fn take_message(call: &mut Call<'_>) -> Result<String, Fault> {
     refuse_reading(&request)?;
     let mut message = read_body(mem::take(&mut call.request.body))?;
     let kind = read_named(&message, "type").unwrap_or_default().to_string();
+    if let ("notes", Value::Dict(members)) = (kind.as_str(), &mut message)
+        && let Some(Value::List(sent)) = members.get_mut("notes")
+    {
+        sent.retain(|note| id_of(note).is_some_and(|id| !id.is_empty()));
+    }
+    let message = message;
     call.ground.wakes = true;
     answer_review(files, &name, false, &mut |reader| {
         let session = call.ground.project.sessions.get(id, position, read_view(&message));
@@ -1106,7 +1107,7 @@ fn take_message(call: &mut Call<'_>) -> Result<String, Fault> {
             page.fields = text.map(|text| Arc::new(page_fields(&String::from_utf8_lossy(&text))));
         }
         let document = Document { review: reader.review, id, position, file: &request.files[position] };
-        let rev = save_message(&document, reader, &mut page, &kind, &mut message)?;
+        let rev = save_message(&document, reader, &mut page, &kind, &message)?;
         Ok(format!("{{\"type\": \"saved\", \"rev\": {}}}", rev.as_deref().unwrap_or("null")))
     })
 }
@@ -1116,14 +1117,14 @@ fn refuse_older(rev: Option<u64>, last: Option<u64>, words: &str) -> Result<(), 
     if rev.zip(last).is_some_and(|(rev, last)| rev < last) { refuse(409, words) } else { Ok(()) }
 }
 
-/// Checks one message of a page and stores it; the digits of the revision it
-/// carries.
+/// Checks one message of a page and stores it, and leaves the message whole; the
+/// digits of the revision it carries.
 fn save_message(
     document: &Document<'_>,
     reader: &Reader<'_>,
     page: &mut Page,
     kind: &str,
-    message: &mut Value,
+    message: &Value,
 ) -> Result<Option<String>, Fault> {
     let has_rev = matches!(kind, "notes" | "draft" | "answer" | "widget");
     let digits = match message.get("rev").filter(|_| has_rev) {
@@ -1134,11 +1135,8 @@ fn save_message(
     let rev = digits.as_ref().map(|digits| digits.parse().unwrap_or(u64::MAX));
     match kind {
         "notes" => {
-            let sent = match message {
-                Value::Dict(members) if matches!(members.get("notes"), Some(Value::List(_))) => {
-                    take_list(members, "notes")
-                }
-                _ => return refuse(400, "notes is a list"),
+            let Some(sent) = message.get("notes").and_then(Value::as_list) else {
+                return refuse(400, "notes is a list");
             };
             refuse_older(rev, page.notes_rev, "a newer save of the notes is already written")?;
             save_notes(document, page, &Origin::read(message), sent)?;
@@ -1172,7 +1170,7 @@ fn save_message(
                 Ok(())
             })?;
         }
-        "widget" => save_widget(document, message.take("record").unwrap_or(Value::Null), page.fields.as_deref())?,
+        "widget" => save_widget(document, message.get("record").unwrap_or(&Value::Null), page.fields.as_deref())?,
         "send" => {
             let names = message.get("notes").and_then(Value::as_list);
             let names: Option<Vec<&str>> = names.and_then(|names| names.iter().map(Value::as_str).collect());
