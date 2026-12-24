@@ -128,7 +128,7 @@ pub fn save(call: &mut Call<'_>) -> Result<String, Fault> {
                 reader.waited = Some(format!("{} is held open by another process", name_of(&record)));
             }
         }
-        reader.decide();
+        reader.decide(true);
         if reader.compass_works(&name) {
             return refuse(409, "Compass is working on your send");
         }

@@ -795,7 +795,7 @@ pub struct Reader<'a> {
     /// The sessions that own the reviews, with their last turns.
     pub turns: Turns,
     /// Whether every file asked for could be read.
-    is_whole: bool,
+    pub is_whole: bool,
     /// Whether what is read is for a decision: a file that is held, or a notes
     /// file that is not whole, is then read again for a second.
     is_deciding: bool,
@@ -853,10 +853,10 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Reads for a decision from here on. The newer requests are looked for again:
-    /// one that was held is not in the index.
-    pub fn decide(&mut self) {
-        self.is_deciding = true;
+    /// Reads for a decision from here on, or no longer. The newer requests are
+    /// looked for again: one that was held is not in the index.
+    pub fn decide(&mut self, is_deciding: bool) {
+        self.is_deciding = is_deciding;
         self.later = None;
     }
 

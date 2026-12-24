@@ -21,7 +21,7 @@ use crate::server::Answer;
 use crate::session::{Mark, Page, hold_within, is_true, message_key};
 use crate::status::read_moment;
 use crate::waiting::{
-    Project, Reader, Request, Verdict, beside, holds_notes, join_words, read_object as read_file, strip,
+    Project, REQUEST, Reader, Request, Verdict, beside, holds_notes, join_words, read_object as read_file, strip,
 };
 use crate::{fault, order, record};
 
@@ -88,16 +88,30 @@ pub fn read_named<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 
 // -- what a request is for ----------------------------------------------------
 
-/// The name of the request file of the review `id`, and its request.
+/// The refusal of a request for which a file could not be read, for the reason
+/// `why`.
+fn refuse_for_unread(why: &str) -> Fault {
+    Fault::refused(format!("A file of this review cannot be read now. Try again. ({why})"))
+}
+
+/// The name of the request file of the review `id`, and its request. One that is
+/// there and cannot be read is no unknown review.
 pub fn find_review(reader: &mut Reader<'_>, id: &str) -> Result<(String, Arc<Request>), Fault> {
-    reader.find(id).ok_or_else(|| refusal(404, "no such review"))
+    match reader.find(id) {
+        Some(found) => Ok(found),
+        None if reader.is_whole => refuse(404, "no such review"),
+        None => Err(refuse_for_unread(&format!("{id}{REQUEST} is held open by another process"))),
+    }
 }
 
 /// `find_review` of a review that is not over, as a reading of its own finds it.
+/// Its request is waited for while it is held.
 pub fn find_open(files: &mut Project, id: &str) -> Result<(String, Arc<Request>), Fault> {
     let listing = files.list_folder();
     let mut reader = files.read(&listing);
+    reader.decide(true);
     let found = find_review(&mut reader, id)?;
+    reader.decide(false);
     refuse_ended(&mut reader, &found.0)?;
     Ok(found)
 }
@@ -130,9 +144,7 @@ pub fn answer_review(
     loop {
         let listing = files.list_folder();
         let mut reader = files.read(&listing);
-        if is_deciding {
-            reader.decide();
-        }
+        reader.decide(is_deciding);
         let done = refuse_ended(&mut reader, name).and_then(|()| act(&mut reader));
         left -= 1;
         if done.is_ok() || reader.waited.is_none() {
@@ -150,7 +162,7 @@ pub fn answer_review(
 /// waited for since the folder was listed; it goes before each write.
 pub fn refuse_unread(reader: &Reader<'_>) -> Result<(), Fault> {
     match reader.unread.as_ref().or(reader.waited.as_ref()) {
-        Some(why) => refuse(409, &format!("A file of this review cannot be read now. Try again. ({why})")),
+        Some(why) => Err(refuse_for_unread(why)),
         None => Ok(()),
     }
 }

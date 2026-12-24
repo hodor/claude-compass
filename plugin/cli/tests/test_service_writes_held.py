@@ -127,6 +127,27 @@ def test_a_decision_over_a_held_answer_names_the_file(open_side, project):
         assert side.ask("POST", side.bar(ids[1], "/done"), {}).status == 200
 
 
+@WINDOWS_ONLY
+def test_a_review_whose_request_is_held_is_no_unknown_review(open_side, project):
+    """Adversarial where: a held request file reads as one that is not there, so
+    the page is told that its review is unknown and drops what it had to say."""
+    side, ids = open_answered(open_side, project, 2)
+    held = [reviewlib.review_dir(side.vault) / f"{rid}.request.json" for rid in ids]
+    typed = {"type": "draft", "note": "n1", "text": "typed", "rev": 1}
+    with hold_by_another(held[0], 0, 0.3):
+        short = message(side, ids[0], typed)
+    with hold_by_another(held[1], 0, 4):
+        answers = [message(side, ids[1], typed), side.ask("POST", side.bar(ids[1], "/done"), {}),
+                   side.ask("GET", side.bar(ids[1], "/record") + "?document=0")]
+    assert message(side, project.name(7), typed).status == 404
+    if side.name == "python" and answers[0].status == 404:
+        pytest.xfail("the Python service says that a review whose request is held is unknown")
+    assert short.status == 200, words(short)
+    assert [(answer.status, words(answer)) for answer in answers] == [
+        (409, word_unread(f"{held[1].name} is held open by another process"))] * 3
+    assert "drafts" not in notes_of(side, ids[1])
+
+
 def test_a_decision_that_waits_holds_up_no_other_request(open_side, project):
     """Adversarial where: the wait is made on the lane or the lock that the other
     reviews and the pages use."""
@@ -134,9 +155,11 @@ def test_a_decision_that_waits_holds_up_no_other_request(open_side, project):
     find_notes_file(side, rid).write_text(TORN_TEXT, encoding="utf-8")
     thread, answers = run_in_thread(lambda: side.ask("POST", side.bar(rid, "/done"), {}))
     time.sleep(0.2)
+    begun = time.monotonic()
     record = side.ask("GET", side.bar(other, "/record") + "?document=0")
     note = message(side, other, {"type": "draft", "note": "n1", "text": "typed", "rev": 1})
-    assert (record.status, note.status, answers) == (200, 200, []), "they were answered after the wait"
+    took = time.monotonic() - begun
+    assert (record.status, note.status, answers) == (200, 200, []), f"they were answered after {took:.2f} s"
     thread.join()
     assert answers[0].status == 409
 
