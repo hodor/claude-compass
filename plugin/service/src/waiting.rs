@@ -208,7 +208,7 @@ pub enum Surface {
 
 pub struct Request {
     pub id: Option<Value>,
-    title: Option<String>,
+    pub title: Option<String>,
     /// The documents it lists, as it writes them.
     pub files: Vec<String>,
     /// The Claude Code session that asked for the review, empty when it names
@@ -282,7 +282,7 @@ impl Request {
 }
 
 /// `posixpath.splitext`.
-fn split_extension(name: &str) -> (&str, &str) {
+pub fn split_extension(name: &str) -> (&str, &str) {
     let start = name.rfind('/').map_or(0, |i| i + 1);
     let base = &name[start..];
     match base.rfind('.') {
