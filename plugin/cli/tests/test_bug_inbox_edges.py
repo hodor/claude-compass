@@ -387,6 +387,8 @@ class UnchangedRecordTests(test_bug_inbox.InboxFixture):
             "another form": json.dumps({**whole, "form": whole["form"] + 1}).encode(),
             "records in a list": json.dumps({**whole, "records": []}).encode(),
             "copies in a list": json.dumps({**whole, "copies": []}).encode(),
+            "vaults in a number": json.dumps({**whole, "vaults": 7}).encode(),
+            "a vault that is a number": json.dumps({**whole, "vaults": [7, "a"]}).encode(),
             "a folder in a list": json.dumps({**whole, "records": {stem: [] for stem in whole["records"]}}).encode(),
         }
         for number, (name, content) in enumerate(rows.items()):
@@ -410,6 +412,69 @@ class UnchangedRecordTests(test_bug_inbox.InboxFixture):
         shutil.move(self.tmp / "away", self.shed)
         self.sweep()
         self.assertEqual({copy["project"]: copy["count"] for copy in self.copies().values()}, {"shed": 7})
+
+    @unittest.skipIf(GIT is None, "git makes the worktree")
+    def test_a_worktrees_copy_under_an_older_name_joins_the_newer_one(self):
+        """Adversarial where: the worktree has a crash under its name by line,
+        the project counts it under its name by function, and the copy that the
+        worktree got meanwhile is joined to the older name, beside the count."""
+        tree = LedgerTests.add_worktree(self, self.shed.parent)
+        self.write_older(tree, count=4)
+        self.write_older_crash(self.shed, 7, 2)
+        self.write_older_crash(tree, 7, 5)
+        self.crash(self.shed.parent)
+        self.sweep()
+        whole = [3 + 4, 2 + 5 + 1]
+        self.assertEqual(self.count(), sum(whole))
+        shutil.move(self.shed, self.tmp / "away")
+        self.sweep()
+        self.assertEqual(sorted(copy["count"] for copy in self.copies_of("tree")), [4, 5])
+        shutil.move(self.tmp / "away", self.shed)
+        self.sweep()
+        self.assertEqual(sorted(copy["count"] for copy in self.copies().values()), whole)
+
+    @unittest.skipIf(GIT is None, "git makes the worktree")
+    def test_the_last_report_of_a_worktree_that_is_gone_keeps_its_time(self):
+        """Adversarial where: the worktree's own copy is the only place that
+        knows when the bug was last seen, and the join drops that time."""
+        tree = LedgerTests.add_worktree(self, self.shed.parent)
+        self.write_older(tree, count=4)
+        self.sweep()
+        shutil.move(self.shed, self.tmp / "away")
+        self.write_older(tree, count=5, last_seen="2026-12-20")
+        self.sweep()
+        self.git(self.shed.parent, "worktree", "remove", "--force", str(tree.parent))
+        shutil.move(self.tmp / "away", self.shed)
+        self.sweep()
+        copy = self.one_copy()
+        self.assertEqual((copy["count"], copy["last_seen"]), (3 + 5, "2026-12-20"))
+
+    @unittest.skipIf(GIT is None, "git makes the worktree")
+    def test_a_copy_in_use_is_not_taken_from_a_new_project(self):
+        """Adversarial where: a new project lies where a linked worktree was,
+        its copy is in use for a moment, and the sweep that cannot see whose it
+        is gives the reports to the worktree's old project."""
+        tree = LedgerTests.add_worktree(self, self.shed.parent)
+        self.write_older(tree, count=4)
+        self.sweep()
+        self.git(self.shed.parent, "worktree", "remove", "--force", str(tree.parent))
+        write_text(tree / "index.md", "")
+        reviewprojects.add(tree)
+        self.write_older(tree, count=9, first_seen="2026-12-20")
+        self.sweep()
+        real, refused = Path.read_bytes, []
+        path = next(one for one in self.inbox.glob("*/*.json") if json.loads(real(one))["project"] == "tree")
+
+        def refuse_once(one):
+            if one == path and not refused:
+                refused.append(one)
+                raise OSError(5, "refused")
+            return real(one)
+
+        with mock.patch.object(Path, "read_bytes", refuse_once):
+            self.sweep()
+        self.assertTrue(refused)
+        self.assertEqual({copy["project"]: copy["count"] for copy in self.copies().values()}, {"shed": 7, "tree": 9})
 
     git = LedgerTests.git
 
@@ -811,7 +876,8 @@ class SettingsTests(test_bug_inbox.InboxFixture):
         ended = subprocess.Popen([sys.executable, "-c", ""])
         ended.wait(LIMIT_SECONDS)
         rows = {
-            "a living process": f"settings.{living.pid}.tmp",
+            "a living process": bugs.name_draft(self.settings, living.pid).name,
+            "a number of a process that is gone": f"settings.{ended.pid}.tmp",
             "another program's draft": f"settings.json.tmp.{ended.pid}.1798129889",
             "a backup": "settings.old.tmp",
             "no number": "settings.tmp",
