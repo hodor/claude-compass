@@ -20,7 +20,11 @@ named by its error type, file and function. A record whose crash is named by
 its line joins the record of that crash, which keeps the older name in `was`
 (several names are separated by a space). `joining` gives, for each joined
 record whose file is not removed yet, the number of its reports counted here
-and its `first_seen`, which tells it from a later file of the same name.
+and its `first_seen`, which tells it from a later file of the same name. `took` gives
+for each older name the `first_seen` of every record that was joined.
+
+On a machine whose developer switch is on, `capture` also copies the record to
+the inbox (`buginbox`). A copy that fails changes nothing for the caller.
 
 A record never holds an absolute path: `scrub` rewrites a path inside the
 plugin tree as `<plugin>/...` and every other path as `<path>`, so a record
@@ -54,6 +58,11 @@ SECRET_PLACEHOLDER = "<secret>"
 LOCK_SECONDS = 30
 CRASH_LOCK_SECONDS = 5
 CRASH_SECONDS = 7
+# How long the copy of a record to the inbox waits for locks and files in use.
+# The copy of a crash also ends `CRASH_END_SECONDS` after `capture` started.
+COPY_SECONDS = 5
+CRASH_COPY_SECONDS = 2
+CRASH_END_SECONDS = 11
 LOCK_NAME = "records.lock"
 
 # One character each, from Unicode's private use area, that stand for a
@@ -225,8 +234,23 @@ def find_main_vault(vault_root):
     return main if main.is_dir() else vault
 
 
+def is_switched_on():
+    """Whether this machine's developer switch is on. A `bugswitch` that cannot
+    be loaded reads as off, so that a crash caused by it is recorded too."""
+    try:
+        import bugswitch
+        return bugswitch.developer_vault() is not None
+    except Exception:
+        return False
+
+
+def records_dir(vault):
+    """The folder of the records that the vault `vault` itself holds."""
+    return Path(vault) / "tmp" / "compass-bugs"
+
+
 def _bugs_dir(vault_root):
-    return find_main_vault(vault_root) / "tmp" / "compass-bugs"
+    return records_dir(find_main_vault(vault_root))
 
 
 def _now():
@@ -280,13 +304,29 @@ def _retry(action, pauses):
             time.sleep(pause)
 
 
-def _write(path, record):
-    """Move `record` into place whole, from a draft of this process."""
+def put_file(path, content, pauses=None, mode=0o666):
+    """Move the bytes `content` into place whole, from a draft of this process.
+    A new draft has the permissions `mode`. A refused draft is removed."""
     draft = path.with_name(f"{path.stem}.{os.getpid()}.tmp")
-    text = _format(record)
-    pauses = _pauses()
-    _retry(lambda: draft.write_text(text, encoding="utf-8", newline="\n"), pauses)
-    _retry(lambda: os.replace(draft, path), pauses)
+    pauses = _pauses() if pauses is None else pauses
+
+    def write_draft():
+        with open(draft, "wb", opener=lambda name, flags: os.open(name, flags, mode)) as file:
+            file.write(content)
+
+    try:
+        _retry(write_draft, pauses)
+        _retry(lambda: os.replace(draft, path), pauses)
+    except OSError:
+        with contextlib.suppress(OSError):
+            # Windows removes no file that may not be written.
+            os.chmod(draft, 0o600)
+            draft.unlink()
+        raise
+
+
+def _write(path, record, pauses=None):
+    put_file(path, _format(record).encode("utf-8"), pauses)
 
 
 def _format(record):
@@ -337,6 +377,12 @@ def _joining(record):
         return {}
     return {name: mark for name, mark in counted.items()
             if isinstance(mark, dict) and type(mark.get("count")) is int}
+
+
+def read_took(record):
+    """`{name: [first_seen, ...]}` of the records that were joined to `record`."""
+    took = record.get("took")
+    return {name: times for name, times in took.items() if isinstance(times, list)} if isinstance(took, dict) else {}
 
 
 def _mark(older):
@@ -403,39 +449,51 @@ def _join_older(directory, fp, record, pauses, stop):
     return record, joined, {name: mark for name, mark in unread.items() if (directory / f"{name}.json").exists()}
 
 
+def add_report(record, fp, command, signature, detail, version):
+    """`record`, None when there is none, with one more report of the bug `fp`.
+    The three texts are clean."""
+    now = _now()
+    if record is None:
+        record = {"detail": detail, "version": version, "count": 0, "first_seen": now,
+                  "filed": False, "issue_url": None}
+    return {
+        **record,
+        "fingerprint": fp,
+        "command": command,
+        "signature": signature,
+        "detail": _clean(record.get("detail")) or detail,
+        "version": record.get("version") or version,
+        "last_version": version or record.get("last_version") or record.get("version"),
+        "count": record["count"] + 1,
+        "last_seen": now,
+    }
+
+
 def capture(vault_root, command, signature, detail, version=None, is_crash=False):
     """Record a bug. `signature` drives the fingerprint (so duplicates merge);
     `detail` is the human-readable body (a message or a traceback). `version`
     is read from the vault's `meta/plugin.yaml` when not given. For a crash,
     records that name it by line are joined to its record."""
-    stop = time.monotonic() + CRASH_SECONDS
+    start = time.monotonic()
     command, signature, detail = _clean(command), _clean(signature), _clean(detail)
     version = version or _read_version(vault_root)
-    directory = _bugs_dir(vault_root)
+    vault = find_main_vault(vault_root)
+    directory = records_dir(vault)
     fp = fingerprint(command, signature)
     path = directory / f"{fp}.json"
     with _hold_records(directory, CRASH_LOCK_SECONDS if is_crash else LOCK_SECONDS):
         pauses = _pauses()
         record, joined = _read_or_set_aside(path, pauses), {}
         if is_crash:
-            record, joined, unread = _join_older(directory, fp, record, pauses, stop)
-        now = _now()
-        if record is None:
-            record = {"detail": detail, "version": version, "count": 0, "first_seen": now,
-                      "filed": False, "issue_url": None}
-        record = {
-            **record,
-            "fingerprint": fp,
-            "command": command,
-            "signature": signature,
-            "detail": _clean(record.get("detail")) or detail,
-            "version": record.get("version") or version,
-            "last_version": version or record.get("last_version") or record.get("version"),
-            "count": record["count"] + 1,
-            "last_seen": now,
-        }
+            record, joined, unread = _join_older(directory, fp, record, pauses, start + CRASH_SECONDS)
+        record = add_report(record, fp, command, signature, detail, version)
         if is_crash:
             record["joining"] = {**unread, **{file.stem: _mark(older) for file, older in joined.items()}}
+            took = read_took(record)
+            for file, older in joined.items():
+                took[file.stem] = list(dict.fromkeys([*took.get(file.stem, []), str(older.get("first_seen") or "")]))
+            if took:
+                record["took"] = took
         _write(path, record)
         for file, older in joined.items():
             with contextlib.suppress(OSError, ValueError):
@@ -444,28 +502,48 @@ def capture(vault_root, command, signature, detail, version=None, is_crash=False
                     file.unlink()
         if joined:
             left = {file.stem: _mark(older) for file, older in joined.items() if file.exists()}
-            _write(path, {**record, "joining": {**unread, **left}})
+            # The record is complete without this: the marks in it still hold.
+            with contextlib.suppress(OSError):
+                _write(path, {**record, "joining": {**unread, **left}})
+    seconds = COPY_SECONDS
+    if is_crash:
+        seconds = min(CRASH_COPY_SECONDS, start + CRASH_END_SECONDS - time.monotonic())
+    _copy_to_inbox(vault, fp, seconds)
     return fp
 
 
-def capture_exception(vault_root, command, exc, version=None):
-    """Capture an unexpected CLI exception. The signature is the exception type
-    plus the file and function of its last traceback frame, so the same crash
-    dedups regardless of the incidental message and of its line."""
+def _copy_to_inbox(vault, fp, seconds):
+    """Copy the record of the bug `fp` when the developer switch is on. A sweep
+    of the inbox makes the copy that fails here."""
+    if is_switched_on():
+        with contextlib.suppress(Exception):
+            import buginbox
+            buginbox.copy_record(vault, fp, seconds)
+
+
+def describe_crash(exc):
+    """`(signature, detail)` of an unexpected CLI exception. The signature is
+    the exception type plus the file and function of its last traceback frame,
+    so the same crash dedups regardless of the incidental message and of its
+    line."""
     frames = traceback_mod.extract_tb(exc.__traceback__)
     error = type(exc).__name__
     if frames:
         signature = _crash_signature(error, Path(frames[-1].filename).name, frames[-1].name)
     else:
         signature = f"{error} at ?"
-    detail = "".join(traceback_mod.format_exception(type(exc), exc, exc.__traceback__))
+    return signature, "".join(traceback_mod.format_exception(type(exc), exc, exc.__traceback__))
+
+
+def capture_exception(vault_root, command, exc, version=None):
+    """Capture an unexpected CLI exception, named by `describe_crash`."""
+    signature, detail = describe_crash(exc)
     return capture(vault_root, command, signature, detail, version, is_crash=True)
 
 
-def load_all(vault_root):
-    """The project's bug records. Each file that holds no readable record is
-    named on standard error."""
-    directory = _bugs_dir(vault_root)
+def read_records(directory):
+    """`(records, unreadable)`: the bug records in the folder `directory`, save
+    those counted in another one, and the names of the files that hold none."""
     records = []
     unreadable = [path.name for path in directory.glob("*.unreadable")]
     pauses = _pauses()
@@ -476,10 +554,17 @@ def load_all(vault_root):
             continue
         except (OSError, ValueError):
             unreadable.append(path.name)
-    for name in sorted(unreadable):
-        sys.stderr.write(f"compass: no bug record can be read from tmp/compass-bugs/{name} in the vault\n")
     joined = {name for record in records for name in _joining(record)}
-    return [record for record in records if record["fingerprint"] not in joined]
+    return [record for record in records if record["fingerprint"] not in joined], sorted(unreadable)
+
+
+def load_all(vault_root):
+    """The project's bug records. Each file that holds no readable record is
+    named on standard error."""
+    records, unreadable = read_records(_bugs_dir(vault_root))
+    for name in unreadable:
+        sys.stderr.write(f"compass: no bug record can be read from tmp/compass-bugs/{name} in the vault\n")
+    return records
 
 
 def mark_filed(vault_root, fp, issue_url):

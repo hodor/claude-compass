@@ -1,0 +1,391 @@
+"""The inbox: the bugs of every project on a machine whose developer switch is
+on, in the Compass home and in no repository.
+
+    bugs/<fingerprint>/<project>.json   one project's copy of its bug record
+    bugs/<fingerprint>/state.json       what the Compass side knows of the bug
+    bug-locks/                          the locks of the writers
+
+`<project>` is a hash of the path of the project's main checkout, or of a linked
+worktree whose main checkout has no vault. A copy holds the fields of the
+project's record with every text cleaned, and
+
+    project, path   the name and the path of that checkout
+    counted         {"<vault>/<fingerprint>": [[first_seen, count], ...]}
+    count           the sum of the counts in `counted`
+
+`counted` tells which reports are in the copy, so a repeated or late copy adds
+none twice. `<vault>` is a hash that names the folder the record lies in: the
+main checkout, or a linked worktree whose own vault holds records. The list
+has one entry for each time the record began anew, the present one last. When
+a record takes over older names, their copies are joined to its copy, and the
+bug's state follows.
+
+A report made in a folder with no vault has no record elsewhere. Its file is
+named by another hash of the working folder's path and holds no `counted`.
+
+The copy after a report is made by `copy_record`, and `sweep` makes the copies
+that are missing or old. Each caller checks the developer switch, save `sweep`,
+which checks it itself. `reviewprojects` and `reviewserve` are loaded by the
+functions that write, so a reader of the inbox stays small.
+"""
+
+import contextlib
+import hashlib
+import itertools
+import json
+import os
+import re
+import time
+from pathlib import Path
+
+import bugs
+import bugswitch
+
+STATE_NAME = "state.json"
+STATES = ("Reported", "Being fixed", "Fixed (not released)", "Released", "Not fixing")
+# How long these wait for locks and files in use: a sweep in each project, a
+# report made with no vault, and a crash with no vault.
+SWEEP_SECONDS = 5
+REPORT_SECONDS = 30
+CRASH_REPORT_SECONDS = 7
+# How long a sweep waits for the folders of the hidden projects.
+CHECK_SECONDS = 2
+
+_FINGERPRINT = re.compile(r"[0-9a-f]{8}")
+_REPORT_NAME = re.compile(r"[0-9a-f]{16}\.json")
+_TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", re.ASCII)
+_CRASH = re.compile(r"[A-Za-z_][\w.]{0,99} at [\w.-]{1,99} in (?:\w{1,99}|<\w{1,99}>)", re.ASCII)
+
+
+def _home():
+    return bugswitch.switch_path().parent.parent
+
+
+def inbox_dir():
+    return _home() / "bugs"
+
+
+def _hash_folder(folder, kind=""):
+    key = os.path.normcase(os.path.realpath(folder)) + "\0" + kind
+    return hashlib.sha256(key.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+
+
+def _pauses_until(stop):
+    while time.monotonic() < stop:
+        yield 0.01
+
+
+def _hold(name, stop):
+    import reviewserve
+    return reviewserve.hold_file_lock(_home() / "bug-locks" / f"{name}.lock", max(0, stop - time.monotonic()))
+
+
+def hold_states(seconds):
+    """The lock every writer of a `state.json` holds."""
+    return _hold("states", time.monotonic() + seconds)
+
+
+def _clean_all(value):
+    if isinstance(value, str):
+        return bugs._clean(value)
+    if isinstance(value, list):
+        return [_clean_all(one) for one in value]
+    if isinstance(value, dict):
+        return {_clean_all(key): _clean_all(one) for key, one in value.items()}
+    return value
+
+
+def _read_counted(copy):
+    """`counted` of the copy `copy`, without what has another form."""
+    counted = (copy or {}).get("counted")
+    if not isinstance(counted, dict):
+        return {}
+    return {key: [run for run in runs if isinstance(run, list) and len(run) == 2
+                  and isinstance(run[0], str) and type(run[1]) is int]
+            for key, runs in counted.items() if isinstance(runs, list)}
+
+
+def _first_seen(record):
+    since = record.get("first_seen")
+    return since if isinstance(since, str) else ""
+
+
+def _renew(runs, record):
+    """`runs` after the project's own record is read as `record`. Its first
+    time moves back only when it takes over an older record. Another first time
+    or a smaller count means that it began anew."""
+    run = [_first_seen(record), record["count"]]
+    is_same = runs and run[1] >= runs[-1][1] and (
+        run[0] == runs[-1][0] or run[0] < runs[-1][0] and len(bugs.names_of(record)) > 1)
+    return [*(runs[:-1] if is_same else runs), run]
+
+
+def _join(counted, others):
+    """Add to `counted` the reports of `others` that it lacks."""
+    for key, runs in others.items():
+        known = {since for since, _count in counted.get(key, [])}
+        added = [run for run in runs if run[0] not in known]
+        if added:
+            counted[key] = counted.get(key, []) + added
+
+
+class _Project:
+    """The writer of one project's copies, for as long as it holds the
+    project's lock. `vault` is the vault that keeps the project's bugs, `trees`
+    the vaults of its linked worktrees."""
+
+    def __init__(self, vault, trees, stop):
+        self.folder = vault.parent
+        self.stem = _hash_folder(self.folder)
+        self.directory = bugs.records_dir(vault)
+        self.stop = stop
+        # Folders that are links to one another hold the same records.
+        found = {os.path.realpath(self.directory): self.stem}
+        self.trees = {}
+        for tree in trees:
+            directory, stem = bugs.records_dir(tree), _hash_folder(tree.parent)
+            if found.setdefault(os.path.realpath(directory), stem) == stem != self.stem:
+                self.trees[stem] = directory
+
+    def copy_all(self):
+        """Copy every record, and return how many were refused. One that is
+        refused holds up no other."""
+        pauses = itertools.repeat(0.01, 100 * SWEEP_SECONDS)
+        records = {record["fingerprint"]: record for record in bugs.read_records(self.directory)[0]}
+        newer = {older: name for name, record in records.items() for older in bugs.names_of(record)[1:]}
+        reports = {name: [(self.stem, record)] for name, record in records.items()}
+        in_trees = [(stem, record) for stem, directory in self.trees.items()
+                    for record in bugs.read_records(directory)[0]]
+        places = self.find_places(pauses) if in_trees else {}
+        for stem, record in in_trees:
+            name = record["fingerprint"]
+            name = newer.get(name) or places.get(f"{stem}/{name}", name)
+            reports.setdefault(name, []).append((stem, record))
+        refused = set()
+        # A record that took over older names comes before the records that an
+        # older Compass has begun under those names since.
+        for name in sorted(reports, key=lambda one: (one in newer, one)):
+            if not _FINGERPRINT.fullmatch(name):
+                continue
+            if newer.get(name) in refused:
+                refused.add(name)
+                continue
+            try:
+                self.copy(name, reports[name], records, pauses)
+            except Exception:
+                refused.add(name)
+        return len(refused)
+
+    def find_places(self, pauses):
+        """`{"<vault>/<fingerprint>": the bug whose copy counts its reports}`."""
+        places = {}
+        for path in inbox_dir().glob(f"*/{self.stem}.json"):
+            with contextlib.suppress(ValueError):
+                places.update(dict.fromkeys(_read_counted(bugs._read(path, pauses)), path.parent.name))
+        return places
+
+    def copy_one(self, name):
+        pauses = _pauses_until(self.stop)
+        record = bugs._read(self.directory / f"{name}.json", pauses)
+        records = {name: record}
+        for older in bugs.names_of(record)[1:]:
+            if older not in bugs._joining(record):
+                with contextlib.suppress(OSError, ValueError):
+                    records[older] = bugs._read(self.directory / f"{older}.json", pauses)
+        self.copy(name, [(self.stem, record)], records, pauses)
+
+    def copy(self, name, reports, records, pauses):
+        """Bring the copy of the bug `name` up to date with `reports`, pairs of
+        a vault's hash and its record. `records` are the project's records."""
+        path = inbox_dir() / name / f"{self.stem}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        old = bugs._read_or_set_aside(path, pauses)
+        if old is not None:
+            old["fingerprint"] = name
+        counted = _read_counted(old)
+        main = records.get(name)
+        names = [older for older in (bugs.names_of(main) if main else [name]) if _FINGERPRINT.fullmatch(older)]
+        joined = []
+        for older in names:
+            for stem in (self.stem, *self.trees):
+                source = inbox_dir() / older / f"{stem}.json"
+                if source == path or not source.exists():
+                    continue
+                held = _read_counted(bugs._read_or_set_aside(source, pauses))
+                if stem == self.stem and not self.drop_known(held, older, main, records.get(older)):
+                    continue
+                _join(counted, held)
+                joined.append(source)
+        for stem, record in reports:
+            key = f"{stem}/{record['fingerprint']}"
+            counted[key] = _renew(counted.get(key, []), record)
+        own = [record for _stem, record in reports if record["fingerprint"] == name]
+        base = main or (own[0] if own else old or reports[0][1])
+        times = [one.get("last_seen") for one in (base, old or {}, *(record for _stem, record in reports))]
+        place = old if old and isinstance(old.get("path"), str) else {
+            "project": self.folder.name or str(self.folder), "path": str(self.folder)}
+        # A text that the copy holds already is clean.
+        copy = {
+            **{_clean_all(key): value if (old or {}).get(key) == value else _clean_all(value)
+               for key, value in base.items()},
+            "fingerprint": name,
+            "count": sum(count for runs in counted.values() for _since, count in runs),
+            "last_seen": max((one for one in times if isinstance(one, str)), default=None),
+            "counted": {key: runs for key, runs in counted.items() if runs},
+            "project": place.get("project"),
+            "path": place["path"],
+        }
+        if copy != old:
+            bugs._write(path, copy, pauses)
+        for source in joined:
+            self.move_state(source, path.parent, pauses)
+            bugs._retry(lambda: source.unlink(missing_ok=True), pauses)
+
+    def drop_known(self, held, older, main, record):
+        """Take out of `held`, the reports in the copy under the name `older`,
+        those that the record `main` counts in its own number: `took` in it, or
+        else its first time, tells which. False when that copy holds only the
+        reports of `record`, which an older Compass began under that name after
+        `main` took it over."""
+        key = f"{self.stem}/{older}"
+        runs = held.get(key, [])
+        is_begun = record is not None and len(_renew(runs, record)) == len(runs)
+        if is_begun and list(held) == [key] and len(runs) == 1:
+            return False
+        took = bugs.read_took(main).get(older)
+        if runs and (is_begun or (runs[-1][0] in took if took else runs[-1][0] >= _first_seen(main))):
+            held[key] = runs[:-1]
+        return True
+
+    def move_state(self, source, folder, pauses):
+        """Give the bug of `folder` the state of the bug whose copy `source` was
+        joined to it, when it has none. A bug that other projects still report
+        keeps its state too."""
+        state, target = source.with_name(STATE_NAME), folder / STATE_NAME
+        if target.exists() or not state.exists():
+            return
+        with hold_states(self.stop - time.monotonic()):
+            if target.exists():
+                return
+            if any(path != source for path in _list_reports(source.parent)):
+                bugs.put_file(target, bugs._retry(state.read_bytes, pauses), pauses)
+            else:
+                bugs._retry(lambda: os.replace(state, target), pauses)
+
+
+def _list_reports(folder):
+    """The projects' files in the folder of one bug."""
+    return [path for path in sorted(folder.iterdir()) if _REPORT_NAME.fullmatch(path.name) and path.is_file()]
+
+
+def copy_record(vault, fingerprint, seconds):
+    """Copy the record `fingerprint` of `vault`, the vault that keeps the
+    project's bugs. Waits `seconds` at most for locks and files in use. OSError
+    or ValueError when it cannot be copied."""
+    project = _Project(Path(vault), (), time.monotonic() + seconds)
+    with _hold(project.stem, project.stop):
+        project.copy_one(fingerprint)
+
+
+def sweep():
+    """Bring the inbox up to date with the records of every listed project, and
+    return how many projects and records were refused. A project that cannot be
+    read or copied holds up no other."""
+    if bugswitch.developer_vault() is None:
+        return 0
+    import reviewprojects
+    refused = 0
+    for entry in _drop_unreachable(reviewprojects.read()):
+        try:
+            vault = bugs.find_main_vault(Path(entry["path"]) / ".compass")
+            trees = [Path(tree) / ".compass" for tree in entry["worktrees"]]
+            # With no vault in the main checkout each worktree keeps its own bugs.
+            for one, others in [(vault, trees)] if vault.is_dir() else [(tree, ()) for tree in trees]:
+                if bugs.records_dir(one).is_dir() or others:
+                    project = _Project(one, others, time.monotonic() + SWEEP_SECONDS)
+                    with _hold(project.stem, project.stop):
+                        refused += project.copy_all()
+        except Exception:
+            refused += 1
+    return refused
+
+
+def _drop_unreachable(entries):
+    """The projects whose folder answers. The state of a hidden project does
+    not say whether it does, so its folder is checked here."""
+    import reviewprojects
+    hidden = {entry["path"]: entry["path"] for entry in entries if entry["state"] == reviewprojects.HIDDEN}
+    looks = reviewprojects._inspect(hidden, time.monotonic() + CHECK_SECONDS)
+    found = {path for path, look in looks.items() if look.state == reviewprojects.PRESENT}
+    return [entry for entry in entries if entry["state"] == reviewprojects.PRESENT or entry["path"] in found]
+
+
+def capture_direct(command, signature, detail, is_crash=False):
+    """Record in the inbox alone a bug met in a working folder that has no
+    vault, and return its fingerprint. OSError when it cannot be kept."""
+    folder = Path(os.getcwd())
+    command, signature, detail = bugs._clean(command), bugs._clean(signature), bugs._clean(detail)
+    fp = bugs.fingerprint(command, signature)
+    stem = _hash_folder(folder, "no vault")
+    path = inbox_dir() / fp / f"{stem}.json"
+    stop = time.monotonic() + (CRASH_REPORT_SECONDS if is_crash else REPORT_SECONDS)
+    # The project that this copy of Compass is installed in.
+    version = bugs._read_version(Path(__file__).resolve().parents[2] / ".compass")
+    with _hold(stem, stop):
+        pauses = _pauses_until(stop)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        record = bugs.add_report(bugs._read_or_set_aside(path, pauses), fp, command, signature, detail, version)
+        bugs._write(path, {**record, "project": folder.name or str(folder), "path": str(folder)}, pauses)
+    return fp
+
+
+def read_state(fingerprint):
+    """`(state, whether a session was told)` of a bug. A `state.json` that is
+    missing or of another form reads as `Reported` and not told."""
+    path = inbox_dir() / fingerprint / STATE_NAME
+    try:
+        body = json.loads(bugs._retry(path.read_bytes, bugs._pauses()))
+    except (OSError, ValueError, RecursionError):
+        body = None
+    if not isinstance(body, dict):
+        return STATES[0], False
+    state, told_at = body.get("state"), body.get("told_at")
+    return (state if state in STATES else STATES[0],
+            isinstance(told_at, str) and _TIME.fullmatch(told_at) is not None)
+
+
+def list_bugs(commands):
+    """`(found, unreadable)`. `found` has for each bug its `fingerprint`, its
+    `count` over all projects, `state`, `is_told`, its `command` when it is one
+    of `commands`, and `crash`, the signature when it has just the form of a
+    crash; each of these two is else None. `unreadable` names the reports that
+    cannot be read. OSError when the inbox cannot be read."""
+    found, unreadable = [], []
+    try:
+        folders = sorted(folder for folder in inbox_dir().iterdir() if _FINGERPRINT.fullmatch(folder.name))
+    except FileNotFoundError:
+        return [], []
+    for folder in folders:
+        records = []
+        for path in _list_reports(folder) if folder.is_dir() else []:
+            try:
+                records.append(bugs._read(path, bugs._pauses()))
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError):
+                unreadable.append(f"{folder.name}/{path.name}")
+        if not records:
+            continue
+        state, is_told = read_state(folder.name)
+        named = (record.get("command") for record in records)
+        # A sentence has its own text as its detail, a crash its traceback.
+        signatures = (record.get("signature") for record in records if record.get("detail") != record.get("signature"))
+        found.append({
+            "fingerprint": folder.name,
+            "count": sum(record["count"] for record in records),
+            "state": state,
+            "is_told": is_told,
+            "command": next((one for one in named if isinstance(one, str) and one in commands), None),
+            "crash": next((one for one in signatures if isinstance(one, str) and _CRASH.fullmatch(one)), None),
+        })
+    return found, unreadable
