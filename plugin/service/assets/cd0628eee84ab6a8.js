@@ -1,3 +1,4 @@
+/* compass bar: reading script */
 
 (function () {
   if (typeof navigator !== "undefined" && /Claude\/\d+/.test(navigator.userAgent)) document.documentElement.classList.add("in-claude-app");
