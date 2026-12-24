@@ -82,15 +82,17 @@ fn replace_whole(path: &Path, text: &str, private: bool) -> io::Result<()> {
     done
 }
 
-/// Writes the machine record of this process, which listens on `port`. A
-/// service that ends for a successor names in `handover` each attached project,
-/// as its vault and its port.
+/// Writes the machine record of this process, which listens on `port`.
+/// `handover` names, each as its vault and its port, the projects a successor is
+/// to attach: those this service has yet to attach and, once it is `ending`,
+/// those it serves.
 pub fn write_machine_record(
     home: &Path,
     port: u16,
     secret: &str,
     stamp: &Stamp,
-    handover: Option<&[(String, u16)]>,
+    handover: &[(String, u16)],
+    ending: bool,
 ) -> io::Result<()> {
     let started = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |since| since.as_secs_f64());
     let mut text = format!("{{\n  \"pid\": {},\n  \"port\": {port},\n  \"secret\": ", std::process::id());
@@ -99,9 +101,12 @@ pub fn write_machine_record(
     pyvalue::write_string(&mut text, stamp.commit);
     let edited = stamp.edited.map_or_else(|| "\"\"".to_string(), |at| at.to_string());
     let _ = write!(text, ", \"time\": {}, \"edited\": {edited}}},\n  \"started\": {started}", stamp.time);
-    if let Some(projects) = handover {
+    if ending {
+        text.push_str(",\n  \"ending\": true");
+    }
+    if !handover.is_empty() {
         text.push_str(",\n  \"handover\": [");
-        for (at, (vault, port)) in projects.iter().enumerate() {
+        for (at, (vault, port)) in handover.iter().enumerate() {
             text.push_str(if at > 0 { ", [" } else { "[" });
             pyvalue::write_string(&mut text, vault);
             let _ = write!(text, ", {port}]");
@@ -123,17 +128,19 @@ pub fn names_another_process(home: &Path) -> bool {
     matches!(record.as_ref().and_then(|record| record.get("pid")), Some(Value::Int(pid)) if **pid != *own)
 }
 
-/// The vaults of the projects the machine record hands on.
-pub fn read_handover(home: &Path) -> Vec<String> {
+/// The projects the machine record hands on, each as its vault and its port.
+pub fn read_handover(home: &Path) -> Vec<(String, u16)> {
     let record = read_machine(home);
     let Some(Value::List(projects)) = record.as_ref().and_then(|record| record.get("handover")) else {
         return Vec::new();
     };
     projects
         .iter()
-        .filter_map(|project| match project {
-            Value::List(fields) => fields.first().and_then(Value::as_str).map(str::to_string),
-            _ => None,
+        .filter_map(|project| -> Option<(String, u16)> {
+            let Value::List(fields) = project else {
+                return None;
+            };
+            Some((fields.first()?.as_str()?.to_string(), fields.get(1).and_then(as_port)?))
         })
         .collect()
 }
@@ -153,6 +160,7 @@ fn read_text(path: &Path) -> io::Result<Option<String>> {
 pub struct Info {
     pub port: Option<u16>,
     pub secret: Option<String>,
+    pub pid: Option<u32>,
     /// Whether the command line takes the file: a port, a pid and a secret.
     pub whole: bool,
 }
@@ -188,7 +196,11 @@ pub fn read_info(vault: &Path) -> Info {
         .filter(|secret| !secret.contains('\0') && secret.chars().count() >= SECRET_MIN)
         .map(str::to_string);
     let whole = port.is_some() && secret.is_some() && body.get("pid").is_some_and(Value::is_int);
-    Info { port, secret, whole }
+    let pid: Option<u32> = match body.get("pid") {
+        Some(Value::Int(digits)) => digits.parse().ok().filter(|pid| *pid > 0),
+        _ => None,
+    };
+    Info { port, secret, pid, whole }
 }
 
 /// Writes the `serve.json` of the project at `vault`, which exists, naming this

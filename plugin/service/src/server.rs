@@ -20,7 +20,8 @@
 //! `/handover` on the main port ends the process for a successor: it takes no
 //! further attach, waits for the answers it is making, names its projects in the
 //! machine record, and releases them all. The service that starts next attaches
-//! each project the record names.
+//! each project the record names, and keeps naming those it has yet to attach,
+//! which also keep the process.
 
 use std::collections::HashMap;
 use std::env;
@@ -38,6 +39,7 @@ use mio::{Events, Interest, Poll, Token, Waker};
 
 use crate::fault::{self, Context, Progress};
 use crate::http::{Parsed, Request, parse_request, write_response, write_stream_opening};
+use crate::pending::Pending;
 use crate::project::{
     Attached, Attacher, Attaches, Caller, Done, Job, Outcome, Reply, STACK, Start, Table, Worker, open_listener,
 };
@@ -280,6 +282,8 @@ struct Server {
     /// Set once a handover is asked for: the time by which the projects are
     /// handed on whatever is still being answered.
     handover: Option<Instant>,
+    /// The inherited projects that are not attached yet.
+    pending: Pending,
     /// The machine secret, which opens `/attach`.
     secret: String,
     challenges: Challenges,
@@ -529,6 +533,12 @@ impl Server {
 
     /// Writes `answer` to the connection of `token`, which the loop then sends.
     fn reply(&mut self, token: Token, answer: &Answer) {
+        if let Some(dropped) = self.pending.settle(token, answer.status, Instant::now()) {
+            if dropped {
+                self.keep_record();
+            }
+            return;
+        }
         let Some(connection) = self.connections.get_mut(&token) else {
             return;
         };
@@ -853,22 +863,47 @@ impl Server {
             self.handover = Some(Instant::now() + HANDOVER_WAIT);
             // Written at once, so that a process ended before its wait is over
             // has named its projects.
-            self.write_handover();
+            self.keep_record();
         }
         Answer::json("{}".to_string())
     }
 
-    fn write_handover(&self) {
-        if records::names_another_process(&self.home) {
+    /// Writes the machine record of this process, with the projects a successor
+    /// is to attach.
+    fn write_record(&self) -> io::Result<()> {
+        let ending = self.handover.is_some();
+        let mut listed: Vec<(String, u16)> = self.pending.listed().collect();
+        if ending {
+            for (&port, project) in &self.projects {
+                listed.push((from_os(project.vault.as_os_str()), port));
+            }
+        }
+        records::write_machine_record(&self.home, self.main_port, &self.secret, &self.stamp, &listed, ending)
+    }
+
+    /// Brings the machine record up to date, unless it names a successor or the
+    /// projects are handed on already.
+    fn keep_record(&self) {
+        if self.end_by.is_some() || records::names_another_process(&self.home) {
             return;
         }
-        let projects: Vec<(String, u16)> =
-            self.projects.iter().map(|(&port, project)| (from_os(project.vault.as_os_str()), port)).collect();
-        let written =
-            records::write_machine_record(&self.home, self.main_port, &self.secret, &self.stamp, Some(&projects));
-        if let Err(error) = written {
-            fault::report(&format!("handover: {error}"));
+        if let Err(error) = self.write_record() {
+            fault::report(&format!("machine record: {error}"));
         }
+    }
+
+    /// Attaches the inherited projects that have no attach at work.
+    fn start_pending(&mut self) {
+        let next = &mut self.next_token;
+        let named = self.pending.start(|| {
+            let token = Token(*next);
+            *next += 1;
+            token
+        });
+        for (token, vault) in named {
+            self.attaches.push(token, vault, None);
+        }
+        self.start_attaches();
     }
 
     /// Whether an answer is being made or sent.
@@ -881,7 +916,7 @@ impl Server {
     /// connection of a project is closed with no answer, which its client takes
     /// as a reason to connect again, to the successor.
     fn hand_over(&mut self) {
-        self.write_handover();
+        self.keep_record();
         let ports: Vec<u16> = self.projects.keys().copied().collect();
         for port in ports {
             let queued: Vec<Token> =
@@ -961,6 +996,9 @@ impl Server {
         let project = Served { key, secret, vault, review: None, clock: Clock::default(), worker: Worker::default() };
         self.projects.insert(port, project);
         self.used = true;
+        if self.pending.remove(&from_os(self.projects[&port].vault.as_os_str())) {
+            self.keep_record();
+        }
         fault::inject::at_serve(&self.projects[&port].vault);
         self.start_release(port);
         Answer::attached()
@@ -1081,13 +1119,16 @@ impl Server {
             }
             self.start_attaches();
         }
+        if self.handover.is_none() && self.pending.retry_at().is_some_and(|at| at <= now) {
+            self.start_pending();
+        }
         if self.end_by.is_none() {
             if self.handover.is_some_and(|by| by <= now || !self.is_answering()) {
                 // Ends whatever is still being attached, whose client sends it
                 // again to the successor.
                 self.hand_over();
                 self.end(now);
-            } else if self.used && self.projects.is_empty() && !self.attaches.is_waiting() {
+            } else if self.used && self.projects.is_empty() && !self.attaches.is_waiting() && self.pending.is_empty() {
                 self.end(now);
             }
         }
@@ -1113,6 +1154,7 @@ impl Server {
             .chain(self.folders.next_retry())
             .chain(self.retry_at)
             .chain(self.handover.filter(|_| self.end_by.is_none()))
+            .chain(self.pending.retry_at().filter(|_| self.handover.is_none()))
             .chain(self.end_by)
             .min();
         due.map(|at| at.saturating_duration_since(now))
@@ -1168,6 +1210,8 @@ fn serve_until_end(home: &Path, options: Options) -> io::Result<()> {
         home: home.to_path_buf(),
         stamp: options.stamp,
         handover: None,
+        // Read before this process writes its own record over it.
+        pending: Pending::new(records::read_handover(home)),
         secret: proof::new_secret()?,
         challenges: Challenges::new()?,
         table,
@@ -1182,14 +1226,8 @@ fn serve_until_end(home: &Path, options: Options) -> io::Result<()> {
         end_by: None,
     };
     server.listen(MAIN, options.port, socket)?;
-    // Read before this process writes its own record over it.
-    let listed = records::read_handover(home);
-    records::write_machine_record(home, options.port, &server.secret, &server.stamp, None)?;
-    for vault in listed {
-        let token = server.token();
-        server.attaches.push(token, vault, None);
-    }
-    server.start_attaches();
+    server.write_record()?;
+    server.start_pending();
 
     let mut events = Events::with_capacity(128);
     loop {

@@ -86,9 +86,39 @@ impl Caller {
     }
 }
 
+/// Whether a process with the id `pid` runs; one that may not be asked about
+/// counts as running.
+#[cfg(windows)]
+fn is_running(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    // SAFETY: the handle is used only while it is open, and `code` is a local.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut code = 0;
+        let running = GetExitCodeProcess(process, &mut code) == 0 || code == STILL_ACTIVE as u32;
+        CloseHandle(process);
+        running
+    }
+}
+
+#[cfg(not(windows))]
+fn is_running(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: signal 0 sends nothing.
+    pid > 0 && (unsafe { libc::kill(pid, 0) } == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+}
+
 /// Whether the program on `port` of 127.0.0.1 proves that it holds `secret`, as
-/// the answer to `/ping` of a service does, with the nonce or without one.
-fn proves_secret(port: u16, secret: &str) -> bool {
+/// the answer to `/ping` of a service does. The proof without a nonce, which
+/// never changes, is taken only with `takes_fixed`.
+fn proves_secret(port: u16, secret: &str, takes_fixed: bool) -> bool {
     let Ok(nonce) = proof::new_secret().map(|word| word.replace(['-', '_'], "0")) else {
         return false;
     };
@@ -101,7 +131,8 @@ fn proves_secret(port: u16, secret: &str) -> bool {
     if stream.set_read_timeout(Some(PROOF_STEP)).is_err() || stream.write_all(request.as_bytes()).is_err() {
         return false;
     }
-    let wanted = [proof::ping_proof(secret, &nonce), proof::fixed_ping_proof(secret)];
+    let mut wanted = vec![proof::ping_proof(secret, &nonce)];
+    wanted.extend(takes_fixed.then(|| proof::fixed_ping_proof(secret)));
     let deadline = Instant::now() + PROOF_WAIT;
     let (mut answer, mut chunk) = (Vec::new(), [0u8; 1024]);
     while answer.len() < PROOF_ANSWER && Instant::now() < deadline {
@@ -129,7 +160,7 @@ fn is_taken_by_another(vault: &Path, table: &Table) -> bool {
         return false;
     };
     let ours = table.lock().held().any(|held| held.port == port);
-    !ours && proves_secret(port, &secret)
+    !ours && proves_secret(port, &secret, info.pid.is_some_and(is_running))
 }
 
 /// What the attached project keeps: its port and its secret.
@@ -583,7 +614,8 @@ impl Attaches {
         let thread = thread::Builder::new().name("attach".into()).stack_size(STACK).spawn(move || {
             fault::follow(Arc::clone(&held));
             let folder = PathBuf::from(to_os(&written));
-            let outcome = fault::guard(Context::Project(folder), || attacher.attach(&written, &held, caller.as_deref()));
+            let outcome =
+                fault::guard(Context::Project(folder), || attacher.attach(&written, &held, caller.as_deref()));
             let _ = outcomes.send((held, outcome.unwrap_or(Outcome::Refused(500))));
             let _ = waker.wake();
         })?;
