@@ -2988,6 +2988,42 @@ describe("layer adversarial: nothing the human wrote is lost", () => {
     }
   });
 
+  it("takes nothing Compass wrote on another page's mark that has no words either", () => {
+    /** Adversarial where: only the human's words tell another page's note, so on a mark with none an
+     *  answer of Compass and a move it proposed join this page's mark, whose save writes them. */
+    const ctx = startLayer();
+    const id = ctx.layer.draw({ cardId: "c1", area: AREA.first, kind: "note" });
+    ctx.layer.receive({ type: "replies", notes: [replyTo(id, [msg("compass", "about the other mark", 3600)],
+      { anchor: { card_id: "c3", quote: "their quote" }, proposal: { card_id: "c3", at: isoMicro(T0) } })] });
+    ctx.layer.say(id, "my words");
+    assert.deepEqual(savedNote(ctx, id).messages.map((m) => m.text), ["my words"]);
+    assert.equal(savedNote(ctx, id).proposal, undefined);
+  });
+
+  it("shows what he wrote in another tab on a mark of this one that he moved there", () => {
+    /** Adversarial where: a saved mark with no words here is told by its place alone, so once it is
+     *  moved in another tab, the words he gave it there and the answers to them never show here. */
+    const ctx = startLayer();
+    const id = ctx.layer.draw({ cardId: "c1", area: AREA.first, kind: "note" });
+    ctx.layer.receive({ type: "saved", rev: ctx.host.last("notes").rev });
+    ctx.layer.receive({ type: "replies", notes: [replyTo(id, [msg("human", "from the other tab", 3600), msg("compass", "an answer", 3601)],
+      { anchor: { card_id: "c3", quote: "elsewhere" } })] });
+    ctx.layer.say(id, "from here");
+    assert.deepEqual(savedNote(ctx, id).messages.map((m) => m.text).sort(), ["an answer", "from here", "from the other tab"]);
+  });
+
+  it("takes nothing of another note on a mark that was stored bare and whose words are not confirmed", () => {
+    /** Adversarial where: the words are stored and their answer was lost, the file no longer names the
+     *  page, and the other page's note is told under the id this page gave its own. */
+    const ctx = startLayer();
+    const id = ctx.layer.draw({ cardId: "c1", area: AREA.first, kind: "note" });
+    ctx.layer.receive({ type: "saved", rev: ctx.host.last("notes").rev });
+    ctx.layer.say(id, "my words");
+    ctx.layer.receive({ type: "replies", notes: [replyTo(id, [msg("human", "their words", 3600)], { anchor: { card_id: "c3", quote: "" } })] });
+    ctx.layer.say(id, "more");
+    assert.deepEqual(savedNote(ctx, id).messages.map((m) => m.text), ["my words", "more"]);
+  });
+
   it("does not take a move proposed for another page's note under the id of its own", () => {
     /** Adversarial where: the note told first is left out as another page's, and the move proposed for
      *  it comes in a message that names only the id. */
@@ -5061,6 +5097,24 @@ const lastAnswer = (ctx, id) => {
 };
 
 describe("layer: answers on questions and guesses", () => {
+  it("says Saved of a note or an answer only when that one is stored", () => {
+    /** Adversarial where: the notes and the answers count their saves together, so an answer stored
+     *  after a refused save of notes shows the notes as saved, or notes an answer that was refused. */
+    const ctx = startAnswerLayer();
+    const id = ctx.layer.draw({ cardId: "c1", area: AREA.first, kind: "note" });
+    const drawn = ctx.host.last("notes").rev;
+    typeInto(ctx, "q1", "an answer");
+    const said = ctx.host.of("widget").pop().rev;
+    const states = () => [threadOf(ctx, id), answerSet(ctx, "q1")].map((e) => e.getAttribute("data-save"));
+    assert.deepEqual(states(), ["unsaved", "unsaved"]);
+    ctx.layer.receive({ type: "saved", rev: said });
+    assert.deepEqual(states(), ["unsaved", "saved"]);
+    typeInto(ctx, "q1", "another");
+    ctx.layer.say(id, "words");
+    ctx.layer.receive({ type: "saved", rev: ctx.host.last("notes").rev });
+    assert.deepEqual(states(), ["saved", "unsaved"], `${drawn}`);
+  });
+
   it("posts the whole answer as the reader types and as the reader chooses, keeping the other half", () => {
     /** Adversarial where: typing posts only the text and loses the chosen word, choosing posts only
      *  the word and loses the typed text, a text with a line break or a quote is changed on the way,

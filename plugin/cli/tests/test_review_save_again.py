@@ -1,0 +1,267 @@
+"""What the review bar does with a save of a page that the service did not store.
+
+The bar (`web.RELAY_SCRIPT`) posts what a page writes. A post that was not stored is
+posted again after growing waits until it is stored or the page writes the same thing
+again; a page whose file changed loads again once nothing it wrote waits; and words the
+service goes on refusing are told in the page. The script runs under Node with the script
+of a served page (`tests/page_in_bar.py`), first on answers the test gives, then on those
+of a running service.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import reviewlib  # noqa: E402
+import reviewserve  # noqa: E402
+from review_surfaces import web  # noqa: E402
+from tests.page_in_bar import PAGE_IN_BAR  # noqa: E402
+from tests.test_review_notes import make_message, make_note  # noqa: E402
+from tests.test_review_serve import PAGE_INDEX, ServeProject  # noqa: E402
+
+NODE = shutil.which("node")
+NOT_SAVED = "Your notes are not saved yet. Compass keeps trying. Leave this tab open."
+ANSWER_NOT_SAVED = "Your answer is not saved yet. Compass keeps trying. Leave this tab open."
+NO_SERVICE = "not saved: run compass review --serve"
+
+HARNESS = PAGE_IN_BAR + r"""
+let refused = {};
+const posted = [];
+const page = pageInBar({ host: process.env.HOST_SCRIPT, relay: process.env.RELAY_SCRIPT, state: { page: "" },
+  fetch: (url, init) => {
+    const message = JSON.parse(init.body);
+    posted.push(message);
+    const status = message.type in refused ? refused[message.type] : 200;
+    if (status === "cut") return Promise.resolve({ status: 200, ok: true, json: () => Promise.reject(new SyntaxError("cut off")) });
+    if (status === 0) return Promise.reject(new TypeError("Failed to fetch"));
+    const answer = status === 200 ? { type: "saved", rev: "rev" in message ? message.rev : null } : { error: "refused" };
+    return Promise.resolve({ status, ok: status === 200, json: () => Promise.resolve(answer) });
+  } });
+(async () => {
+  await settle();
+  const seen = [];
+  for (const step of JSON.parse(process.env.STEPS)) {
+    const from = posted.length;
+    if (step.refuse) refused = step.refuse;
+    if (step.post) page.layer.post(step.post);
+    if (step.stream) page.sources[0].onmessage({ data: JSON.stringify(step.stream) });
+    if (step.drop) page.sources[0].onerror();
+    if (step.back) page.sources[0].onopen();
+    if (step.leave) page.leave();
+    if (step.wait) for (const timer of page.barTimers.splice(0)) timer.fn();
+    await settle();
+    seen.push({ posted: posted.slice(from), box: page.box(), waits: page.barTimers.map((t) => t.ms),
+      reloads: page.toBar.filter((m) => m.type === "compass-reload").length,
+      saved: page.delivered.filter((m) => m.type === "saved").map((m) => m.rev) });
+  }
+  console.log(JSON.stringify(seen));
+})();
+"""
+
+
+def scripts(**more):
+    return dict(os.environ, HOST_SCRIPT=reviewserve.HOST_SCRIPT, RELAY_SCRIPT=web.RELAY_SCRIPT, **more)
+
+
+def run_steps(*steps):
+    done = subprocess.run([NODE, "-e", HARNESS], env=scripts(STEPS=json.dumps(steps)), capture_output=True, text=True,
+                          encoding="utf-8", timeout=60)
+    if done.returncode != 0:
+        raise AssertionError(done.stderr)
+    return json.loads(done.stdout)
+
+
+def notes(rev):
+    return {"post": {"type": "notes", "rev": rev, "notes": []}}
+
+
+def answer(key, text, kind="answer"):
+    if kind == "widget":
+        return {"post": {"type": "widget", "record": {"type": "text", "id": key, "text": text}}}
+    return {"post": {"type": "answer", "id": key, "text": text, "choice": None}}
+
+
+DRAFT = {"post": {"type": "draft", "note": "n1", "text": "half typed"}}
+CHANGED = {"stream": {"type": "page-changed"}}
+WAIT = {"wait": True}
+
+
+def refuse(step, **statuses):
+    return {**step, "refuse": statuses}
+
+
+@unittest.skipUnless(NODE, "node is needed to run the bar's script")
+class SaveAgain(unittest.TestCase):
+    def test_a_changed_page_loads_again_once_its_failed_notes_are_stored(self):
+        """Adversarial where: the save failed, a draft after it is saved and the page
+        changed: nothing posts the notes again, so the page stays old for good."""
+        for status in (0, 409, 503):
+            with self.subTest(status):
+                failed, draft, changed, again = run_steps(refuse(notes(1), notes=status), DRAFT, CHANGED, refuse(WAIT))
+                self.assertEqual([failed["reloads"], draft["reloads"], changed["reloads"]], [0, 0, 0])
+                self.assertEqual([m["rev"] for m in again["posted"]], [1])
+                self.assertEqual((again["reloads"], again["saved"], again["box"], again["waits"]), (1, [1], None, []))
+
+    def test_notes_that_stay_refused_are_tried_after_growing_waits_and_the_page_says_so(self):
+        """Adversarial where: the box goes away with the next thing that is saved, the
+        wait grows without end, or the bar posts as fast as it is refused."""
+        steps = run_steps(refuse(notes(1), notes=409), CHANGED, *[WAIT] * 7, DRAFT, refuse(WAIT))
+        self.assertEqual([s["waits"] for s in steps[:-1]],
+                         [[1000], [1000], [2000], [4000], [8000], [16000], [30000], [30000], [30000], [30000]])
+        self.assertEqual([s["box"] for s in steps], [None, None, *[NOT_SAVED] * 8, None])
+        self.assertEqual([s["reloads"] for s in steps], [0] * 10 + [1])
+
+    def test_a_service_that_does_not_answer_is_named_until_it_answers_and_refuses(self):
+        steps = run_steps(refuse(notes(1), notes=0), WAIT, refuse(WAIT, notes=503), refuse(WAIT, notes=0), refuse(WAIT))
+        self.assertEqual([s["box"] for s in steps], [NO_SERVICE, NO_SERVICE, NOT_SAVED, NO_SERVICE, None])
+
+    def test_a_stored_save_whose_answer_was_cut_off_is_made_again(self):
+        """Adversarial where: the page never hears that the save was stored and says
+        Saving for good, or loads again before it knows."""
+        cut, changed, again = run_steps({**notes(1), "refuse": {"notes": "cut"}}, CHANGED, refuse(WAIT))
+        self.assertEqual((cut["saved"], changed["reloads"]), ([], 0))
+        self.assertEqual((again["saved"], again["reloads"]), ([1], 1))
+
+    def test_older_notes_are_not_posted_again_after_newer_ones(self):
+        """Adversarial where: the save that failed is stored over the one after it."""
+        for refused in ({}, {"notes": 503}):
+            with self.subTest(refused):
+                _, _, again = run_steps(refuse(notes(1), notes=503), refuse(notes(2), **refused), refuse(WAIT))
+                self.assertEqual([m["rev"] for m in again["posted"]], [2] if refused else [])
+
+    def test_each_answer_is_kept_until_it_is_stored_or_given_again(self):
+        """Adversarial where: another answer that is saved says that this one is too, or
+        an old answer is stored over the new one, as an answer or as a widget."""
+        for kind in ("answer", "widget"):
+            with self.subTest(kind):
+                steps = run_steps(refuse(answer("q1", "one", kind), **{kind: 503}), refuse(answer("q2", "two")), CHANGED,
+                                  WAIT)
+                self.assertEqual([s["reloads"] for s in steps], [0, 0, 0, 1])
+                self.assertEqual(len(steps[-1]["posted"]), 1)
+                steps = run_steps(refuse(answer("q1", "one"), answer=503), refuse(answer("q1", "new", kind)), CHANGED, WAIT)
+                self.assertEqual(([s["reloads"] for s in steps], steps[-1]["posted"]), ([0, 0, 1, 1], []))
+        *_, last = run_steps(refuse(answer("q1", "one"), answer=409), WAIT)
+        self.assertEqual(last["box"], ANSWER_NOT_SAVED)
+
+    def test_a_failed_draft_is_saved_again_unless_its_note_was_typed_in_since(self):
+        failed, changed, again = run_steps(refuse(DRAFT, draft=503), CHANGED, refuse(WAIT))
+        self.assertEqual((failed["reloads"], changed["reloads"], len(again["posted"]), again["reloads"]), (0, 0, 1, 1))
+        *_, again = run_steps(refuse(DRAFT, draft=503), refuse({"post": {**DRAFT["post"], "text": ""}}), WAIT)
+        self.assertEqual(again["posted"], [], "the text was said, and is not half typed again")
+        *_, again = run_steps(refuse(DRAFT, draft=503), refuse(notes(1)), WAIT)
+        self.assertEqual([m["text"] for m in again["posted"]], ["half typed"])
+
+    def test_a_send_is_not_pressed_again_by_itself_and_a_closed_review_is_not_asked_again(self):
+        """Adversarial where: the send the page told as failed goes out later, beside
+        the one the human pressed again."""
+        send = {"post": {"type": "send", "n": 1, "notes": []}}
+        self.assertEqual(run_steps(refuse(send, send=503))[0]["waits"], [])
+        self.assertEqual(run_steps(refuse(notes(1), notes=410))[0]["waits"], [])
+
+    def test_a_service_that_is_back_is_given_the_notes_at_once(self):
+        steps = run_steps(refuse(notes(1), notes=0), WAIT, WAIT, {"drop": True}, refuse({"back": True}), WAIT)
+        self.assertEqual([m["rev"] for m in steps[4]["posted"]], [1])
+        self.assertEqual((steps[4]["waits"], steps[4]["box"], steps[5]["posted"]), ([], None, []))
+
+    def test_a_page_that_is_gone_posts_nothing_more(self):
+        """Adversarial where: the answer to a page that was left says to the next page
+        in the frame that its own notes are saved."""
+        *_, gone, later = run_steps(refuse(notes(1), notes=503), {"leave": True}, refuse(WAIT))
+        self.assertEqual((later["posted"], later["saved"]), ([], []))
+
+
+HTTP_HARNESS = PAGE_IN_BAR + r"""
+const fs = require("fs");
+const { BASE, ADDRESS, STATE, NOTES_FILE, PAGE_FILE, NOTE } = process.env;
+const real = (url) => BASE + url.replace("/r/abc/1/" + "a".repeat(64), ADDRESS);
+const answers = [];
+class Stream {
+  constructor(url) {
+    this.stop = new AbortController();
+    this.read(url).catch(() => {});
+  }
+  async read(url) {
+    const response = await fetch(real(url), { signal: this.stop.signal });
+    this.onopen();
+    let text = "";
+    for await (const part of response.body) {
+      text += Buffer.from(part).toString("utf8");
+      const events = text.split("\n\n");
+      text = events.pop();
+      for (const event of events) {
+        const data = event.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5)).join("\n");
+        if (data) this.onmessage({ data });
+      }
+    }
+  }
+  close() { this.stop.abort(); }
+}
+const page = pageInBar({ host: process.env.HOST_SCRIPT, relay: process.env.RELAY_SCRIPT, state: JSON.parse(STATE),
+  barClock: true, EventSource: Stream,
+  fetch: async (url, init) => {
+    const response = await fetch(real(url), { ...init, headers: { ...init.headers, Origin: BASE } });
+    answers.push([JSON.parse(init.body).type, response.status]);
+    return response;
+  } });
+const until = async (what, isTrue) => {
+  for (let i = 0; i < 1500; i++) {
+    if (isTrue()) return;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  throw new Error("not seen: " + what + " " + JSON.stringify({ answers, box: page.box(), told: page.delivered }));
+};
+const count = (type, ok) => answers.filter(([t, s]) => t === type && (s === 200) === ok).length;
+const reloads = () => page.toBar.filter((m) => m.type === "compass-reload").length;
+(async () => {
+  await until("the stream", () => page.delivered.length > 0);
+  const whole = fs.readFileSync(NOTES_FILE, "utf8");
+  fs.writeFileSync(NOTES_FILE, "{torn");
+  page.layer.post({ type: "notes", rev: 1, notes: [JSON.parse(NOTE)] });
+  await until("a refused save", () => count("notes", false) === 1);
+  fs.writeFileSync(NOTES_FILE, whole);
+  page.layer.post({ type: "draft", note: "n0", text: "half typed" });
+  await until("the saved draft", () => count("draft", true) === 1);
+  const held = fs.readFileSync(NOTES_FILE, "utf8");
+  fs.writeFileSync(NOTES_FILE, "{torn");
+  fs.appendFileSync(PAGE_FILE, "<!-- changed -->");
+  await until("the change", () => page.delivered.some((m) => m.type === "page" && m.state === "stale"));
+  await until("the words that say the notes are not saved", () => page.box() !== null);
+  const refused = { box: page.box(), reloads: reloads() };
+  fs.writeFileSync(NOTES_FILE, held);
+  await until("the reload", () => reloads() === 1);
+  console.log(JSON.stringify({ refused, box: page.box(), statuses: answers }));
+  process.exit(0);
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+
+
+@unittest.skipUnless(NODE, "node is needed to run the bar's script")
+class SaveAgainOverHttp(ServeProject):
+    def test_notes_the_service_refused_are_stored_and_then_the_changed_page_loads_again(self):
+        """Adversarial where: the page asks to load again before the service holds the
+        words, or never does."""
+        service = self.serve(own=True)
+        state = self.page_state(self.get_page(service)[2])
+        note = make_note("n1", quote="mine", messages=[make_message("human", "my words", 2)])
+        self.write_notes(self.rid, [make_note("n0")], index=PAGE_INDEX, file="specs/SPEC-001-x.html")
+        request = reviewlib.read_json(self.request_path(self.rid))
+        page_file = reviewlib.locate(service.vault, request)[1][PAGE_INDEX][1]
+        done = subprocess.run([NODE, "-e", HTTP_HARNESS], capture_output=True, text=True, encoding="utf-8", timeout=120,
+                              env=scripts(BASE=f"http://127.0.0.1:{service.port}", ADDRESS=self.path(), STATE=json.dumps(state),
+                                          NOTES_FILE=str(reviewlib.notes_path(self.request_path(self.rid), PAGE_INDEX)),
+                                          PAGE_FILE=str(page_file), NOTE=json.dumps(note)))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        out = json.loads(done.stdout)
+        self.assertEqual((out["refused"], out["box"]), ({"box": NOT_SAVED, "reloads": 0}, None))
+        body = self.notes_body()
+        self.assertEqual([[m["text"] for m in n["messages"]] for n in body["notes"] if n["anchor"]["quote"] == "mine"],
+                         [["my words"]])
+        self.assertEqual(body["drafts"], {"n0": "half typed"})
+
+
+if __name__ == "__main__":
+    unittest.main()

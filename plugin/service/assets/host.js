@@ -10,19 +10,22 @@
   var toured = false;
   var notice = null;
   function showNotice(show, words) {
-    if (show && !notice) {
+    var text = words || "not saved: run compass review --serve";
+    if (show && notice) notice.textContent = text;
+    else if (show) {
       notice = document.createElement("div");
       notice.setAttribute("role", "alert");
-      notice.textContent = words || "not saved: run compass review --serve";
+      notice.textContent = text;
       notice.style.cssText = "position:fixed;left:50%;top:8px;transform:translateX(-50%);z-index:2147483647;" +
         "padding:6px 12px;border-radius:6px;background:#3a1d1d;color:#f3d6d6;font:13px system-ui,sans-serif";
       document.body.appendChild(notice);
-    } else if (!show && notice) {
+    } else if (notice) {
       notice.remove();
       notice = null;
     }
   }
   function deliver(message) {
+    if (message.type === "saved" && typeof message.rev === "number") confirmCopies(message.rev);
     for (var i = 0; i < listeners.length; i++) listeners[i](message);
   }
   var state = {};
@@ -33,16 +36,55 @@
   }
   var served = typeof state.page === "string" && /^[0-9a-f]{64}$/.test(state.page) ? state.page : "";
   // The name of this load of the page, which each message carries. A message about notes says which
-  // ids the page was loaded with, and one that names notes takes along their copies as last posted,
-  // so the service knows a note the page made though no save of it arrived.
+  // ids the page was loaded with. A save of notes says what the person changed (`nameChanges`), and a
+  // message that names notes takes along their copies as last posted, so the service knows a note the
+  // page made though no save of it arrived.
   var view = typeof state.view === "string" ? state.view : "";
   var loaded = ((state.saved && state.saved.notes) || []).map(function (note) { return note && note.id; });
   var posted = [];
+  // The copies of each note that may be the one stored: first the last one known to be, null while
+  // none is, then those posted since. `NOT_HIS` holds the fields that say nothing of what the person
+  // changed: the messages are merged one by one, and Compass alone proposes a move.
+  var NOT_HIS = ["id", "messages", "removed", "proposal"];
+  var copies = {};
+  ((state.saved && state.saved.notes) || []).forEach(function (note) {
+    if (note && note.id) copies[note.id] = [{ rev: null, note: note }];
+  });
+  // The value of a field as the person sees it. The page works out `slide_id` and `spot` at each save.
+  function valueOf(note, field) {
+    var value = note[field];
+    if (field === "anchor" && value) value = Object.assign({}, value, { slide_id: undefined, spot: undefined });
+    return JSON.stringify(value || null);
+  }
+  // For each posted note that is known to be stored, the names of the fields the person changed since:
+  // those that differ from any copy that may be the one stored.
+  function nameChanges(notes, rev) {
+    var changed = {};
+    notes.forEach(function (note) {
+      var held = copies[note.id] = copies[note.id] || [null];
+      if (held[0]) {
+        changed[note.id] = Object.keys(note).filter(function (field) {
+          return NOT_HIS.indexOf(field) < 0 && held.some(function (copy) {
+            return valueOf(copy.note, field) !== valueOf(note, field);
+          });
+        });
+      }
+      held.push({ rev: rev, note: JSON.parse(JSON.stringify(note)) });
+    });
+    return changed;
+  }
+  function confirmCopies(rev) {
+    Object.keys(copies).forEach(function (id) {
+      var at = copies[id].map(function (copy) { return copy && copy.rev; }).lastIndexOf(rev);
+      if (at > 0) copies[id] = copies[id].slice(at);
+    });
+  }
   function nameNotes(message) {
     if (message.type === "notes") posted = message.notes || [];
     var ids = message.type === "send" ? message.notes || []
       : message.type === "draft" || message.type === "move-accepted" ? [message.note] : null;
-    if (!ids) return message.type === "notes" ? { view: view, loaded: loaded } : { view: view };
+    if (message.type === "notes") return { view: view, loaded: loaded, changed: nameChanges(posted, message.rev) };
+    if (!ids) return { view: view };
     return { view: view, loaded: loaded, of: posted.filter(function (note) { return ids.indexOf(note.id) >= 0; }) };
   }
   var channel = typeof state.channel === "string" ? state.channel : "";
@@ -126,7 +168,7 @@
     else if (data.type === "compass-question-go") deliver({ type: "question-go", id: data.id });
     else if (data.type === "compass-hello") announce();
     else if (data.type === "compass-relay") relayBegan();
-    else if (data.type === "compass-notice") showNotice(data.show === true);
+    else if (data.type === "compass-notice") showNotice(data.show === true, typeof data.words === "string" ? data.words : "");
     else if (data.type === "compass-reload-now") {
       deliver({ type: "page", state: "reloading" });
       reloadPage();

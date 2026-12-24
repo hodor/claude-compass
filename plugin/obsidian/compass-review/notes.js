@@ -1093,9 +1093,9 @@
       place: null,
       view: null,
       suppressClick: false,
-      // Whether the page was loaded with the note, and the rev of the first save that held it.
+      // Whether the page was loaded with the note, and whether a save that held it is known to be stored.
       loaded: false,
-      savedAt: null,
+      stored: false,
     };
     adoptConfidenceWords(note);
     const stamp = parseStamp(note.confidenceAt);
@@ -1114,7 +1114,9 @@
 
     const notes = [];
     let rev = 0;
-    let savedRev = 0;
+    // The rev of the last save of notes, and that of the newest one known to be stored.
+    let notesRev = 0;
+    let storedRev = 0;
     let slide = nonEmptyString(options.slide) ? options.slide : null;
     let marksHidden = false;
     let mode = null;
@@ -1675,23 +1677,36 @@
       return out;
     }
 
+    const humanKeys = (list) => list.filter((m) => m && m.author === "human").map(messageKey);
+    // The saves of notes the host did not confirm yet: rev -> the ids of the notes it held.
+    const unheard = new Map();
+
+    function confirmSave(saved) {
+      const held = unheard.get(saved);
+      if (!held) return;
+      storedRev = Math.max(storedRev, saved);
+      for (const n of notes) if (held.has(n.id)) n.stored = true;
+      for (const earlier of [...unheard.keys()]) if (earlier <= saved) unheard.delete(earlier);
+    }
+
     function commit() {
       rev += 1;
-      for (const n of notes) if (n.savedAt === null) n.savedAt = rev;
+      notesRev = rev;
+      unheard.set(rev, new Set(notes.map((n) => n.id)));
       hintEl.hidden = true;
       post({ type: "notes", rev, notes: notes.map(serialize) });
       updateSaveState();
     }
 
     function updateSaveState() {
-      const isSaved = savedRev >= rev;
+      const isSaved = storedRev >= notesRev;
       for (const n of live()) {
         n.view.thread.setAttribute("data-save", isSaved ? "saved" : "unsaved");
         n.view.save.textContent = isSaved ? "Saved" : "Saving";
       }
       for (const view of answerViews.values()) {
         if (view.rev === 0 && !view.stored) continue;
-        const done = view.rev === 0 || savedRev >= view.rev;
+        const done = view.rev === 0 || view.storedRev === view.rev;
         view.set.setAttribute("data-save", done ? "saved" : "unsaved");
         view.state.textContent = done ? "Saved" : "Saving";
       }
@@ -3251,19 +3266,16 @@
     const heard = new Map();
 
     // Whether the file's note `entry` is another page's, stored under the id this page gave its note
-    // `n`. A note the page was loaded with is the file's. The human's words in the entry, those deleted
-    // since included, are otherwise none of the words said here; on a mark with no words here, a save
-    // of it was not confirmed or the entry marks another place.
+    // `n`. A note the page was loaded with is the file's, and so is one that holds words said here, those
+    // deleted since included. Of the others, only a mark that is known to be stored and has no words here
+    // is this one: words said here would be in the file, and a note not known to be stored is not. An
+    // entry with no place and no words of the human names a note without describing it.
     function isAnothers(n, entry) {
       if (n.loaded || !Array.isArray(entry.messages)) return false;
-      const human = (list) => list.filter((m) => m && m.author === "human").map(messageKey);
-      const words = human(entry.messages.map(cleanMessage).concat(cleanRemoved(entry.removed)));
-      const own = human(n.messages.concat(n.removed));
-      if (words.length === 0) return false;
-      if (own.length > 0) return !own.some((key) => words.includes(key));
-      const place = isObject(entry.anchor) ? entry.anchor : n.anchor;
-      return n.savedAt === null || n.savedAt > savedRev ||
-        place.card_id !== n.anchor.card_id || place.quote !== n.anchor.quote;
+      const words = humanKeys(entry.messages.map(cleanMessage).concat(cleanRemoved(entry.removed)));
+      if (words.length === 0 && !isObject(entry.anchor)) return false;
+      const own = humanKeys(n.messages.concat(n.removed));
+      return !own.some((key) => words.includes(key)) && (own.length > 0 || !n.stored);
     }
 
     function mergeReplies(entry) {
@@ -3347,7 +3359,8 @@
         }
       } else if (message.type === "saved") {
         if (Number.isInteger(message.rev) && message.rev >= 0 && message.rev <= rev) {
-          savedRev = Math.max(savedRev, message.rev);
+          confirmSave(message.rev);
+          for (const view of answerViews.values()) if (view.rev === message.rev) view.storedRev = message.rev;
           updateSaveState();
         }
       } else if (message.type === "replies") {

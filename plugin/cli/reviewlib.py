@@ -187,7 +187,7 @@ handed on after it closes, by the next waiter.
   name of a page load to `{page id: file id}` for each note made on it, and ""
   to that of the notes stored under another id for the pages that give no name.
   It is written with the notes and holds the `PAGES_KEPT` pages that gained an
-  id last.
+  id last, and every other one with a note that holds no message.
   Every write is whole: a temporary file, then a rename. A file that is not
   yet whole JSON reads as absent. Writers of one file take turns through
   `<id>.notes.<i>.json.lock`. Messages merge as a union keyed by author and
@@ -3035,19 +3035,19 @@ def _find_stored(note, held, used, rules):
                  if file_id not in used and is_same(have, note)), None)
 
 
-def _keeps_id(note, held, given, loaded):
+def _keeps_id(note, held, given, loaded, made):
     """Whether a page's note with no id of its own in the file is stored under
     the id the page gave it: the id is not in `given`, those of the page's other
     notes, and `held` has no note there, or this one. With `loaded` a note there
     is this one when the page was loaded with it or its first message is the
     same. Without, one that is this one by its card and quote alone gives way to
-    one with this note's words."""
+    one with this note's words, and is not of `made`, the notes of other pages."""
     have = held.get(note["id"])
     if note["id"] in given or have is None:
         return note["id"] not in given
     if loaded is not None:
         return note["id"] in loaded or _share_words(have, note)
-    return _share_words(have, note) or (_same_note(have, note)
+    return _share_words(have, note) or (note["id"] not in made and _same_note(have, note)
                                         and _find_stored(note, held, given, (_share_words,)) is None)
 
 
@@ -3067,12 +3067,24 @@ def page_ids(body, view):
 
 def _keep_page_ids(body, view, ids):
     """Hold `ids` as the `page_ids` of `view` when they changed. The page that
-    gained an id last is the last of the `PAGES_KEPT` pages held."""
+    gained an id last is the last one held. Of the pages before the last
+    `PAGES_KEPT`, those with a note that holds no message stay: nothing else tells
+    whose such a note is."""
     if ids == page_ids(body, view):
         return
     held = body.get("page_ids")
-    pages = [(k, v) for k, v in held.items() if k != view] if isinstance(held, dict) else []
-    body["page_ids"] = dict([*pages, (view, ids)][-PAGES_KEPT:])
+    pages = [*((k, v) for k, v in (held.items() if isinstance(held, dict) else ()) if k != view), (view, ids)]
+    bare = {n["id"] for n in body["notes"] if isinstance(n, dict) and isinstance(n.get("id"), str)
+            and n.get("deleted") is not True and _first_keys(n, n)[0] is None}
+    body["page_ids"] = {k: v for at, (k, v) in enumerate(pages) if at >= len(pages) - PAGES_KEPT
+                        or not bare.isdisjoint(page_ids({"page_ids": {k: v}}, k).values())}
+
+
+def _made_elsewhere(body, view):
+    """The ids of the notes that were made on a page with a name other than `view`."""
+    held = body.get("page_ids")
+    return {file_id for name in (held if isinstance(held, dict) else ()) if name not in ("", view)
+            for file_id in page_ids(body, name).values()}
 
 
 def _name_note(body, view, note_id, sent=(), loaded=None):
@@ -3084,7 +3096,7 @@ def _name_note(body, view, note_id, sent=(), loaded=None):
     mine = [n for n in sent if isinstance(n, dict) and n.get("id") == note_id]
     if note_id in ids or note_id in (loaded or ()) or not mine:
         return ids.get(note_id, note_id)
-    claimed, _ = _claim_note_ids(ids, mine[:1], {}, body["notes"], loaded)
+    claimed, _ = _claim_note_ids(ids, mine[:1], {}, body["notes"], loaded, _made_elsewhere(body, view))
     if _note_in(body, claimed[0]["id"]) is None:
         body["notes"] = [*body["notes"], claimed[0]]
     _keep_page_ids(body, view, ids)
@@ -3097,7 +3109,7 @@ def _is_contradicted(have, note):
     return None not in (first, other) and first != other
 
 
-def _claim_note_ids(id_map, notes, bases, file_notes, loaded=None):
+def _claim_note_ids(id_map, notes, bases, file_notes, loaded=None, made=frozenset()):
     """`(notes under the file's ids, {file id: base})`. A page note that does not
     keep its id (`_keeps_id`; two pages number their notes alike) gets the id the
     file holds it under (`_find_stored`), else a fresh one, recorded in `id_map`.
@@ -3105,20 +3117,23 @@ def _claim_note_ids(id_map, notes, bases, file_notes, loaded=None):
     `loaded` holds the ids of the notes the page was loaded with. Such a page is
     known by them and by `id_map`, which gains every note made on it: any other
     note is not in the file, unless one there has its first message. With no
-    `loaded`, a note is told by its words and its place, and `id_map` gains the
-    notes stored under another id."""
+    `loaded`, a note is told by its words and its place, one of `made`, the notes
+    made on other pages, by its words alone, and `id_map` gains the notes stored
+    under another id."""
     held = {n["id"]: n for n in file_notes if isinstance(n, dict) and isinstance(n.get("id"), str)}
     taken = set(held) | set(id_map.values()) | {n["id"] for n in notes}
     given = set(id_map.values())
-    kept = {n["id"] for n in notes if n["id"] not in id_map and _keeps_id(n, held, given, loaded)}
-    rules = (_share_words, _is_same_empty_mark) if loaded is None else (_share_words,)
+    kept = {n["id"] for n in notes if n["id"] not in id_map and _keeps_id(n, held, given, loaded, made)}
     used = given | kept
     claimed, claimed_bases = [], {}
     for note in notes:
         frame_id = note["id"]
         file_id = id_map.get(frame_id, frame_id)
         if frame_id not in id_map and frame_id not in kept:
-            file_id = _find_stored(note, held, used, rules) or _fresh_note_id(taken)
+            file_id = _find_stored(note, held, used, (_share_words,))
+            if file_id is None and loaded is None:
+                file_id = _find_stored(note, held, used | made, (_is_same_empty_mark,))
+            file_id = file_id or _fresh_note_id(taken)
             taken.add(file_id)
             used.add(file_id)
             id_map[frame_id] = file_id
@@ -3129,11 +3144,27 @@ def _claim_note_ids(id_map, notes, bases, file_notes, loaded=None):
     return claimed, claimed_bases
 
 
-def _merge_notes(file_notes, page_notes, bases):
+# What a page works out for the anchor of a note each time it saves it.
+_WORKED_OUT = ("slide_id", "spot")
+
+
+def _is_same_value(key, one, other):
+    """Whether two values of the field `key` of a note are one to the person: an
+    anchor is, whatever the page worked out for it."""
+    if key == "anchor" and isinstance(one, dict) and isinstance(other, dict):
+        one, other = ({k: v for k, v in anchor.items() if k not in _WORKED_OUT} for anchor in (one, other))
+    return one == other
+
+
+def _merge_notes(file_notes, page_notes, bases, changed_by=None):
     """The file's notes with the page's applied. A note keeps every field the
-    file holds, takes the page's value for each field that differs from its base
-    (every field when it has no base), keeps the messages of both less those
-    either side's `removed` names and, once deleted, stays deleted."""
+    file holds, takes the page's value for each field the person changed on the
+    page, keeps the messages of both less those either side's `removed` names
+    and, once deleted, stays deleted. A field was changed when `changed_by`,
+    `{file id: field names}`, names it or does not hold the note, and its value
+    is not that of the note's base, when there is one. An anchor that was not
+    changed is taken too when the file's marks the same place, for what the page
+    worked out."""
     merged = list(file_notes)
     at = {n["id"]: i for i, n in enumerate(merged) if isinstance(n, dict) and isinstance(n.get("id"), str)}
     for note in page_notes:
@@ -3143,7 +3174,11 @@ def _merge_notes(file_notes, page_notes, bases):
             continue
         have = merged[at[note["id"]]]
         base = bases.get(note["id"])
-        changed = {k: v for k, v in note.items() if not base or k not in base or base[k] != v}
+        named = (changed_by or {}).get(note["id"], note)
+        changed = {k: v for k, v in note.items() if k in named
+                   and (not base or k not in base or not _is_same_value(k, base[k], v))}
+        if "anchor" in note and "anchor" in have and _is_same_value("anchor", have["anchor"], note["anchor"]):
+            changed["anchor"] = note["anchor"]
         removed = _removed_of(have, note)
         one = {
             **have, **changed,
@@ -3187,14 +3222,16 @@ def _write_page(request_path, index, change):
         return _read_whole(path)
 
 
-def save_page_notes(request_path, index, notes, bases, id_map, view=None, loaded=None):
+def save_page_notes(request_path, index, notes, bases, id_map, view=None, loaded=None, changed=None):
     """Merge the notes a page sends into the notes file. `bases` maps a page
     note id to the copy of that note the page last sent; `id_map` maps a page
     note id to the file's id for it and gains an entry when a note is renamed.
     With `view`, the name of the page load, the file holds that map (`page_ids`)
     and it is read and written with the notes; `loaded` is that of
     `_claim_note_ids`. The pages that give no name share one map, so an id in it
-    counts for a note only while the words of the two agree."""
+    counts for a note only while the words of the two agree. `changed` maps a
+    page note id to the names of the fields the person changed on the page; a
+    note it does not hold is new to the file."""
     _require(isinstance(notes, list), "notes is a list")
     _require(isinstance(bases, dict) and all(b is None or isinstance(b, dict) for b in bases.values()),
              "bases maps a note id to the note last sent")
@@ -3211,8 +3248,9 @@ def save_page_notes(request_path, index, notes, bases, id_map, view=None, loaded
                 have = _note_in(body, renamed.get(note["id"]))
                 if have is not None and _is_contradicted(have, note):
                     del renamed[note["id"]]
-        claimed, claimed_bases = _claim_note_ids(renamed, sent, bases, body["notes"], loaded)
-        body["notes"] = _merge_notes(body["notes"], claimed, claimed_bases)
+        claimed, claimed_bases = _claim_note_ids(renamed, sent, bases, body["notes"], loaded, _made_elsewhere(body, view))
+        named = {ours["id"]: changed[note["id"]] for note, ours in zip(sent, claimed) if note["id"] in (changed or {})}
+        body["notes"] = _merge_notes(body["notes"], claimed, claimed_bases, named)
         if view is not None:
             _keep_page_ids(body, view, renamed)
 

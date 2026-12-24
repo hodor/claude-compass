@@ -3507,6 +3507,311 @@
       "id_map_after": {
         "n1": "n1"
       }
+    },
+    {
+      "name": "a spot the page worked out again moves no note back",
+      "why": "A window of another size gives the mark another spot; the note was moved elsewhere since.",
+      "id_map": {},
+      "frame_base": {
+        "n1": {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-a",
+            "card": "Findings",
+            "quote": "a",
+            "slide_id": "s",
+            "spot": {
+              "x": 0.1,
+              "y": 0.5
+            }
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "a"
+            }
+          ]
+        }
+      },
+      "file_before": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-b",
+            "card": "Findings",
+            "quote": "a",
+            "slide_id": "s",
+            "spot": {
+              "x": 0.1,
+              "y": 0.5
+            }
+          },
+          "resolved": true,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "a"
+            }
+          ]
+        }
+      ],
+      "page_notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-a",
+            "card": "Findings",
+            "quote": "a",
+            "slide_id": "s",
+            "spot": {
+              "x": 0.3,
+              "y": 0.5
+            }
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "a"
+            }
+          ]
+        }
+      ],
+      "file_after": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-b",
+            "card": "Findings",
+            "quote": "a",
+            "slide_id": "s",
+            "spot": {
+              "x": 0.1,
+              "y": 0.5
+            }
+          },
+          "resolved": true,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "a"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a spot the page worked out is kept on a note that was not moved",
+      "why": "Compass orders the notes of a slide by it.",
+      "id_map": {},
+      "frame_base": {
+        "n1": {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-a",
+            "card": "Findings",
+            "quote": "a"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "a"
+            }
+          ]
+        }
+      },
+      "file_before": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-a",
+            "card": "Findings",
+            "quote": "a"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "a"
+            }
+          ]
+        }
+      ],
+      "page_notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-a",
+            "card": "Findings",
+            "quote": "a",
+            "slide_id": "s",
+            "spot": {
+              "x": 0.3,
+              "y": 0.5
+            }
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "a"
+            }
+          ]
+        }
+      ],
+      "file_after": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-a",
+            "card": "Findings",
+            "quote": "a",
+            "slide_id": "s",
+            "spot": {
+              "x": 0.3,
+              "y": 0.5
+            }
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "a"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a note the page moved takes its place from the page",
+      "why": "The card is what the person changed.",
+      "id_map": {},
+      "frame_base": {
+        "n1": {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-a",
+            "card": "Findings",
+            "quote": "a",
+            "slide_id": "s",
+            "spot": {
+              "x": 0.1,
+              "y": 0.5
+            }
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "a"
+            }
+          ]
+        }
+      },
+      "file_before": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-b",
+            "card": "Findings",
+            "quote": "a",
+            "slide_id": "s",
+            "spot": {
+              "x": 0.1,
+              "y": 0.5
+            }
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "a"
+            }
+          ]
+        }
+      ],
+      "page_notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-c",
+            "card": "Findings",
+            "quote": "a",
+            "slide_id": "s",
+            "spot": {
+              "x": 0.3,
+              "y": 0.5
+            }
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "a"
+            }
+          ]
+        }
+      ],
+      "file_after": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-c",
+            "card": "Findings",
+            "quote": "a",
+            "slide_id": "s",
+            "spot": {
+              "x": 0.3,
+              "y": 0.5
+            }
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "a"
+            }
+          ]
+        }
+      ]
     }
   ],
   "holds_cases": [

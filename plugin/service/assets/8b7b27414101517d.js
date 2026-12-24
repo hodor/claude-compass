@@ -1094,9 +1094,9 @@
       place: null,
       view: null,
       suppressClick: false,
-      // Whether the page was loaded with the note, and the rev of the first save that held it.
+      // Whether the page was loaded with the note, and whether a save that held it is known to be stored.
       loaded: false,
-      savedAt: null,
+      stored: false,
     };
     adoptConfidenceWords(note);
     const stamp = parseStamp(note.confidenceAt);
@@ -1115,7 +1115,9 @@
 
     const notes = [];
     let rev = 0;
-    let savedRev = 0;
+    // The rev of the last save of notes, and that of the newest one known to be stored.
+    let notesRev = 0;
+    let storedRev = 0;
     let slide = nonEmptyString(options.slide) ? options.slide : null;
     let marksHidden = false;
     let mode = null;
@@ -1676,23 +1678,36 @@
       return out;
     }
 
+    const humanKeys = (list) => list.filter((m) => m && m.author === "human").map(messageKey);
+    // The saves of notes the host did not confirm yet: rev -> the ids of the notes it held.
+    const unheard = new Map();
+
+    function confirmSave(saved) {
+      const held = unheard.get(saved);
+      if (!held) return;
+      storedRev = Math.max(storedRev, saved);
+      for (const n of notes) if (held.has(n.id)) n.stored = true;
+      for (const earlier of [...unheard.keys()]) if (earlier <= saved) unheard.delete(earlier);
+    }
+
     function commit() {
       rev += 1;
-      for (const n of notes) if (n.savedAt === null) n.savedAt = rev;
+      notesRev = rev;
+      unheard.set(rev, new Set(notes.map((n) => n.id)));
       hintEl.hidden = true;
       post({ type: "notes", rev, notes: notes.map(serialize) });
       updateSaveState();
     }
 
     function updateSaveState() {
-      const isSaved = savedRev >= rev;
+      const isSaved = storedRev >= notesRev;
       for (const n of live()) {
         n.view.thread.setAttribute("data-save", isSaved ? "saved" : "unsaved");
         n.view.save.textContent = isSaved ? "Saved" : "Saving";
       }
       for (const view of answerViews.values()) {
         if (view.rev === 0 && !view.stored) continue;
-        const done = view.rev === 0 || savedRev >= view.rev;
+        const done = view.rev === 0 || view.storedRev === view.rev;
         view.set.setAttribute("data-save", done ? "saved" : "unsaved");
         view.state.textContent = done ? "Saved" : "Saving";
       }
@@ -3252,19 +3267,16 @@
     const heard = new Map();
 
     // Whether the file's note `entry` is another page's, stored under the id this page gave its note
-    // `n`. A note the page was loaded with is the file's. The human's words in the entry, those deleted
-    // since included, are otherwise none of the words said here; on a mark with no words here, a save
-    // of it was not confirmed or the entry marks another place.
+    // `n`. A note the page was loaded with is the file's, and so is one that holds words said here, those
+    // deleted since included. Of the others, only a mark that is known to be stored and has no words here
+    // is this one: words said here would be in the file, and a note not known to be stored is not. An
+    // entry with no place and no words of the human names a note without describing it.
     function isAnothers(n, entry) {
       if (n.loaded || !Array.isArray(entry.messages)) return false;
-      const human = (list) => list.filter((m) => m && m.author === "human").map(messageKey);
-      const words = human(entry.messages.map(cleanMessage).concat(cleanRemoved(entry.removed)));
-      const own = human(n.messages.concat(n.removed));
-      if (words.length === 0) return false;
-      if (own.length > 0) return !own.some((key) => words.includes(key));
-      const place = isObject(entry.anchor) ? entry.anchor : n.anchor;
-      return n.savedAt === null || n.savedAt > savedRev ||
-        place.card_id !== n.anchor.card_id || place.quote !== n.anchor.quote;
+      const words = humanKeys(entry.messages.map(cleanMessage).concat(cleanRemoved(entry.removed)));
+      if (words.length === 0 && !isObject(entry.anchor)) return false;
+      const own = humanKeys(n.messages.concat(n.removed));
+      return !own.some((key) => words.includes(key)) && (own.length > 0 || !n.stored);
     }
 
     function mergeReplies(entry) {
@@ -3348,7 +3360,8 @@
         }
       } else if (message.type === "saved") {
         if (Number.isInteger(message.rev) && message.rev >= 0 && message.rev <= rev) {
-          savedRev = Math.max(savedRev, message.rev);
+          confirmSave(message.rev);
+          for (const view of answerViews.values()) if (view.rev === message.rev) view.storedRev = message.rev;
           updateSaveState();
         }
       } else if (message.type === "replies") {
@@ -4230,18 +4243,29 @@
   if (!scope.addEventListener || typeof document === "undefined") return;
   var RELAYED = ["notes", "draft", "send", "tour", "move-accepted", "answer", "widget"];
   var ANSWERED = ["notes", "answer", "widget"];
+  var WRITTEN = { notes: "notes are", answer: "answer is", widget: "answer is" };
+  var FIRST_WAIT = 1000;
+  var LONGEST_WAIT = 30000;
   var links = [];
   function frames() { return Array.prototype.slice.call(document.querySelectorAll(".stage iframe")); }
   function linkOf(frame) {
     for (var k = 0; k < links.length; k++) if (links[k].frame === frame) return links[k];
-    var link = { frame: frame, turn: Promise.resolve(), unsaved: false, notesUnsaved: false, source: null, instance: null, open: false };
+    var link = { frame: frame, turn: Promise.resolve(), away: false, source: null, instance: null, open: false };
+    forget(link);
     links.push(link);
     return link;
   }
   function tell(link, message) {
     if (link.open && link.frame.contentWindow) link.frame.contentWindow.postMessage(message, "*");
   }
-  function notice(link, show) { tell(link, { type: "compass-notice", show: show }); }
+  // The box of the page: the service does not answer (`link.away`), or it answers and refuses again and
+  // again what the person wrote.
+  function notice(link) {
+    var kept = link.failed.filter(function (post) { return post.refused && WRITTEN[post.message.type]; })[0];
+    if (kept) tell(link, { type: "compass-notice", show: true, words: "Your " + WRITTEN[kept.message.type] +
+      " not saved yet. Compass keeps trying. Leave this tab open." });
+    else tell(link, { type: "compass-notice", show: link.away });
+  }
   function close(link) {
     if (link.source) link.source.close();
     link.source = null;
@@ -4254,6 +4278,15 @@
     close(link);
     link.open = false;
     link.instance = null;
+    forget(link);
+  }
+  // Of the page in the frame: the newest post of each thing it writes (`newest`, by `placeOf`), the posts
+  // that were not stored (`failed`), and whether its file changed since it loaded.
+  function forget(link) {
+    (link.failed || []).forEach(function (post) { clearTimeout(post.timer); });
+    link.newest = {};
+    link.failed = [];
+    link.changed = false;
   }
   scope.compassDrop = function (frame) {
     for (var k = links.length - 1; k >= 0; k--) {
@@ -4265,13 +4298,25 @@
   function lost(status) {
     return status >= 500 || status === 403 || status === 404 || status === 410;
   }
-  // A changed page loads again once what it posted is saved. One whose last post failed stays, and so
-  // does one whose last save of notes failed: a draft that is saved after it does not hold their words.
+  // The thing a message writes: all the notes of the page, the draft of one note, one answer, or, for
+  // any other message, a thing that the next post of any kind takes the place of.
+  function placeOf(message) {
+    if (message.type === "notes") return "notes";
+    if (message.type === "draft") return "draft " + message.note;
+    var held = message.type === "answer" ? message : message.type === "widget" ? message.record : null;
+    return held && held.id ? "answer " + held.id : "last";
+  }
+  function isNewest(link, message) { return link.newest[placeOf(message)] === message; }
+  // A changed page loads again once what it posted is saved. One with a failed post stays until that
+  // post is saved or something newer is written in its place.
   function reloadWhenSaved(link) {
     var waited = link.turn;
     waited.then(function () {
       if (link.turn !== waited) reloadWhenSaved(link);
-      else if (!link.unsaved && !link.notesUnsaved) tell(link, { type: "compass-reload-now" });
+      else if (link.changed && link.failed.length === 0) {
+        link.changed = false;
+        tell(link, { type: "compass-reload-now" });
+      }
     });
   }
   // A browser connects a dropped stream again by itself, and ends one that is refused for good. A
@@ -4292,12 +4337,17 @@
     dropped = link.refused > 0;
     source.onopen = function () {
       link.refused = 0;
-      notice(link, false);
-      if (dropped) tell(link, { type: "connection", state: "connected" });
+      link.away = false;
+      notice(link);
+      if (dropped) {
+        tell(link, { type: "connection", state: "connected" });
+        link.failed.slice().forEach(function (post) { if (post.timer) again(link, post); });
+      }
       dropped = false;
     };
     source.onerror = function () {
-      notice(link, true);
+      link.away = true;
+      notice(link);
       if (!dropped) tell(link, { type: "connection", state: "reconnecting" });
       dropped = true;
       if (source.readyState === 2 && link.source === source && !link.retry) listenAgain(link, served, view);
@@ -4309,21 +4359,48 @@
       tell(link, message);
       if (message.type === "page-changed") {
         close(link);
+        link.changed = true;
         reloadWhenSaved(link);
       } else if (message.type === "finished") close(link);
     };
   }
-  function markSaved(link, type, saved) {
-    link.unsaved = !saved;
-    if (type === "notes") link.notesUnsaved = !saved;
+  // Notes the outcome of a post. One that was not stored is made again after a wait that doubles, but
+  // for a send, which the page tells as failed and the person presses again, and for a review that is
+  // closed (410).
+  function settle(link, post, status) {
+    var saved = status >= 200 && status < 300;
+    link.away = status === 0 || lost(status);
+    link.failed = link.failed.filter(function (held) { return held !== post && isNewest(link, held.message); });
+    if (!saved && isNewest(link, post.message)) {
+      post.refused = status !== 0 && status !== 410 && post.tries > 0;
+      link.failed.push(post);
+      if (post.message.type !== "send" && status !== 410) {
+        post.timer = setTimeout(function () { again(link, post); }, Math.min(LONGEST_WAIT, FIRST_WAIT * Math.pow(2, post.tries)));
+      }
+    }
+    notice(link);
+    if (link.changed) reloadWhenSaved(link);
   }
-  // The posts of one page follow one another, in the order the page made them.
+  function again(link, post) {
+    clearTimeout(post.timer);
+    post.timer = null;
+    post.tries += 1;
+    queue(link, post);
+  }
   function post(link, message) {
+    link.newest.last = link.newest[placeOf(message)] = message;
+    queue(link, { message: message, tries: 0, refused: false, timer: null });
+  }
+  // The posts of one page follow one another, in the order the page made them. A post made again is
+  // left out when the page wrote something newer in its place, or is gone.
+  function queue(link, post) {
+    var message = post.message;
     var address = link.frame.getAttribute("src") + "/message";
     function failed(error) {
       if (message.type === "send") tell(link, { type: "send-failed", n: message.n, error: error });
     }
     link.turn = link.turn.then(function () {
+      if (post.tries > 0 && !isNewest(link, message)) return null;
       return fetch(address, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -4331,23 +4408,22 @@
         cache: "no-store",
         referrerPolicy: "no-referrer"
       }).then(function (response) {
-        notice(link, lost(response.status));
-        markSaved(link, message.type, response.ok);
         if (!response.ok) {
+          settle(link, post, response.status);
           if (message.type !== "send") return null;
           return response.json().catch(function () { return null; }).then(function (refusal) {
             failed(refusal && typeof refusal.error === "string" ? refusal.error : "the service answered " + response.status);
           });
         }
-        if (message.type === "send") tell(link, { type: "send-saved", n: message.n });
         return response.json().then(function (answer) {
+          settle(link, post, response.status);
+          if (message.type === "send") tell(link, { type: "send-saved", n: message.n });
           if (answer && answer.type === "saved" && ANSWERED.indexOf(message.type) >= 0) tell(link, answer);
         });
+      }).catch(function () {
+        settle(link, post, 0);
+        failed("the review service did not answer");
       });
-    }).catch(function () {
-      markSaved(link, message.type, false);
-      notice(link, true);
-      failed("the review service did not answer");
     });
   }
   scope.addEventListener("message", function (event) {
@@ -4363,6 +4439,7 @@
       tell(link, { type: "compass-relay" });
       if (link.instance === data.instance) return;
       close(link);
+      if (link.instance) forget(link);
       link.instance = data.instance;
       link.open = true;
       var served = typeof data.page === "string" && /^[0-9a-f]{64}$/.test(data.page) ? data.page : "";
