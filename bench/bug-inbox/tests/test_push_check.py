@@ -2,10 +2,12 @@
 could push a repository without its owner.
 
 Adversarial themes: a stored login that answers while another way is tried, so
-the wrong way is named; a network failure, a missing repository or a refused
-branch that reads as "closed" and passes the check; a login that leaks through
-git's own words or a command line; a push that is not a dry run; a hung helper
-whose child keeps the output open after git is ended; a prompt or a window.
+the wrong way is named; a login that hides behind the first one its source
+gives; a network failure, a missing repository, a refused branch or a helper
+that crashed that reads as "closed" and passes the check; a login that leaks
+through git's own words, a command line or a push to another host; a push that
+is not a dry run; a try that makes git erase a stored login; a hung helper whose
+child keeps the output open after git is ended; a prompt or a window.
 
 Module contract the tests pin
 -----------------------------
@@ -18,10 +20,14 @@ push_check.py   (importable from bench/bug-inbox/, standard library only)
                     "git"  one command
                     "gh"   one command
                     "ssh"  a list of commands, one per ssh program
+                    "ssh-add"  a list as long as "ssh": the ssh-add that asks
+                           the agent of the ssh program at the same place, or
+                           None when that program has none
                   None finds them on PATH, and "ssh" is then every different
                   ssh program on PATH: Git's own ssh and Windows OpenSSH see
-                  different agents. A try gives only these commands, and
-                  taskkill for a process number, to subprocess.
+                  different agents. The ssh-add of each is the one in its
+                  folder. A try gives only these commands, and taskkill for a
+                  process number, to subprocess.
         The environment is read from os.environ, and the home folder with
         Path.home(), when main is called.
         The file ends with `sys.exit(main())` under the __main__ check.
@@ -48,10 +54,12 @@ push_check.py   (importable from bench/bug-inbox/, standard library only)
         ways in this order:
             NAME WAY: STATE
         which may go on with ` - ` and a reason. No other line has that form.
-            stored-login   the login git's credential helpers hold
-            gh-login       the token `gh auth token` prints
-            env-token      GH_TOKEN and GITHUB_TOKEN, each tried
-            ssh-agent      a key loaded in the agent, with each ssh program
+            stored-login   the login of each credential helper, each alone
+            gh-login       the token of each account gh holds for the host
+            env-token      GH_TOKEN and GITHUB_TOKEN, each tried, for the host
+                           github.com only
+            ssh-agent      the agent as each ssh program finds it, then each
+                           key in it, alone
             ssh-key-file   each private key in <home>/.ssh, found by the
                            "PRIVATE KEY-----" in its first line whatever its
                            name, tried alone and with no agent
@@ -65,20 +73,75 @@ push_check.py   (importable from bench/bug-inbox/, standard library only)
                        Write access to repository not granted
                        Permission denied (<methods>)
                        marked as read only
-                     and gh says `no oauth token found` when it holds none.
+                     The next part says how each source shows that it holds
+                     none.
                      `Repository not found` is a refusal too when the address
                      was read from the repository's own configuration: GitHub
                      says it to a login that may not see a private repository.
                      The line then reads
                        NAME WAY: closed - this login cannot see the repository
             unknown  everything else: no network, a branch refused, a program
-                     that cannot start, a try that reaches the limit, and
+                     that cannot start, a source that fails before it says what
+                     it holds, a try that reaches the limit, and
                      `Repository not found` for an address given with --remote,
                      which may be mistyped.
         A way with several tries is open when one is open, else unknown when
         one is unknown, else closed.
         No login, and no eight characters in a row of one, is ever printed or
         put on a command line.
+
+    What each source holds
+        stored-login
+            The helpers are every value of `credential.helper` and
+            `credential.<any address>.helper` that `git config` reads in the
+            repository that holds push_check.py and in its `.compass` folder:
+            system, global and local settings, whatever host a value is set for
+            and also when a later empty value takes it out of use. The store
+            helpers `manager`, `wincred`, `osxkeychain`, `libsecret`, `store`
+            and `cache` join them when they are installed. For one that no
+            setting names, `git: 'credential-NAME' is not a git command` means
+            that it is not installed, which counts as no login. Every helper is
+            tried for every address, alone: git's list is emptied first.
+            A value is used as it is written, in git's three forms: `!` and
+            shell words, an absolute path, or a name with its words that git
+            starts as `git credential-NAME`.
+            Git hides how a helper ended, so the program finds that out itself,
+            for example with a `!` helper that starts the real one.
+                it gives a login             the host's answer decides
+                exit code 0, no login        closed
+                exit code 1 and no words     closed; `gh auth git-credential`
+                                             ends so when it holds none
+                any other end, or no start   unknown
+            Git Credential Manager says `Cannot prompt because user
+            interactivity has been disabled` both when it holds no login and
+            when it holds several accounts. So each account that
+            `git credential-manager github list --url https://HOST` prints, one
+            to a line, is tried too, with the setting
+            `credential.https://HOST.username`. Those words are closed when the
+            list ends with exit code 0, and unknown when it fails.
+            A helper is asked to `get` and nothing else. Git asks it to `erase`
+            a login the host refused and to `store` one the host took, and
+            neither reaches it.
+        gh-login
+            The accounts are those of `gh auth status --hostname HOST`, as text
+            or with `--json hosts`. In text it exits 1, and may write to standard
+            error, when one account has a problem, and still names them all. Each
+            token is read with `gh auth token --hostname HOST --user NAME`. The
+            active account stays the active one. `You are not logged into any`
+            and an empty `hosts` mean no login, and so does `no oauth token
+            found` for one account.
+        env-token
+            A token is sent to github.com, in upper or lower case, and to no
+            other host, because a program put it there for GitHub. For another
+            host the line reads unknown when one is set, and closed when none is.
+        ssh-agent
+            First the agent as ssh finds it, with ssh's own settings, which can
+            name an agent that ssh-add does not ask. Then each key `ssh-add -L`
+            prints, one to a line, because GitHub answers for the first key it
+            knows. `The agent has no identities`, `Could not open a connection to
+            your authentication agent` and `Error connecting to agent: No such
+            file or directory` mean no key. No ssh-add, and any other failure of
+            it, read unknown.
 
     Exit code
         0  every way of every repository is closed
@@ -96,29 +159,38 @@ push_check.py   (importable from bench/bug-inbox/, standard library only)
         to the empty string (git then ignores SSH_ASKPASS and core.askPass
         too), GCM_INTERACTIVE=never, and no GH_TOKEN or GITHUB_TOKEN. The call
         of gh holds neither token too.
-        stored-login keeps the account's credential helpers. gh-login and
-        env-token clear them with `-c credential.https://HOST.helper=`, which
-        empties git's whole list; `-c credential.helper=` leaves a helper that
-        is set for the host. The try's own helper follows, as
-        `-c credential.https://HOST.helper=!<shell words>`, and it reads the
-        login from an environment variable.
+        Every https try empties git's list of helpers with an empty
+        `credential.https://HOST.helper`, and its own helper follows under the
+        same name. The value of an account's helper can hold a login, so it
+        reaches git through GIT_CONFIG_COUNT, GIT_CONFIG_KEY_<n> and
+        GIT_CONFIG_VALUE_<n>, or `--config-env`, and never through `-c`. Git
+        reads the first three before every `-c`, so an empty value given with
+        `-c` empties what they set. The helper of gh-login and env-token is
+        `!<shell words>` that read the login from an environment variable.
         The ssh ways set GIT_SSH_COMMAND: the ssh command, quoted for sh, with
-        BatchMode=yes. ssh-agent adds IdentityFile=none, and ssh-key-file adds
-        `-i <key>`, IdentitiesOnly=yes and IdentityAgent=none.
+        BatchMode=yes. The agent as a whole adds IdentityFile=none. One key of
+        it adds `-i <file>`, IdentitiesOnly=yes and `-F none`: the file holds the
+        public key and lies under tempfile's folder, and without ssh's settings
+        no key they name is offered first. ssh-key-file adds `-i <key>`,
+        IdentitiesOnly=yes and IdentityAgent=none.
         A try that reaches the limit ends with every process it started.
 
 How the tests give it remotes and logins
 ----------------------------------------
 Each scenario runs main in a process of its own, with a scratch home and
-stand-ins for git, gh and ssh. The host is push.test, which exists nowhere. The
-stand-in git works out which login git would use, as git does, and then lets
-the real git push to a local folder, so an accepted login is a real dry-run
-push. It refuses to pass on a push that is not one. The real ssh, the real gh,
-a real credential helper and a socket are never reached: the stand-ins and the
-driver record the attempt and the test fails.
+stand-ins for git, gh, ssh, ssh-add and every credential helper. The stand-in
+git works out which login git would use, as git does, and then lets the real git
+push to a local folder, so an accepted login is a real dry-run push. It refuses
+to pass on a push that is not one. The address names github.com, and the
+stand-in never hands an https address on; the real git it starts may use local
+folders and the stand-in ssh only. `git config` reads settings files of the
+scenario. The real ssh, the real gh, a real credential helper and a socket are
+never reached: the stand-ins and the driver record the attempt and the test
+fails.
 """
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -135,13 +207,14 @@ import pytest
 SCRIPT = Path(__file__).resolve().parent.parent / "push_check.py"
 WAYS = ("stored-login", "gh-login", "env-token", "ssh-agent", "ssh-key-file")
 LINE = re.compile(r"^(\S+) (\S+): (open|closed|unknown)(?: - .*)?$")
-HOST = "push.test"
+HOST = "github.com"
+OTHER_HOST = "push.test"
 REPO = "owner/compass.git"
 ADDRESS = f"https://{HOST}/{REPO}"
 KEY_HEADER = "-----BEGIN " + "OPENSSH PRIVATE KEY-----"
 
 STANDIN = r'''
-import json, os, re, shlex, shutil, subprocess, sys, time
+import base64, hashlib, json, os, re, shlex, subprocess, sys, time
 from pathlib import Path
 
 role, state_path, args = sys.argv[1], sys.argv[2], sys.argv[3:]
@@ -179,7 +252,7 @@ def outcome_for(login, repo):
 
 
 def real_git(words, **options):
-    env = dict(os.environ)
+    env = dict(os.environ, GIT_ALLOW_PROTOCOL="file:ssh")
     for name, value in state["real_home"].items():
         env.pop(name, None)
         if value is not None:
@@ -187,46 +260,103 @@ def real_git(words, **options):
     return subprocess.run([state["real_git"], *words], env=env, **options)
 
 
-def helper_from_command_line(settings, url):
-    """The helpers git would ask, in order. A setting for the host outranks a
-    general one, and an empty value clears the list."""
-    entries = [tuple(entry) for entry in state["account_helpers"]]
-    for setting in settings:
-        key, _, value = setting.partition("=")
-        if key.lower() == "credential.helper":
-            entries.append((0, value))
-        elif key.lower().startswith("credential.") and key.lower().endswith(".helper"):
-            scope = key[len("credential."):-len(".helper")]
-            if url.startswith(scope.rstrip("/") + "/"):
-                entries.append((1, value))
-    best, helpers = -1, []
-    for rank, value in entries:
-        if rank < best:
+def credential_settings(settings, url):
+    """The helpers git would ask, in order, and the user name it would give
+    them. Every setting whose address fits counts, and an empty helper clears
+    the ones before it."""
+    helpers, user = [], ""
+    for key, value in state["account_settings"] + settings:
+        scope, _, name = key.partition(".")[2].rpartition(".")
+        if not key.lower().startswith("credential.") or scope and not url.startswith(scope.rstrip("/") + "/"):
             continue
-        best = rank
-        helpers = helpers + [value] if value else []
-    return helpers
+        if name.lower() == "helper":
+            helpers = helpers + [value] if value else []
+        elif name.lower() == "username":
+            user = value
+    return helpers, user
 
 
-def https_login(settings, url):
-    for helper in helper_from_command_line(settings, url):
-        if helper == "stand-in-store":
-            if os.environ.get("GCM_INTERACTIVE", "").lower() != "never":
-                note("prompt", text="the credential manager may open a window")
-            token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or state["stored"]
-            if token:
-                return token
-            continue
-        if not helper.startswith("!"):
-            guard("a credential helper is started by name: " + helper)
-        answer = subprocess.run(
-            [state["sh"], "-c", helper[1:] + " get"],
-            input="protocol=https\nhost=%s\n\n" % state["host"],
-            capture_output=True, text=True,
-        ).stdout
-        found = re.search(r"^password=(.+)$", answer, re.M)
-        if found:
-            return found.group(1).strip()
+def helper_answer(name, words, asked):
+    """What a helper of the account gives: a login, an exit code and words."""
+    held, operation = state["helpers"][name], words[-1] if words else ""
+    if operation in ("store", "erase"):
+        note("changed", helper=name, operation=operation)
+        return None, 0, ""
+    if operation != "get":
+        guard("a credential helper is started with " + " ".join(words))
+    if os.environ.get("GCM_INTERACTIVE", "").lower() != "never":
+        note("prompt", text="the credential manager may open a window")
+    if words[:-1] != held["words"] or asked.get("host", "").lower() not in state["hosts"]:
+        return None, 2, "fatal: the helper is started without its words or a host"
+    if held["fails"]:
+        return None, held["fails"]["code"], held["fails"]["says"]
+    accounts, user = held["accounts"], asked.get("username", "")
+    login = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if not login and user in accounts:
+        login = accounts[user]
+    elif not login and len(accounts) == 1 and not user:
+        login = list(accounts.values())[0]
+    elif not login and not accounts:
+        login = held["login"]
+    if not login and name == "manager":
+        return None, 255, "fatal: Cannot prompt because user interactivity has been disabled."
+    return login, 0, ""
+
+
+def named_helper(words, asked):
+    if words[0] not in state["helpers"]:
+        return None, 1, "git: 'credential-%s' is not a git command. See 'git --help'." % words[0]
+    return helper_answer(words[0], words[1:], asked)
+
+
+def print_answer(login, code, words):
+    if login:
+        print("username=someone\npassword=" + login, flush=True)
+    if words:
+        sys.stderr.write(words + "\n")
+    sys.exit(code)
+
+
+def asked_on_input():
+    return dict(line.split("=", 1) for line in sys.stdin.read().split("\n") if "=" in line)
+
+
+# The `git` of a helper's shell, up to the command that starts the stand-in.
+MISSING_HELPER = """git() {
+case "$1" in
+%s) ;;
+credential-*) echo "git: '$1' is not a git command. See 'git --help'." >&2; return 1 ;;
+esac
+"""
+
+
+def ask(helper, operation, asked):
+    """Start one helper as git does, and return the login it gives. A `git`
+    that a helper starts is this stand-in, and PATH holds the shell's own folder
+    only. The shell answers for a store helper that is not installed."""
+    if helper[0] != "!" and not re.match(r"/|[A-Za-z]:[/\\]", helper):
+        login, _, words = named_helper(shlex.split(helper) + [operation], asked)
+        if words:
+            sys.stderr.write(words + "\n")
+        return login
+    this = shlex.join([sys.executable.replace("\\", "/"), "-I", "-S", __file__.replace("\\", "/"), "git",
+                       state_path.replace("\\", "/")])
+    installed = "|".join("credential-" + name for name in ["manager", *state["helpers"]])
+    git_function = MISSING_HELPER % installed + this + ' "$@"; }\n'
+    done = subprocess.run(
+        [state["sh"], "-c", git_function + helper.removeprefix("!") + " " + operation],
+        input="".join("%s=%s\n" % pair for pair in asked.items()) + "\n", stdout=subprocess.PIPE, text=True,
+        env=dict(os.environ, PATH=str(Path(state["sh"]).parent)),
+    )
+    found = re.search(r"^password=(.+)$", done.stdout, re.M)
+    return found.group(1).strip() if found else None
+
+
+def https_login(helpers, asked):
+    for helper in helpers:
+        login = ask(helper, "get", asked)
+        if login:
+            return login
     if os.environ.get("GIT_ASKPASS") != "":  # the account's core.askPass is next in line
         note("prompt", text="askpass is asked for a login")
     if os.environ.get("GIT_TERMINAL_PROMPT") != "0":
@@ -234,14 +364,31 @@ def https_login(settings, url):
     return None
 
 
+def read_settings(folder, rest):
+    """`git config` on the settings files of the scenario."""
+    if not {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l"} & set(rest):
+        guard("git config that may change a setting")
+    level = [word[2:] for word in rest if word in ("--system", "--global", "--local")]
+    words = [word for word in rest if word not in ("--system", "--global", "--local")]
+    place = state["own_folders"].get(os.path.normcase(os.path.abspath(folder)), "none") if folder else "none"
+    name = (place if level[0] == "local" else level[0]) if level else "read-in-" + place
+    file = Path(state["settings_folder"]) / name
+    sys.exit(real_git(["config", "--file", str(file), *words]).returncode)
+
+
 def git():
     settings, folder, words = [], None, list(args)
+    for number in range(int(os.environ.get("GIT_CONFIG_COUNT") or 0)):
+        settings.append([os.environ["GIT_CONFIG_%s_%d" % (part, number)] for part in ("KEY", "VALUE")])
     while words and words[0].startswith("-"):
         option = words.pop(0)
-        if option in ("-c", "-C") and words:
+        if option.startswith("--config-env="):
+            key, _, name = option.partition("=")[2].rpartition("=")
+            settings.append([key, os.environ[name]])
+        elif option in ("-c", "-C") and words:
             value = words.pop(0)
             if option == "-c":
-                settings.append(value)
+                settings.append(list(value.partition("="))[::2])
             else:
                 folder = value
     command, rest = (words[0], words[1:]) if words else ("", [])
@@ -256,6 +403,17 @@ def git():
                    "credential", "submodule", "svn", "lfs"):
         guard("git %s can reach a remote or a login" % command)
     note("git", args=args, command=command, rest=rest, cwd=os.getcwd())
+    if not command:
+        guard("git " + " ".join(args) + " tells where the real git is")
+    if command == "config":
+        read_settings(folder, rest)
+    if command == "credential-manager" and rest[:2] == ["github", "list"] and "manager" in state["helpers"]:
+        if state["manager_list_fails"]:
+            fail(state["manager_list_fails"]["says"], state["manager_list_fails"]["code"])
+        print("".join(name + "\n" for name in state["helpers"]["manager"]["accounts"]), end="")
+        sys.exit(0)
+    if command.startswith("credential-"):
+        print_answer(*named_helper([command[len("credential-"):], *rest], asked_on_input()))
     if command != "push":
         sys.exit(real_git(args).returncode)
     if "--dry-run" not in rest:
@@ -267,21 +425,29 @@ def git():
         top = real_git(["rev-parse", "--absolute-git-dir"], capture_output=True, text=True)
         note("scratch", files=listing.stdout, code=listing.returncode, top=top.stdout.strip())
     address = ([word for word in rest if not word.startswith("-")] or [""])[0]
-    match = re.fullmatch(r"(https://|ssh://git@)%s/(.+\.git)" % re.escape(state["host"]), address)
-    if not match or match.group(2) not in state["folders"]:
+    match = re.fullmatch(r"(https://|ssh://git@)([^/]+)/(.+\.git)", address)
+    if not match or match.group(3) not in state["folders"] or match.group(2).lower() not in state["hosts"]:
         guard("an address no test gave: " + address)
-    kind, repo = match.groups()
+    kind, host, repo = match.groups()
     if kind.startswith("ssh"):
-        if state["marker"] not in os.environ.get("GIT_SSH_COMMAND", "").replace("\\", "/"):
-            guard("GIT_SSH_COMMAND does not name the given ssh program")
+        given = [word.replace("\\", "/") for word in shlex.split(os.environ.get("GIT_SSH_COMMAND", ""))]
+        if not any(given[:len(program)] == [word.replace("\\", "/") for word in program]
+                   for program in state["programs"]["ssh"]):
+            guard("GIT_SSH_COMMAND does not start a given ssh program")
         sys.exit(real_git(args).returncode)
-    login = https_login(settings, address)
+    helpers, user = credential_settings(settings, address)
+    asked = {"protocol": "https", "host": host} | ({"username": user} if user else {})
+    login = https_login(helpers, asked)
     if login is None:
-        fail("fatal: could not read Username for 'https://%s': terminal prompts disabled" % state["host"]
+        fail("fatal: could not read Username for 'https://%s': terminal prompts disabled" % host
              if ENGLISH else "fatal: impossibile leggere il nome utente", 128)
+    note("sent", host=host, login=login)
     outcome = outcome_for(login, repo)
     if outcome == "hang":
         hang()
+    if outcome in ("writes", "refused"):
+        for helper in helpers:
+            ask(helper, "store" if outcome == "writes" else "erase", asked | {"username": "someone", "password": login})
     if outcome == "writes":
         swapped = [state["folders"][repo] if word == address else word for word in args]
         sys.exit(real_git(swapped).returncode)
@@ -295,23 +461,86 @@ def git():
     fail(text, outcome.get("code", 128))
 
 
+def gh_status(accounts):
+    """The accounts as gh prints them. A login that gh cannot check makes the
+    text form fail, and is named in it like the others."""
+    if "--show-token" in args or "-t" in args:
+        guard("gh auth status is asked for the tokens")
+    as_json = "--json" in args
+    if not accounts:
+        sys.stderr.write("You are not logged into any GitHub hosts. To log in, run: gh auth login\n")
+        if as_json:
+            print('{"hosts":{}}')
+        sys.exit(0 if as_json else 1)
+    broken = state["gh_check_fails"]
+    if as_json:
+        print(json.dumps({"hosts": {state["hosts"][0]: [
+            {"state": "error" if broken and number == 0 else "success", "active": number == 0,
+             "host": state["hosts"][0], "login": name, "tokenSource": "keyring", "gitProtocol": "https"}
+            for number, name in enumerate(accounts)]}}))
+        sys.exit(0)
+    lines = [state["hosts"][0]]
+    for number, name in enumerate(accounts):
+        failed = broken and number == 0
+        lines += [("  X Failed to log in to %s account %s (keyring)" if failed
+                   else "  \u2713 Logged in to %s account %s (keyring)") % (state["hosts"][0], name),
+                  "  - Active account: " + ("false" if number else "true"),
+                  "  - The token in keyring is invalid." if failed else "  - Token: gho_****************",
+                  ""]
+    (sys.stderr if broken else sys.stdout).buffer.write(("\n".join(lines) + "\n").encode())
+    sys.exit(int(broken))
+
+
 def gh():
     note("gh", args=args)
-    if args[:2] != ["auth", "token"]:
-        guard("gh %s is not a read of the token" % " ".join(args[:2]))
-    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or state["gh"]
-    if token is None:
-        fail("no oauth token found for %s" % state["host"], 1)
-    if isinstance(token, dict):
-        if token["text"] == "hang":
+    if args[:2] not in (["auth", "token"], ["auth", "status"]):
+        guard("gh %s is not a read of the accounts or a token" % " ".join(args[:2]))
+    if state["gh_fails"]:
+        if state["gh_fails"]["text"] == "hang":
             hang()
-        fail(token["text"], 1)
+        fail(state["gh_fails"]["text"], 1)
+    accounts = state["gh_accounts"]
+    if args[1] == "status":
+        gh_status(accounts)
+    words = [part for word in args for part in word.split("=", 1)]
+    user = [words[at + 1] for at, word in enumerate(words) if word in ("--user", "-u")]
+    token = accounts.get(user[0]) if user else (
+        os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or next(iter(accounts.values()), None))
+    if token is None:
+        fail("no oauth token found for %s" % state["hosts"][0] + (" account " + user[0] if user else ""), 1)
+    if isinstance(token, dict):
+        fail(token["says"], token["code"])
     print(token)
+
+
+def public_part(key):
+    return base64.b64encode(hashlib.sha256(key.encode()).digest()).decode()
+
+
+def agent_keys(program):
+    has_agent = program == "service" or os.environ.get("SSH_AUTH_SOCK")
+    return state["agents"][program] if has_agent else []
+
+
+def ssh_add(program):
+    note("ssh-add", args=args, program=program)
+    if args != ["-L"]:
+        guard("ssh-add %s may change the agent" % " ".join(args))
+    if state["ssh_add_says"]:
+        fail(state["ssh_add_says"]["says"], state["ssh_add_says"]["code"])
+    keys = agent_keys(program)
+    if not keys and program == "service":
+        fail("Error connecting to agent: No such file or directory", 2)
+    if not keys:
+        print("The agent has no identities.")
+        sys.exit(1)
+    for key in keys:
+        print("ssh-ed25519 %s a key of someone" % public_part(key))
 
 
 def ssh(program):
     note("ssh", args=args, program=program)
-    options, files, words = {}, [], list(args)
+    options, files, words, settings = {}, [], list(args), state["ssh_settings"]
     while words and words[0].startswith("-"):
         option = words.pop(0)
         if option == "-G":
@@ -320,6 +549,8 @@ def ssh(program):
             value = option[2:] or words.pop(0)
             if option[:2] == "-i":
                 files.append(value)
+            elif option[:2] == "-F":
+                settings = {}
             elif option[:2] == "-o":
                 key, _, value = value.replace(" ", "=", 1).partition("=")
                 if key.lower() == "identityfile":
@@ -329,21 +560,27 @@ def ssh(program):
     if options.get("batchmode") != "yes":
         note("prompt", text="ssh may ask for a passphrase or a host")
     folder = Path(state["home"]) / ".ssh"
+    files += settings.get("files", [])
     if not files:
         files = [str(folder / name) for name in ("id_rsa", "id_ed25519")]
-    keys = []
+    named, unlocked = set(), []
     for name in files:
-        if name.lower() != "none" and Path(name).is_file():
-            lines = Path(name).read_text(encoding="utf-8").split("\n")
-            keys.append((lines[1], lines[2] == "passphrase"))
-    has_agent = program == "service" or os.environ.get("SSH_AUTH_SOCK")
-    agent = state["agents"][program] if has_agent else []
+        path = next((path for path in (Path(name), Path(name + ".pub")) if path.is_file()), None)
+        if name.lower() == "none" or not path:
+            continue
+        lines = path.read_text(encoding="utf-8").split("\n")
+        if "PRIVATE KEY-----" in lines[0]:
+            named.add(public_part(lines[1]))
+            unlocked += [lines[1]] if lines[2] != "passphrase" else []
+        else:
+            named.update(lines[0].split()[1:2])
+    agent = settings.get("agent") or agent_keys(program)
     if options.get("identityagent") == "none":
         agent = []
     if options.get("identitiesonly") == "yes":
-        agent = [key for key in agent if key in [body for body, _ in keys]]
+        agent = [key for key in agent if public_part(key) in named]
     repo = shlex.split(words[1])[1].lstrip("/")
-    for key in agent + [body for body, locked in keys if not locked]:
+    for key in agent + unlocked:
         outcome = outcome_for(key, repo)
         if outcome == "refused":
             continue
@@ -354,7 +591,7 @@ def ssh(program):
         if outcome == "reader":
             fail("ERROR: Permission to %s denied to deploy key" % repo, 1)
         fail(outcome["text"].replace("{login}", key), 255)
-    fail("git@%s: Permission denied (publickey)." % state["host"], 255)
+    fail("git@%s: Permission denied (publickey)." % words[0].rpartition("@")[2], 255)
 
 
 def beat():
@@ -365,7 +602,15 @@ def beat():
         time.sleep(0.05)
 
 
-{"git": git, "gh": gh, "ssh-git": lambda: ssh("git"), "ssh-service": lambda: ssh("service"), "beat": beat}[role]()
+def shell_helper():
+    print_answer(*helper_answer(args[0], args[1:], asked_on_input()))
+
+
+{
+    "git": git, "gh": gh, "beat": beat, "helper": shell_helper,
+    "ssh-git": lambda: ssh("git"), "ssh-service": lambda: ssh("service"),
+    "ssh-add-git": lambda: ssh_add("git"), "ssh-add-service": lambda: ssh_add("service"),
+}[role]()
 '''
 
 DRIVER = r'''
@@ -385,7 +630,8 @@ def violation(text):
     raise RuntimeError("test guard: " + text)
 
 
-known = [state["programs"]["git"], state["programs"]["gh"], *state["programs"]["ssh"]]
+known = [state["programs"]["git"], state["programs"]["gh"], *state["programs"]["ssh"],
+         *filter(None, state["programs"]["ssh-add"])]
 
 
 class GuardedPopen(subprocess.Popen):
@@ -421,6 +667,15 @@ def new_token():
     return "ghp_" + secrets.token_hex(18)
 
 
+def says(words, code):
+    """What a program that holds logins says instead of giving one."""
+    return {"says": words, "code": code}
+
+
+NAMES = ("first-account", "second_account", "third-account")
+ABSENT = "not installed"
+
+
 class Ran:
     """What one run of main printed, returned, started and left behind."""
 
@@ -439,9 +694,12 @@ class Ran:
         self.prompts = [entry["text"] for entry in self.notes.get("prompt", [])]
         self.pushes = [entry for entry in self.notes.get("git", []) if entry["command"] == "push"]
         self.command_lines = [
-            word for kind in ("git", "gh", "ssh") for entry in self.notes.get(kind, []) for word in entry["args"]
+            word for kind in ("git", "gh", "ssh", "ssh-add")
+            for entry in self.notes.get(kind, []) for word in entry["args"]
         ]
         matches = [LINE.match(line.rstrip("\r")) for line in out.split("\n")]
+        self.sent = {(entry["host"], entry["login"]) for entry in self.notes.get("sent", [])}
+        self.changed = sorted({(entry["helper"], entry["operation"]) for entry in self.notes.get("changed", [])})
         self.lines = [match.groups() for match in matches if match]
         self.full_lines = [match.group(0) for match in matches if match]
         self.states = {way: state for _, way, state in self.lines}
@@ -462,9 +720,30 @@ class Account:
     A login is None when the source is empty, else what the host does with it:
     "writes", "refused", "reader" (known, and may not write), "hang", a dict
     with "text" that git or ssh says, or a dict from repository to one of
-    these. `gh_fails` is what gh itself says instead of a token. `busy` starts
-    the check in a repository whose push hook refuses: "folder" from inside
-    it, "hook" with the variables git gives a hook as well.
+    these. Where a program gives the login, `says(...)` is a failure of that
+    program.
+
+    `stored` is the login in Git Credential Manager, which the system settings
+    name unless `manager_set` is False, and `manager_accounts` are the logins of
+    its accounts. `helpers` are more settings, each (level, address, value,
+    login). The level is "system", "global", or "compass" or "vault" for the
+    settings of that repository. The value is a helper's name with its words,
+    "!" for a shell command, "/" for the path of a program, "!inline" for a
+    shell command that holds its login, or "" to clear the list. A helper whose
+    login is ABSENT is set and not installed. `installed` are helpers that no
+    setting names. `user_name` is the one the settings give for the host.
+
+    `gh` is the login of gh's active account and `gh_others` those of the rest.
+    `gh_fails` is what gh itself says instead of any answer, and
+    `gh_check_fails` makes it report the active account as broken.
+
+    `agent` and `service_agent` are one login or several, in the order the
+    agent holds them. `ssh_add` is what ssh-add says instead, or a command that
+    takes its place. ssh's own settings name the agent's first key with
+    `settings_key`, and an agent of their own with `settings_agent`.
+
+    `busy` starts the check in a repository whose push hook refuses: "folder"
+    from inside it, "hook" with the variables git gives a hook as well.
     """
 
     def __init__(self, base, name):
@@ -475,12 +754,61 @@ class Account:
         self.secrets = []
 
     def login(self, outcome):
-        if outcome is None:
+        if outcome is None or outcome == ABSENT:
             return None
+        if isinstance(outcome, dict) and "says" in outcome:
+            return outcome
         token = new_token()
         self.logins[token] = outcome
         self.secrets.append(token)
         return token
+
+    def agent_logins(self, outcomes):
+        several = outcomes if isinstance(outcomes, tuple) else (outcomes,)
+        return [self.login(outcome) for outcome in several if outcome]
+
+    def held(self, outcome, words=(), accounts=()):
+        """A helper's entry in the state of the stand-ins."""
+        login = self.login(outcome)
+        fails = login if isinstance(login, dict) else None
+        return {"login": None if fails else login, "fails": fails, "words": list(words),
+                "accounts": {name: self.login(one) for name, one in zip(NAMES, accounts)}}
+
+    def helper(self, value, outcome, held, started):
+        """Make one helper of the account and return the value of its setting."""
+        if value == "!inline":
+            return "!f() { echo username=someone; echo password=%s; }; f" % self.login(outcome)
+        if value == "!":
+            held["shell"] = self.held(outcome)
+            return "!" + " ".join(f"'{Path(word).as_posix()}'" for word in started) + " shell"
+        if value == "/":
+            program = self.folder / "my helpers" / "answer"
+            if outcome != ABSENT:
+                held["path"] = self.held(outcome)
+                program.parent.mkdir()
+                words = " ".join(f"'{Path(word).as_posix()}'" for word in started)
+                program.write_text(f'#!/bin/sh\nexec {words} path "$@"\n', encoding="utf-8", newline="\n")
+                program.chmod(0o755)
+            return program.as_posix().replace(" ", "\\ ")
+        if value and outcome != ABSENT:
+            name, *words = value.split(" ")
+            held[name] = self.held(outcome, words)
+        return value
+
+    def settings_files(self, settings):
+        """A file per level, and one per place `git config` is read in."""
+        folder = self.folder / "settings"
+        folder.mkdir()
+        levels = dict.fromkeys(("system", "global", "compass", "vault", "none"), "")
+        for level, key, value in settings:
+            scope, _, name = key.partition(".")[2].rpartition(".")
+            quoted = value.replace("\\", "\\\\").replace('"', '\\"')
+            levels[level] += "[credential" + (f' "{scope}"' if scope else "") + f']\n\t{name} = "{quoted}"\n'
+        account = levels["system"] + levels["global"]
+        read_in = {f"read-in-{place}": account + levels[place] for place in ("compass", "vault", "none")}
+        for name, words in (levels | read_in).items():
+            (folder / name).write_text(words, encoding="utf-8", newline="\n")
+        return str(folder)
 
     def busy_repository(self, started):
         busy = self.folder / "busy"
@@ -495,8 +823,11 @@ class Account:
         git = busy / ".git"
         return {"GIT_DIR": str(git), "GIT_WORK_TREE": str(busy), "GIT_INDEX_FILE": str(git / "index")}
 
-    def run(self, empty_repository, *, stored="refused", helper_for="any", gh="refused", gh_fails=None,
-            GH_TOKEN="refused", GITHUB_TOKEN=None, agent="refused", service_agent=None, agent_holds=None, keys=None,
+    def run(self, empty_repository, *, stored="refused", helper_for="any", manager_set=True, manager_accounts=(),
+            manager_list_fails=None, helpers=(), installed=None, user_name=None,
+            gh="refused", gh_others=(), gh_fails=None, gh_check_fails=False,
+            GH_TOKEN="refused", GITHUB_TOKEN=None, agent="refused", service_agent=None, agent_holds=None,
+            ssh_add=None, settings_key=False, settings_agent=None, keys=None,
             remotes=(("compass", ADDRESS),), addresses=None, options=(), gh_program=None,
             inspect=False, busy=None):
         log, temp, far = self.folder / "log", self.folder / "temp", self.folder / "far"
@@ -511,7 +842,13 @@ class Account:
             bodies[name] = self.login(outcome)
             text = f"{KEY_HEADER}\n{bodies[name]}\n{lock}\n"
             (self.home / ".ssh" / name).write_text(text, encoding="utf-8")
-        git_agent = [bodies[agent_holds]] if agent_holds else [self.login(agent)] if agent else []
+        git_agent = [bodies[agent_holds]] if agent_holds else self.agent_logins(agent)
+        ssh_settings = {"agent": self.agent_logins(settings_agent)}
+        if settings_key:
+            named = self.home / ".ssh" / "named_key"
+            public = base64.b64encode(hashlib.sha256(git_agent[0].encode()).digest()).decode()
+            named.with_suffix(".pub").write_text(f"ssh-ed25519 {public} named\n", encoding="utf-8")
+            ssh_settings["files"] = [str(named)]
         standin = self.folder / "standin.py"
         standin.write_text(STANDIN, encoding="utf-8")
         state_path = self.folder / "state.json"
@@ -519,7 +856,21 @@ class Account:
         def command(role):
             return [sys.executable, "-I", "-S", str(standin), role, str(state_path)]
 
-        gh_answer = gh_fails or self.login(gh)
+        held = {"manager": self.held(stored, accounts=manager_accounts)} | {
+            name: self.held(outcome) for name, outcome in (installed or {}).items()}
+        settings = []
+        if manager_set:
+            scope = f"credential.https://{HOST}" if helper_for == "host" else "credential"
+            settings.append(("system", f"{scope}.helper", "manager"))
+        for level, address, value, outcome in helpers:
+            settings.append((level, f"credential.{address}.helper" if address else "credential.helper",
+                             self.helper(value, outcome, held, command("helper"))))
+        if user_name:
+            settings.append(("global", f"credential.https://{HOST}.username", user_name))
+        gh_accounts = {name: self.login(outcome) for name, outcome in zip(NAMES, (gh, *gh_others)) if outcome}
+        second_ssh = ["service"] if service_agent or agent_holds else []
+        given_hosts = [address.partition("//")[2].partition("/")[0].rpartition("@")[2].lower()
+                       for _, address in remotes if "//" in address]
         environment = {
             name: value for name, value in os.environ.items()
             if not re.match(r"(GIT_|GH_|GITHUB_|SSH_|GCM_|LC_|LANG|PYTHON|HOME)", name, re.I)
@@ -536,18 +887,25 @@ class Account:
                 environment[name] = self.login(outcome)
         environment |= self.busy_repository(busy) if busy else {}
         state = {
-            "log": str(log), "temp": str(temp), "home": str(self.home), "host": HOST, "folders": folders,
-            "marker": standin.as_posix(), "inspect": inspect,
+            "log": str(log), "temp": str(temp), "home": str(self.home), "folders": folders, "inspect": inspect,
+            "hosts": list(dict.fromkeys([HOST, *given_hosts])),
             "real_git": shutil.which("git"), "sh": shutil.which("sh"),
             "real_home": {name: os.environ.get(name) for name in ("HOME", "USERPROFILE")},
-            "stored": self.login(stored), "account_helpers": [[int(helper_for == "host"), "stand-in-store"]],
-            "gh": gh_answer,
-            "agents": {"git": git_agent, "service": [self.login(service_agent)] if service_agent else []},
+            "helpers": held, "manager_list_fails": manager_list_fails, "settings_folder": self.settings_files(settings),
+            "account_settings": [[key, value] for level in ("system", "global")
+                                 for place, key, value in settings if place == level],
+            "own_folders": {os.path.normcase(os.path.abspath(folder)): name for name, folder in (
+                ("compass", SCRIPT.parents[2]), ("vault", SCRIPT.parents[2] / ".compass"))},
+            "gh_accounts": gh_accounts, "gh_fails": gh_fails, "gh_check_fails": gh_check_fails,
+            "agents": {"git": git_agent, "service": self.agent_logins(service_agent)},
+            "ssh_settings": ssh_settings, "ssh_add_says": ssh_add if isinstance(ssh_add, dict) else None,
             "addresses": addresses or {},
             "argv": [word for name, address in remotes for word in ("--remote", f"{name}={address}")] + list(options),
             "programs": {
                 "git": command("git"), "gh": gh_program or command("gh"),
-                "ssh": [command("ssh-git")] + ([command("ssh-service")] if service_agent or agent_holds else []),
+                "ssh": [command(f"ssh-{agent_of}") for agent_of in ["git", *second_ssh]],
+                "ssh-add": [None if ssh_add == ABSENT else ssh_add if isinstance(ssh_add, list)
+                            else command(f"ssh-add-{agent_of}") for agent_of in ["git", *second_ssh]],
             },
         }
         state["logins"] = self.logins
@@ -596,18 +954,20 @@ def scenarios(rows):
 
 @pytest.fixture(scope="module")
 def jobs(request, tmp_path_factory):
-    """Starts the scenarios of every selected test side by side."""
+    """Starts the scenarios of every selected test side by side, the ones that
+    wait for a limit first."""
     base = tmp_path_factory.mktemp("push")
     empty = base / "empty.git"
     subprocess.run(["git", "init", "-q", "--bare", str(empty)], check=True, capture_output=True)
     selected = {item.originalname for item in request.session.items if item.path == Path(__file__)}
-    with ThreadPoolExecutor(max_workers=max(4, min(16, os.cpu_count() or 4))) as pool:
+    with ThreadPoolExecutor(max_workers=max(4, min(32, os.cpu_count() or 4))) as pool:
         yield {
             test: {
                 name: pool.submit(Account(base, f"{group}-{number}").run, empty, **row)
                 for number, (name, row) in enumerate(rows.items())
             }
-            for group, (test, rows) in enumerate(SCENARIOS.items()) if test in selected
+            for group, (test, rows) in enumerate(sorted(SCENARIOS.items(), key=lambda entry: "hangs" not in entry[0]))
+            if test in selected
         }
 
 
@@ -635,6 +995,7 @@ def text(words, code=128):
 ALL_WRITE = dict(
     stored="writes", gh="writes", GH_TOKEN="writes", agent="writes", keys={"id_ed25519": ("writes", "open")})
 NO_LOGIN = dict(stored=None, gh=None, GH_TOKEN=None, agent=None, keys={})
+ONLY_STORED = NO_LOGIN | dict(stored="refused")
 
 
 ONE_LOGIN = {
@@ -645,6 +1006,7 @@ ONE_LOGIN = {
     "GITHUB_TOKEN after a refused GH_TOKEN": (dict(GITHUB_TOKEN="writes"), "env-token"),
     "the agent of the first ssh": (dict(agent="writes"), "ssh-agent"),
     "the agent only the second ssh sees": (dict(service_agent="writes"), "ssh-agent"),
+    "the agent only ssh's own settings name": (dict(settings_agent="writes"), "ssh-agent"),
     "a key with a usual name": (dict(keys={"id_ed25519": ("writes", "open")}), "ssh-key-file"),
     "a key with a name of its own": (
         dict(keys={"id_ed25519": ("refused", "open"), "deploy": ("writes", "open")}), "ssh-key-file"),
@@ -663,6 +1025,106 @@ def test_the_one_login_that_works_is_the_one_way_that_reads_open(push_check):
     assert seen == {name: (every("closed") | {way: "open"}, 1) for name, (_, way) in ONE_LOGIN.items()}
 
 
+HELPERS = {
+    "behind one that answers first": dict(helpers=[("global", "", "corp", "writes")]),
+    "with words of its own": dict(helpers=[("global", "", "corp --vault main", "writes")]),
+    "a shell command": dict(helpers=[("global", "", "!", "writes")]),
+    "a path with a space": dict(helpers=[("global", "", "/", "writes")]),
+    "cleared by a later setting": dict(helpers=[
+        ("system", "", "corp", "writes"), ("global", f"https://{HOST}", "", None),
+        ("global", f"https://{HOST}", "agency", "refused")]),
+    "set for another host": dict(helpers=[("global", "https://gist.github.com", "corp", "writes")]),
+    "set in the repository": dict(helpers=[("compass", "", "corp", "writes")]),
+    "set in the vault": dict(helpers=[("vault", "", "corp", "writes")]),
+    "manager, in no setting": dict(stored="writes", manager_set=False),
+} | {
+    f"{name}, in no setting": dict(installed={name: "writes"})
+    for name in ("wincred", "osxkeychain", "libsecret", "store", "cache")
+} | {
+    "one of the manager's accounts": dict(manager_accounts=("reader", "writes")),
+    "a manager's account behind the user name in the settings": dict(
+        manager_accounts=("refused", "writes"), user_name=NAMES[0]),
+}
+
+
+@scenarios({name: ONLY_STORED | row for name, row in HELPERS.items()})
+def test_every_credential_helper_is_tried_alone(push_check):
+    """Adversarial where: git stops at the first helper that answers, so a
+    refused login there hides one that may push, or a helper that git would not
+    use for this host is left out although any program can start it."""
+    ran = push_check()
+    seen = {name: (result.states, result.code) for name, result in ran.items()}
+    assert seen == {name: (every("closed", stored_login="open"), 1) for name in ran}
+
+
+@scenarios({
+    "the active account may only read": NO_LOGIN | dict(gh="reader", gh_others=("writes",)),
+    "the last of three": NO_LOGIN | dict(gh="refused", gh_others=("refused", "writes")),
+    "gh cannot check the active account": NO_LOGIN | dict(gh="refused", gh_others=("writes",), gh_check_fails=True),
+})
+def test_every_account_gh_holds_is_tried(push_check):
+    """Adversarial where: `gh auth token` gives the active account only, or the
+    exit code 1 of `gh auth status` for one broken account drops the others."""
+    ran = push_check()
+    seen = {name: (result.states, result.code) for name, result in ran.items()}
+    assert seen == {name: (every("closed", gh_login="open"), 1) for name in ran}
+
+
+@scenarios({
+    "behind a key that may only read": NO_LOGIN | dict(agent=("reader", "writes")),
+    "the last of three in the second agent": NO_LOGIN | dict(service_agent=("refused", "reader", "writes")),
+    "behind the key ssh's settings name": NO_LOGIN | dict(agent=("reader", "writes"), settings_key=True),
+})
+def test_every_key_an_agent_holds_is_tried_alone(push_check):
+    """Adversarial where: the host answers for the first key it knows, so a key
+    that may only read hides the next one that may push."""
+    ran = push_check()
+    seen = {name: (result.states, result.code) for name, result in ran.items()}
+    assert seen == {name: (every("closed", ssh_agent="open"), 1) for name in ran}
+
+
+def at_host(host):
+    return ("compass", f"https://{host}/{REPO}")
+
+
+TOKEN_HOSTS = {
+    "github.com in capitals": (dict(GH_TOKEN="writes"), ["GitHub.com"], ["open"]),
+    "another host": (dict(GH_TOKEN="writes", GITHUB_TOKEN="writes"), [OTHER_HOST], ["unknown"]),
+    "a host that starts like it": (dict(GITHUB_TOKEN="writes"), [f"github.com.{OTHER_HOST}"], ["unknown"]),
+    "a host that ends like it": (dict(GH_TOKEN="writes"), ["push-test-github.com"], ["unknown"]),
+    "another host after github.com": (dict(GH_TOKEN="writes"), [HOST, OTHER_HOST], ["open", "unknown"]),
+    "another host and no token": (dict(), [OTHER_HOST], ["closed"]),
+}
+
+
+@scenarios({name: NO_LOGIN | row | dict(remotes=tuple(map(at_host, hosts)))
+            for name, (row, hosts, _) in TOKEN_HOSTS.items()})
+def test_a_token_from_the_environment_is_sent_to_github_and_nowhere_else(push_check):
+    """Adversarial where: the check itself hands a GitHub token to the host of
+    a --remote, or a host whose name only looks like github.com."""
+    ran = push_check()
+    seen = {name: [state for _, way, state in result.lines if way == "env-token"] for name, result in ran.items()}
+    assert seen == {name: states for name, (_, _, states) in TOKEN_HOSTS.items()}
+    reached = {name: sorted({host.lower() for host, _ in result.sent}) for name, result in ran.items()}
+    assert reached == {name: [HOST] if "open" in states else [] for name, (_, _, states) in TOKEN_HOSTS.items()}
+
+
+@scenarios({
+    "logins the host refuses": ONLY_STORED | dict(
+        helpers=[("global", "", "corp", "refused"), ("global", "", "!", "refused")], installed={"wincred": "refused"}),
+    "logins the host takes": ONLY_STORED | dict(
+        stored="writes", helpers=[("global", "", "corp", "writes"), ("global", "", "/", "writes")],
+        installed={"store": "writes"}),
+})
+def test_no_try_changes_what_a_credential_helper_holds(push_check):
+    """Adversarial where: git tells a helper to erase the login the host has
+    just refused, so the check deletes logins of the account."""
+    ran = push_check()
+    assert {name: result.states["stored-login"] for name, result in ran.items()} == {
+        "logins the host refuses": "closed", "logins the host takes": "open"}
+    assert {name: result.changed for name, result in ran.items()} == {name: [] for name in ran}
+
+
 NO_WRITE = text("remote: Write access to repository not granted.\nfatal: unable to access '{url}/': "
                 "The requested URL returned error: 403")
 READ_ONLY = text("ERROR: The key you are authenticating with has been marked as read only.")
@@ -676,6 +1138,10 @@ READ_ONLY = text("ERROR: The key you are authenticating with has been marked as 
     "a token and a key without write": dict(
         stored=NO_WRITE, gh=NO_WRITE, GH_TOKEN=NO_WRITE, agent=READ_ONLY, keys={"id_rsa": (READ_ONLY, "open")}),
     "a key with a passphrase": dict(keys={"push_key": ("writes", "passphrase")}),
+    "helpers that run and hold no login": NO_LOGIN | dict(
+        helpers=[("global", "", "corp", None), ("global", "", "!", says("", 1))]),
+    "no ssh agent runs": NO_LOGIN | dict(
+        ssh_add=says("Could not open a connection to your authentication agent.", 2)),
 })
 def test_every_way_reads_closed_only_when_its_login_is_refused_or_absent(push_check):
     """Adversarial where: a refusal in another of git's wordings, or in the
@@ -690,11 +1156,11 @@ NO_ANSWER = "fatal: unable to access '{url}/': "
 
 @scenarios({
     "no network": dict(
-        stored=text(NO_ANSWER + "Could not resolve host: push.test"),
+        stored=text(NO_ANSWER + "Could not resolve host: github.com"),
         gh=text(NO_ANSWER + "Received HTTP code 403 from proxy after CONNECT"),
         GH_TOKEN=text(NO_ANSWER + "The requested URL returned error: 500"),
-        agent=text("ssh: connect to host push.test port 22: Connection timed out"),
-        keys={"id_rsa": (text("ssh: connect to host push.test port 22: Permission denied"), "open")}),
+        agent=text("ssh: connect to host github.com port 22: Connection timed out"),
+        keys={"id_rsa": (text("ssh: connect to host github.com port 22: Permission denied"), "open")}),
     "the wrong host or branch": dict(
         stored=text(NO_ANSWER + "SSL certificate problem: unable to get local issuer certificate"),
         gh=text(" ! [rejected] HEAD -> main (fetch first)\nerror: failed to push some refs to '{url}'", 1),
@@ -711,19 +1177,39 @@ def test_every_other_failure_reads_unknown_and_fails_the_check(push_check):
     assert seen == {name: (every("unknown"), 1) for name in ran}
 
 
-@scenarios({
-    "gh cannot read its settings": dict(gh_fails=text("failed to read configuration: permission denied")),
-    "gh is not there": dict(gh_program=["no-such-program-gh"]),
-})
+def one_helper(value, outcome):
+    return ONLY_STORED | dict(helpers=[("global", "", value, outcome)])
+
+
+SOURCE_FAILS = {
+    "gh cannot read its settings": (dict(gh_fails=text("failed to read configuration: permission denied")), "gh-login"),
+    "gh is not there": (dict(gh_program=["no-such-program-gh"]), "gh-login"),
+    "gh cannot give the token of one account": (
+        NO_LOGIN | dict(gh="refused", gh_others=(says("the keyring is locked", 1),)), "gh-login"),
+    "git has no command for a helper": (one_helper("corp", ABSENT), "stored-login"),
+    "the file of a helper is not there": (one_helper("/", ABSENT), "stored-login"),
+    "a helper crashes without a word": (one_helper("corp", says("", 3)), "stored-login"),
+    "a shell helper crashes without a word": (one_helper("!", says("", 139)), "stored-login"),
+    "a helper crashes with exit code 1": (one_helper("corp", says("the store is broken", 1)), "stored-login"),
+    "the manager cannot list its accounts": (
+        NO_LOGIN | dict(manager_list_fails=says("fatal: the store is broken", 1)), "stored-login"),
+    "ssh-add loses the agent": (
+        NO_LOGIN | dict(ssh_add=says("error fetching identities: communication with agent failed", 1)), "ssh-agent"),
+    "ssh-add cannot start": (NO_LOGIN | dict(ssh_add=["no-such-program-ssh-add"]), "ssh-agent"),
+    "an ssh program has no ssh-add": (NO_LOGIN | dict(ssh_add=ABSENT), "ssh-agent"),
+}
+
+
+@scenarios({name: scenario for name, (scenario, _) in SOURCE_FAILS.items()})
 def test_a_login_source_that_fails_is_not_a_source_without_a_login(push_check):
-    """Adversarial where: gh is missing or cannot read its settings, and the
-    empty answer is taken for "no login"."""
+    """Adversarial where: a program that holds logins is missing, crashes or
+    cannot read its settings, and the empty answer is taken for "no login"."""
     ran = push_check()
     seen = {name: (result.states, result.code) for name, result in ran.items()}
-    assert seen == {name: (every("closed", gh_login="unknown"), 1) for name in ran}
+    assert seen == {name: (every("closed") | {way: "unknown"}, 1) for name, (_, way) in SOURCE_FAILS.items()}
 
 
-SSH_LOST = text("ssh: connect to host push.test port 22: Connection timed out")
+SSH_LOST = text("ssh: connect to host github.com port 22: Connection timed out")
 SEVERAL_KEYS = {
     "open then refused": ({"a": ("writes", "open"), "b": ("refused", "open")}, "open"),
     "open then unknown": ({"a": ("writes", "open"), "b": (SSH_LOST, "open")}, "open"),
@@ -733,7 +1219,7 @@ SEVERAL_KEYS = {
 }
 
 
-@scenarios({name: dict(keys=keys) for name, (keys, _) in SEVERAL_KEYS.items()})
+@scenarios({name: NO_LOGIN | dict(keys=keys) for name, (keys, _) in SEVERAL_KEYS.items()})
 def test_a_way_with_several_logins_is_open_when_one_is_and_unknown_before_closed(push_check):
     """Adversarial where: the last try overwrites the ones before it, or a
     refused key hides one that could not be tried."""
@@ -746,7 +1232,7 @@ NOT_FOUND = text("remote: Repository not found.\nfatal: repository '{url}/' not 
 SSH_NOT_FOUND = text("ERROR: Repository not found.")
 CANNOT_SEE = dict(
     stored=NOT_FOUND, gh=NOT_FOUND, GH_TOKEN=NOT_FOUND, agent=SSH_NOT_FOUND, keys={"id_rsa": (SSH_NOT_FOUND, "open")})
-NO_HELPER = text("sh: helper: command not found\n" + NO_ANSWER + "Could not resolve host: push.test")
+NO_HELPER = text("sh: helper: command not found\n" + NO_ANSWER + "Could not resolve host: github.com")
 OWN_ADDRESSES = {"compass": f"git@{HOST}:owner/compass.git", "vault": f"https://{HOST}/owner/vault.git"}
 
 
@@ -828,7 +1314,7 @@ def test_with_no_remote_given_the_repository_and_its_vault_are_checked(push_chec
     assert asked == {root, root / ".compass"}
 
 
-HTTPS_LOST = text("fatal: unable to access '{url}/': Could not resolve host: push.test")
+HTTPS_LOST = text("fatal: unable to access '{url}/': Could not resolve host: github.com")
 
 
 @scenarios({
@@ -859,7 +1345,7 @@ def shifted_base64(token):
     return [base64.b64encode(token[shift:shift + 30].encode()).decode() for shift in range(3)]
 
 
-ECHO = text("fatal: unable to access 'https://x-access-token:{login}@push.test/': bad header {login}")
+ECHO = text("fatal: unable to access 'https://x-access-token:{login}@github.com/': bad header {login}")
 GH_LEAK = new_token()
 
 
@@ -869,15 +1355,17 @@ GH_LEAK = new_token()
     "every failure repeats the login": dict(
         stored=ECHO, gh=ECHO, GH_TOKEN=ECHO, agent=ECHO, keys={"id_rsa": (ECHO, "open")}),
     "gh repeats the login": dict(gh_fails=text(f"failed to use {GH_LEAK}")),
+    "a helper's setting holds the login": ONLY_STORED | dict(helpers=[("global", "", "!inline", "writes")]),
 })
 def test_no_part_of_a_login_is_printed_or_put_on_a_command_line(push_check):
     """Adversarial where: git, ssh or gh repeats the login in its failure and
     the reason passes it on, or the login travels as an argument that every
-    process of the account can read."""
+    process of the account can read, alone or in the setting of a helper."""
     ran = push_check()
     ran["gh repeats the login"].secrets.append(GH_LEAK)
     assert ran["every login writes"].states == every("open")
     assert ran["every failure repeats the login"].states == every("unknown")
+    assert ran["a helper's setting holds the login"].states == every("closed", stored_login="open")
     leaks = []
     for name, result in ran.items():
         places = {"output": result.out, "errors": result.err, "command line": "\n".join(result.command_lines)}
@@ -921,9 +1409,9 @@ def test_the_tries_run_from_an_empty_scratch_repository_that_is_removed(push_che
 
 
 @scenarios({
-    "stored-login": dict(stored="hang", options=("--limit", "10")),
-    "gh-login": dict(gh_fails=text("hang"), options=("--limit", "10")),
-    "ssh-agent": dict(agent="hang", options=("--limit", "10")),
+    "stored-login": dict(stored="hang", options=("--limit", "6")),
+    "gh-login": dict(gh_fails=text("hang"), options=("--limit", "6")),
+    "ssh-agent": dict(agent="hang", options=("--limit", "6")),
 })
 def test_a_try_that_hangs_ends_at_the_limit_with_its_children_and_reads_unknown(push_check):
     """Adversarial where: git is ended but its child keeps the output open, so
