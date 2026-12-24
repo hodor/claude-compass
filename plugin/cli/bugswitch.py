@@ -4,8 +4,9 @@ The switch is `meta/developer.json` in the Compass home (`COMPASS_HOME`, else
 `~/.compass`) and holds `{"vault": "<absolute path of a .compass folder>"}`,
 the vault of the project where Compass is developed. For `developer_vault` a
 file that is missing, unreadable or of another form, and a vault that is no
-folder, mean off. For `asks_before_post` only a missing file means off, so a
-switch that cannot be used never lets a public post through unasked.
+folder, mean off. For `asks_before_post` only a file that is known to be
+missing means off, so a switch that cannot be used or reached never lets a
+public post through unasked.
 """
 
 import json
@@ -39,13 +40,25 @@ def developer_vault():
 
 def asks_before_post():
     """Whether a public post needs a person's yes: something is in the place of
-    the switch file, or nobody can tell."""
-    try:
-        os.lstat(switch_path())
-    except (FileNotFoundError, NotADirectoryError):
+    the switch file, or nobody can tell. The file is known to be missing when
+    the nearest folder above it that exists can be read. A drive or a share
+    that does not answer has no such folder, and a link that leads to one is
+    no folder that can be read."""
+    path = Path(os.path.abspath(switch_path()))
+    for place in (path, *path.parents):
+        try:
+            os.lstat(place)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            return True
+        if place == path:
+            return True
+        try:
+            os.scandir(place).close()
+        except OSError:
+            return True
         return False
-    except OSError:
-        return True
     return True
 
 
