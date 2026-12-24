@@ -41,11 +41,22 @@ transcripts (`test_name (module.Class) ... ok`) and pytest `-v`
 transcripts (`path.py::Class::test_name PASSED`, one line per
 parametrized case) are both understood; anything else - skipped, failed,
 errored, or simply absent - is a finding. A `verify --against-run` call that finds
-nothing wrong marks the checkpoint `landed`, which is what `open-ids`
-excludes: it prints the checkpointed ids of every task whose checkpoint is
-recorded, not `not_required`, and not yet landed - the mechanical
-definition of "no failures outside the open checkpoint set" that this
-plan's suite-green rule depends on everywhere else.
+nothing wrong marks the checkpoint `landed` when the repository's own
+checkout holds the verified state. `open-ids` leaves out landed checkpoints:
+it prints the checkpointed ids of every task whose checkpoint is recorded,
+not `not_required`, and not yet landed - the mechanical definition of "no
+failures outside the open checkpoint set" that the suite-green rule depends
+on.
+
+The verified tree is the one `--tree` names. Without `--tree` it is the
+linked worktree of the repository that the command runs in, if any, else the
+repository's own checkout (the files are read from that checkout either
+way). The checkpoint lands when the verified tree is the repository's own
+checkout, whatever its state, or is the top of another checkout whose HEAD
+is an ancestor of the own checkout's HEAD and which has no uncommitted or
+untracked files. A clean verify of any other tree, such as an unmerged
+worktree, exits 0 and leaves the record as it was; unless the checkpoint has
+already landed, it prints that the checkpoint stays open until the merge.
 
 A test skipped by design on the machine that produced the evidence (a
 POSIX-only test run on Windows) would otherwise keep its checkpoint unlanded.
@@ -71,7 +82,10 @@ recorded in `.compass/tmp/test-checkpoints/TASK-NNN.cycles.jsonl`. The first
 call for a task is cycle 0, the state at fix-loop entry. Later cycles are
 `helpful` (something fixed, nothing new, nothing gone), `harmful` (a new
 failure, or a previously failing test that is no longer present and passing,
-since a vanished or skipped test proves nothing fixed), or `neutral`. The
+since a vanished or skipped test proves nothing fixed), or `neutral`. Each
+cycle also logs the failures it left out as open (`open_failing`), so a
+failure whose checkpoint lands between two cycles counts as still failing,
+never as new. The
 command prints the verdict line and `escalate: yes|no`, yes at cycle 3 or on
 a harmful cycle. An unreadable or testless evidence file exits 1 and appends
 nothing.
@@ -83,7 +97,7 @@ the commit left unchanged, and `verify` classifies every recorded file.
 
 Vault root resolution goes through `vaultlib.find_vault_root`,
 which finds the vault by its `.compass/` directory. Never exits 2; a missing git
-binary, a detached or non-repository working tree, and a corrupt index all
+binary, a non-repository working tree, and a corrupt index all
 report a message on stderr and exit 1 rather than raising.
 """
 
@@ -323,6 +337,43 @@ def _sha256_text(text):
 
 def _iso_now():
     return datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _is_same_directory(first, second):
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return False
+
+
+def _find_cwd_worktree(repo_root):
+    """The linked worktree of `repo_root`'s repository that the command runs
+    in, or None when it runs in `repo_root` or outside that repository."""
+    here = _repo_containing(Path.cwd())
+    if here is None or _is_same_directory(here, repo_root):
+        return None
+    code, out, _ = _run_git(repo_root, ["worktree", "list", "--porcelain"])
+    listed = [line.removeprefix("worktree ").rstrip("\r") for line in out.split("\n") if line.startswith("worktree ")]
+    return here if code == 0 and any(_is_same_directory(here, tree) for tree in listed) else None
+
+
+def _is_held_by_checkout(repo_root, tree):
+    """True when `repo_root`'s checkout holds the state of `tree`: `tree` is
+    that checkout, or is the top of a checkout whose HEAD is an ancestor of
+    its HEAD and which has no uncommitted or untracked files."""
+    if _is_same_directory(tree, repo_root):
+        return True
+    top = _repo_containing(tree)
+    if top is None or not _is_same_directory(top, tree):
+        return False
+    code, head, _ = _run_git(tree, ["rev-parse", "--verify", "HEAD"])
+    if code != 0:
+        return False
+    code, _, _ = _run_git(repo_root, ["merge-base", "--is-ancestor", head.strip(), "HEAD"])
+    if code != 0:
+        return False
+    code, changes, _ = _run_git(tree, ["status", "--porcelain", "--untracked-files=normal"])
+    return code == 0 and not changes.strip()
 
 
 # --------------------------------------------------------------------------
@@ -1265,11 +1316,18 @@ def _run_verify(args):
     _print_report(task, record, findings, list(accepted.values()))
 
     if ok and options["against_run"]:
-        if accepted:
-            record["accepted_skips"] = list(accepted.values())
-        record["landed"] = True
-        record["landed_at"] = _iso_now()
-        _write_record(path, record)
+        verified = tree_root if options["tree"] else _find_cwd_worktree(repo_root) or repo_root
+        if _is_held_by_checkout(repo_root, verified):
+            if accepted:
+                record["accepted_skips"] = list(accepted.values())
+            record["landed"] = True
+            record["landed_at"] = _iso_now()
+            _write_record(path, record)
+        elif not record.get("landed"):
+            sys.stdout.write(
+                f"  the checkpoint stays open until the merge: the HEAD of {_one_line(repo_root)} "
+                f"does not hold the state of {_one_line(verified)}\n"
+            )
 
     return 0 if ok else 1
 
@@ -1368,18 +1426,23 @@ def _load_cycle_log(path):
         return [], None
     rows = []
     try:
-        for line in path.read_text(encoding="utf-8").splitlines():
+        for line in path.read_text(encoding="utf-8").split("\n"):
             if line.strip():
                 rows.append(json.loads(line))
     except (OSError, ValueError) as exc:
         return None, f"unreadable cycle log {path.name}: {exc}"
-    if not all(isinstance(row, dict) and _is_test_pair_list(row.get("failing")) for row in rows):
+    if not all(
+        isinstance(row, dict) and _is_test_pair_list(row.get("failing"))
+        and _is_test_pair_list(row.get("open_failing", []))
+        for row in rows
+    ):
         return None, f"unreadable cycle log {path.name}: a row is not a cycle record"
     return rows, None
 
 
 def _is_test_pair_list(value):
-    """A cycle row's `failing` entry: a list of `[class_or_null, name]` pairs."""
+    """A cycle row's `failing` or `open_failing` entry: a list of
+    `[class_or_null, name]` pairs."""
     return isinstance(value, list) and all(
         isinstance(item, list) and len(item) == 2
         and (item[0] is None or isinstance(item[0], str)) and isinstance(item[1], str)
@@ -1423,8 +1486,12 @@ def _cycle_log_lock(log_path):
         os.close(fd)
 
 
+def _sort_tests(tests):
+    return sorted(tests, key=lambda test: (test[0] or "", test[1]))
+
+
 def _format_tests(tests):
-    ordered = sorted(tests, key=lambda test: (test[0] or "", test[1]))
+    ordered = _sort_tests(tests)
     return ", ".join(f"{class_name}.{name}" if class_name else name for class_name, name in ordered)
 
 
@@ -1484,17 +1551,16 @@ def _append_cycle(task, statuses, vault_root, log_path, counts=None):
         return None, load_error
 
     open_pairs = {(class_name, test) for _, class_name, test in _open_test_ids(vault_root, "cycle", exclude_task=task)}
-    failing = {
-        key for key, status in statuses.items()
-        if status in _FAILING_STATUSES and key not in open_pairs
-    }
+    failing_in_run = {key for key, status in statuses.items() if status in _FAILING_STATUSES}
+    failing = failing_in_run - open_pairs
 
     number = len(rows)
     previous = {tuple(item) for item in rows[-1]["failing"]} - open_pairs if rows else set()
+    was_open = {tuple(item) for item in rows[-1].get("open_failing", [])} - open_pairs if rows else set()
     fixed = {key for key in previous if statuses.get(key) == "ok"}
     gone = {key for key in previous if statuses.get(key) not in ("ok", *_FAILING_STATUSES)}
-    new = failing - previous if rows else set()
-    still = failing & previous if rows else failing
+    new = failing - previous - was_open if rows else set()
+    still = failing & (previous | was_open) if rows else failing
 
     if new or gone:
         verdict = "harmful"
@@ -1506,7 +1572,8 @@ def _append_cycle(task, statuses, vault_root, log_path, counts=None):
 
     rows.append({
         "cycle": number, "recorded_at": _iso_now(), "verdict": verdict,
-        "failing": [list(key) for key in sorted(failing, key=lambda test: (test[0] or "", test[1]))],
+        "failing": [list(key) for key in _sort_tests(failing)],
+        "open_failing": [list(key) for key in _sort_tests(failing_in_run & open_pairs)],
     })
     if counts:
         rows[-1]["counts"] = counts

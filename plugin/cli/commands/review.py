@@ -254,6 +254,12 @@ as the top window goes to its review's bar. A start that finds a running
 service starts nothing and prints the same. The service needs a `.compass` vault (exit 1 without one)
 and no other mode, file or option except `--port`, `--detach` and `--stop`.
 
+With `COMPASS_REVIEW_SERVICE=rust` set, `--serve`, `--editor web` and a send use
+the machine's one service (`reviewmachine.start`): `--serve` attaches this
+project to it, starting it when none answers, prints the same lines and returns,
+whatever `--port` and `--detach` say, and `--stop` releases this project alone.
+Without that value, each project has its own Python service.
+
 `--editor <name>` makes `<name>` (`web`, `obsidian`, `vscode`, `cursor`) the
 editor the project's reviews open in: it writes or replaces the top-level
 `review_editor` line in `.compass/meta/plugin.yaml`, leaving every other line
@@ -1055,6 +1061,14 @@ def _serve(opts):
     import reviewserve
     if opts["stop"]:
         return reviewserve.stop_running(vault)
+    import reviewmachine
+    if reviewmachine.is_selected():
+        info = reviewmachine.start(vault)
+        if info is None:
+            sys.stderr.write("compass review: the service did not start\n")
+            return 1
+        reviewserve.announce(vault, info)
+        return 0
     port = opts["port"] if opts["port"] is not None else reviewserve.default_port()
     if opts["detach"]:
         return reviewserve.run_detached(vault, port)

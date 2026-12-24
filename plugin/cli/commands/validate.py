@@ -24,7 +24,9 @@ every pre-existing shape starts out unrecorded. A block link
 `[[doc#^id]]` whose target resolves to one file with no line ending in `^id`
 is flagged `broken_block_link`. A lesson whose body (the text above its
 `## Record (preserved)` section) runs past the 5-line cap is flagged
-`lesson_body_over_cap`. When the newest row of the `compass drift` run log
+`lesson_body_over_cap`. An open task line in `archive/done.md` whose task
+neither `active.md` nor `backlog.md` holds, and that the done log does not
+also hold checked, is flagged `done_open_task`. When the newest row of the `compass drift` run log
 names a report, one `drift_open` warning names that report.
 """
 
@@ -302,6 +304,65 @@ def _check_drift_open(vault_root, warnings):
             f"drift_open: {'/'.join(drift.DRIFT_DIR)}/{report}: {total} finding(s)")
 
 
+# The lists that hold work still to be done.
+OPEN_WORK_FILES = (sweep.ACTIVE_FILE, "backlog.md")
+TASK_TEXT = re.compile(r"^[\s>]*(?:[-*+]|\d+[.)])\s+\[([ xX])\]\s+(.*)$")
+TASK_ID = re.compile(r"\bTASK-\d+\b")
+
+
+def _task_key(line):
+    """What names the task on a task line: its first TASK-NNN id, else its text
+    after the checkbox with whitespace collapsed. None for any other line."""
+    found = TASK_TEXT.match(line)
+    if not found:
+        return None
+    text = found.group(2)
+    task_id = TASK_ID.search(text)
+    return task_id.group() if task_id else " ".join(text.split()) or None
+
+
+def _unfenced_lines(path):
+    """The lines of the vault file `path` outside fenced code, none when the
+    file is absent."""
+    if not path.is_file():
+        return []
+    lines = vaultlib.read_vault_text(path).split("\n")
+    fenced, _ = vaultlib.fence_mask(lines)
+    return [line for line, in_fence in zip(lines, fenced) if not in_fence]
+
+
+def _accounted_tasks(vault_root):
+    """The keys of the tasks OPEN_WORK_FILES list and of those the done log
+    holds checked."""
+    keys = {
+        _task_key(line)
+        for name in OPEN_WORK_FILES
+        for line in _unfenced_lines(vault_root / name)
+    }
+    for line in _unfenced_lines(vault_root / sweep.DONE_FILE):
+        found = TASK_TEXT.match(line)
+        if found and found.group(1) != " ":
+            keys.add(_task_key(line))
+    keys.discard(None)
+    return keys
+
+
+def _check_done_open_tasks(vault_root, warnings):
+    """Append one `done_open_task` warning, naming the line, per open task line
+    in the done log whose task is neither in the active list or the backlog nor
+    checked in the done log."""
+    path = vault_root / sweep.DONE_FILE
+    if not path.is_file():
+        return
+    lines = vaultlib.read_vault_text(path).split("\n")
+    accounted = _accounted_tasks(vault_root)
+    for index, line in sweep.open_task_lines(lines):
+        if _task_key(line) in accounted:
+            continue
+        warnings.append(
+            f"done_open_task: {sweep.DONE_FILE}:{index + 1}: {line.strip()}")
+
+
 def check_vault(vault_root):
     """Return (errors, warnings), each a list of human-readable strings."""
     errors, warnings = [], []
@@ -363,6 +424,7 @@ def check_vault(vault_root):
     _check_loops_shape(vault_root, layout, warnings)
     _taxonomy_checks(vault_root, records, warnings)
     _check_drift_open(vault_root, warnings)
+    _check_done_open_tasks(vault_root, warnings)
 
     _, active_sections = sweep.collect(vault_root)
     lingering = sum(
@@ -430,6 +492,13 @@ def _active_done_sentence(details):
                 f"them); compass sync moves them to the done list.")
     return (f"{details}: finished tasks are still in the active list; compass sync "
             f"moves them to the done list.")
+
+
+def _done_open_task_sentence(details):
+    location, rest = _split_location(details)
+    which = f": {rest}" if rest else ""
+    return (f"{location}: the done list holds a task that is still open{which}; "
+            f"copy it to the active list if the work is still wanted.")
 
 
 def _unrecorded_shape_sentence(details):
@@ -524,6 +593,7 @@ PLAIN_SENTENCES = {
     "frontmatter_missing_field": _missing_property_sentence,
     "cap_exceeded": _size_limit_sentence,
     "active_done": _active_done_sentence,
+    "done_open_task": _done_open_task_sentence,
     "sizing_unrecorded": _unrecorded_shape_sentence,
     "sizing_orphaned_id": _orphaned_shape_sentence,
     "folder_over_ceiling": _over_ceiling_sentence,

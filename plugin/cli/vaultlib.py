@@ -178,8 +178,9 @@ def all_markdown_files(vault_root):
 
 def attachment_names(vault_root):
     """The names a wikilink or embed reaches a non-markdown vault file by
-    (an image, a `.canvas`, a `.base`): each file's name with its extension
-    and its vault-relative POSIX path. Skips what `all_markdown_files` skips
+    (an image, a `.canvas`, a `.base`): its vault-relative POSIX path and each
+    end of that path down to the bare file name, as Obsidian matches a
+    partial path. Skips what `all_markdown_files` skips
     and every dot-directory, such as `.obsidian/`."""
     vault_root = Path(vault_root)
     skip = {"tmp", "meta", ".annotations"}
@@ -189,8 +190,7 @@ def attachment_names(vault_root):
         if (rel_parts[0] in skip or any(part.startswith(".") for part in rel_parts[:-1])
                 or path.suffix == ".md" or not path.is_file()):
             continue
-        names.add(path.name)
-        names.add("/".join(rel_parts))
+        names.update("/".join(rel_parts[start:]) for start in range(len(rel_parts)))
     return names
 
 

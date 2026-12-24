@@ -2,15 +2,20 @@
 memory, processor cycles while idle, the time the waiting list takes, the time
 from a click to a drawn review, and the bytes a click loads.
 
-    python measure.py --design per-project|machine [--home] [--check] [--rebuild] [--idle-seconds N]
+    python measure.py --design per-project|machine [--home] [--check] [--only FIGURES] [--rebuild]
+                      [--idle-seconds N]
 
 `per-project` measures one service in each project. `machine` measures the one
 service every project attaches to. Each design runs `compass review --serve` in
 each scratch project of `make_projects` and reads what it leaves behind.
 `--home` adds the page for every project (machine only). `--check` compares
-each figure with its budget and exits 1 on a miss. A `per-project` run with
-the full idle window writes `BASELINE.md`, which `--check` takes the memory
-budget from.
+each figure with its budget and exits 1 on a miss. `--only` names figures,
+with commas between them: `--check` compares those alone, and a run that names
+process figures alone asks no review route and runs no tab bench. A
+`per-project` run of every figure
+with the full idle window writes `BASELINE.md`, which `--check` takes the
+memory budget of a `per-project` run from. The `machine` design runs with
+`COMPASS_REVIEW_SERVICE=rust`.
 
 Every process runs under `D:\\compass\\review-machine` with a scratch Compass
 home, on ports outside the range the machine's own review services use, with
@@ -59,6 +64,12 @@ LOADED_BYTES = ("performance.getEntriesByType('navigation').concat(performance.g
 HOME_DRAWN = "document.readyState === 'complete' && !!document.querySelector('a[href*=\"/go/\"]')"
 FIGURES = re.compile(r"^```json\n(.*?)^```", re.M | re.S)
 
+# The figures read from the processes, with no review route.
+PROCESS_FIGURES = ("private_mb", "idle_cpu_s")
+HOME_FIGURES = ("home_list_cold_ms", "home_list_warm_ms", "home_draw_s", "home_page_bytes", "home_tab_cpu_s",
+                "home_tab_heap_mb", "home_open_service_cpu_s", "home_click_ms")
+ALL_FIGURES = (*PROCESS_FIGURES, "list_all_warm_ms", *HOME_FIGURES)
+MACHINE_MEMORY_MB = 10.0
 MEMORY_PER_PROJECT_MB = 0.5
 IDLE_CPU_SECONDS = 0.1
 LIST_WARM_MS = 50
@@ -415,9 +426,10 @@ def measure_home(project, pid, env, rate, idle_seconds):
 
 # ----- the run
 
-def measure(design, projects, env, idle_seconds, with_home):
+def measure(design, projects, env, idle_seconds, with_home, with_lists=True):
     """The figures of `design` over `projects`, the project with the most
-    waiting reviews first."""
+    waiting reviews first. Without `with_lists`, only the processes are
+    measured, and no review route is asked."""
     services, cold, lists = [], [], []
     try:
         for number, project in enumerate(projects):
@@ -426,14 +438,17 @@ def measure(design, projects, env, idle_seconds, with_home):
             services.append(service)
             if service["kind"] != design:
                 raise SystemExit(f"compass review --serve gave a {service['kind']} service, not a {design} one")
+            if not with_lists:
+                continue
             lists.append(wait_list(service, project))
             cold.append((time.perf_counter() - begin) * 1000)
             print(f"  {project['name']}: list full {cold[-1]:.0f} ms after the start", flush=True)
-        warm = [median_ms(lambda: fetch(url), WARM_ASKS) for url in lists]
-        with concurrent.futures.ThreadPoolExecutor(len(lists)) as pool:
-            fan_out = median_ms(lambda: list(pool.map(fetch, lists)), FAN_OUTS)
-        for service, project in zip(services, projects):
-            fetch(review_url(service, project["waiting"][0]))
+        if with_lists:
+            warm = [median_ms(lambda: fetch(url), WARM_ASKS) for url in lists]
+            with concurrent.futures.ThreadPoolExecutor(len(lists)) as pool:
+                fan_out = median_ms(lambda: list(pool.map(fetch, lists)), FAN_OUTS)
+            for service, project in zip(services, projects):
+                fetch(review_url(service, project["waiting"][0]))
 
         rate = read_cycle_rate()
         time.sleep(SETTLE_SECONDS)
@@ -449,20 +464,22 @@ def measure(design, projects, env, idle_seconds, with_home):
             idle = cycles - before[service["pid"]][1]
             rows.append({"name": project["name"], "waiting": len(project["waiting"]), "ended": project["ended"],
                          "private_mb": private, "idle_cycles": idle,
-                         "idle_cpu_s": idle / rate * IDLE_SECONDS / idle_seconds,
-                         "list_cold_ms": cold[number], "list_warm_ms": warm[number]})
-        browser = open_browser()
-        try:
-            for number in (0, 1):
-                url = review_url(services[number], projects[number]["waiting"][0])
-                rows[number]["click_ms"] = click_waiting_links(browser, url)
-                rows[number]["page_bytes"] = page_bytes(url)
-        finally:
-            browser.close()
+                         "idle_cpu_s": idle / rate * IDLE_SECONDS / idle_seconds})
+            if with_lists:
+                rows[-1].update(list_cold_ms=cold[number], list_warm_ms=warm[number])
         figures = {"private_mb": sum(after[pid][0] for pid in set(pids)),
                    "idle_cpu_s": sum(after[pid][1] - before[pid][1] for pid in set(pids))
-                   / rate * IDLE_SECONDS / idle_seconds,
-                   "list_all_warm_ms": fan_out}
+                   / rate * IDLE_SECONDS / idle_seconds}
+        if with_lists:
+            browser = open_browser()
+            try:
+                for number in (0, 1):
+                    url = review_url(services[number], projects[number]["waiting"][0])
+                    rows[number]["click_ms"] = click_waiting_links(browser, url)
+                    rows[number]["page_bytes"] = page_bytes(url)
+            finally:
+                browser.close()
+            figures["list_all_warm_ms"] = fan_out
         if with_home:
             figures.update(measure_home(projects[0]["path"], pids[0], env, rate, idle_seconds))
     finally:
@@ -471,15 +488,22 @@ def measure(design, projects, env, idle_seconds, with_home):
             "cycles_per_second": rate, "figures": figures, "rows": rows}
 
 
-def find_misses(result, baseline):
-    """One line for each figure of `result` over its budget."""
+def find_misses(result, baseline, only=None):
+    """One line for each figure of `result` over its budget. With `only`, those
+    figures alone count, and each one not measured is a line too."""
     figures = result["figures"]
+    unmeasured = [f"{name}: not measured" for name in only or () if name not in figures]
+    if only is not None:
+        figures = {name: value for name, value in figures.items() if name in only}
     budgets = {"idle_cpu_s": IDLE_CPU_SECONDS, "home_list_warm_ms": LIST_WARM_MS, "home_page_bytes": PAGE_BYTES,
                "home_draw_s": DRAW_PAGE_SECONDS, "home_tab_cpu_s": IDLE_CPU_SECONDS}
-    largest = max(baseline["rows"], key=lambda row: row["waiting"])
-    budgets["private_mb"] = largest["private_mb"] + MEMORY_PER_PROJECT_MB * (result["projects"] - 1)
-    return [f"{name}: {figures[name]:.3f} is over the budget of {budget:.3f}"
-            for name, budget in budgets.items() if name in figures and figures[name] > budget]
+    if result["design"] == "machine":
+        budgets["private_mb"] = MACHINE_MEMORY_MB
+    else:
+        largest = max(baseline["rows"], key=lambda row: row["waiting"])
+        budgets["private_mb"] = largest["private_mb"] + MEMORY_PER_PROJECT_MB * (result["projects"] - 1)
+    return unmeasured + [f"{name}: {figures[name]:.3f} is over the budget of {budget:.3f}"
+                         for name, budget in budgets.items() if name in figures and figures[name] > budget]
 
 
 def read_baseline():
@@ -490,7 +514,12 @@ def read_baseline():
 
 
 def describe_rows(result, tabs):
-    """The report of a run: the measured rows as Markdown."""
+    """The report of a run: the measured rows as Markdown, or one line for a
+    run of the process figures alone."""
+    if "list_all_warm_ms" not in result["figures"]:
+        return (f"{result['projects']} projects, {result['processes']} processes: "
+                f"{result['figures']['private_mb']:.1f} private MB, "
+                f"{result['figures']['idle_cpu_s']:.3f} idle processor s per 10 min")
     rows = result["rows"]
     largest, others = rows[0], rows[1:]
 
@@ -567,11 +596,18 @@ def parse_args(argv):
     parser.add_argument("--design", choices=("per-project", "machine"), required=True)
     parser.add_argument("--home", action="store_true", help="also measure the page for every project")
     parser.add_argument("--check", action="store_true", help="exit 1 when a figure is over its budget")
+    parser.add_argument("--only", type=lambda text: tuple(text.split(",")),
+                        help=f"the figures to check, with commas between them: {', '.join(ALL_FIGURES)}")
     parser.add_argument("--rebuild", action="store_true", help="build the scratch projects again")
     parser.add_argument("--idle-seconds", type=int, default=IDLE_SECONDS)
     args = parser.parse_args(argv)
     if args.home and args.design != "machine":
         parser.error("--home goes with --design machine")
+    for name in args.only or ():
+        if name not in ALL_FIGURES:
+            parser.error(f"--only names no figure {name!r}")
+        if name in HOME_FIGURES and not args.home:
+            parser.error(f"--only {name} goes with --home")
     if args.idle_seconds < 1:
         parser.error("--idle-seconds is at least 1")
     return args
@@ -581,24 +617,31 @@ def main(argv=None):
     args = parse_args(argv)
     _kernel()
     env = use_scratch()
-    baseline = read_baseline() if args.check else None
+    if args.design == "machine":
+        env["COMPASS_REVIEW_SERVICE"] = "rust"
+    else:
+        env.pop("COMPASS_REVIEW_SERVICE", None)
+    baseline = read_baseline() if args.check and args.design == "per-project" else None
     import make_projects
     import tabs as tab_bench
-    open_browser().close()
+    with_lists = args.home or args.only is None or not set(args.only) <= set(PROCESS_FIGURES)
+    if with_lists:
+        open_browser().close()
     projects = make_projects.build(SCRATCH / "projects", rebuild=args.rebuild)
-    result = measure(args.design, projects, env, args.idle_seconds, args.home)
+    result = measure(args.design, projects, env, args.idle_seconds, args.home, with_lists)
     print(describe_rows(result, None), flush=True)
-    if args.design == "per-project":
+    if args.design == "per-project" and with_lists:
         opened = tab_bench.run(BASELINE_TABS, env)
         print(f"{opened['tabs']} tabs of one project: {opened['drawn']} drew, {opened['updated']} got a live update")
         if args.idle_seconds == IDLE_SECONDS:
             BASELINE.write_text(describe_baseline(result, opened), encoding="utf-8", newline="\n")
             print(f"wrote {BASELINE}")
         else:
-            print(f"{BASELINE.name} is written by a run with the full idle window of {IDLE_SECONDS} s")
+            print(f"{BASELINE.name} is written by a run of every figure with the full idle window of "
+                  f"{IDLE_SECONDS} s")
     if not args.check:
         return 0
-    misses = find_misses(result, baseline)
+    misses = find_misses(result, baseline, args.only)
     for miss in misses:
         print(miss)
     return 1 if misses else 0

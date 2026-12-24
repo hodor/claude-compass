@@ -46,7 +46,7 @@ KNOWN_CODES = {
     "sizing_unrecorded", "sizing_orphaned_id", "folder_over_ceiling",
     "empty_scope", "taxonomy_hints", "unclassified_root_folder",
     "loop_misshapen", "broken_block_link", "lesson_body_over_cap",
-    "drift_open",
+    "drift_open", "done_open_task",
 }
 
 # What the table's sentence for a code must say, as a lowercase fragment that
@@ -68,6 +68,7 @@ SENTENCE_FRAGMENT = {
     "loop_misshapen": "loop",
     "lesson_body_over_cap": "preserved record",
     "drift_open": "report",
+    "done_open_task": "still open",
 }
 
 # Coined terms the Terms table replaces, found in prose a person reads.

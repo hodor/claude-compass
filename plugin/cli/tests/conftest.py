@@ -22,9 +22,12 @@ a service of its own.
 
 No test reaches the machine's own review service or Compass home:
 `COMPASS_REVIEW_PORT` points every review service the run starts at a free
-scratch port far from 8770, `COMPASS_HOME` points at an empty folder of the
-run, and a test that spawns a service asked to search from 8770's range fails
-at teardown.
+scratch port far from 8770, `COMPASS_REVIEW_HOME_PORT` names a scratch main
+port for the machine's service, `COMPASS_HOME` points at an empty folder of the
+run, and a test that spawns a service asked to search from 8770's range, or to
+take a main port from 8760 to 8969, fails at teardown.
+`COMPASS_REVIEW_SERVICE` is unset, so a test selects the machine's service
+itself.
 
 No test writes into the repository's own vault: the station log, the subagent
 capture files and the capture state are write-guarded, and a test that reaches
@@ -127,28 +130,38 @@ def _scratch_port_base():
 # code reads is an empty folder of the run.
 SCRATCH_PORT = _scratch_port_base()
 os.environ["COMPASS_REVIEW_PORT"] = str(SCRATCH_PORT)
+SCRATCH_MAIN_PORT = _scratch_port_base()
+os.environ["COMPASS_REVIEW_HOME_PORT"] = str(SCRATCH_MAIN_PORT)
+os.environ.pop("COMPASS_REVIEW_SERVICE", None)
 SCRATCH_HOME = Path(tempfile.mkdtemp(prefix="compass-test-home-"))
 atexit.register(shutil.rmtree, SCRATCH_HOME, True)
 os.environ["COMPASS_HOME"] = str(SCRATCH_HOME)
 OWNER_PORTS = range(8770, 8770 + 200)
+OWNER_MAIN_PORTS = range(8760, 8970)
 
 
 def asks_owner_port(argv):
-    """Whether `argv` starts a review service searching from a port in
-    OWNER_PORTS."""
+    """Whether `argv` starts a Python review service searching from a port in
+    OWNER_PORTS, or the review service binary on a main port in
+    OWNER_MAIN_PORTS."""
     argv = [str(part) for part in argv]
-    if "--serve" not in argv or "--port" not in argv:
+    if "--port" not in argv:
+        return False
+    if "--serve" in argv:
+        owned = OWNER_PORTS
+    elif "serve" in argv:
+        owned = OWNER_MAIN_PORTS
+    else:
         return False
     index = argv.index("--port") + 1
-    return index < len(argv) and argv[index].isdigit() and int(argv[index]) in OWNER_PORTS
+    return index < len(argv) and argv[index].isdigit() and int(argv[index]) in owned
 
 
 @pytest.fixture(autouse=True)
 def no_owner_review_port(monkeypatch):
-    """Fail a test that starts a review service process asked to search from
-    a port in the machine's own review range, 8770 and the ports a start
-    searches above it. Yields the record of refused starts; a test that
-    expects one clears it."""
+    """Fail a test that starts a review service process asked to take a port
+    in the machine's own review range (`asks_owner_port`). Yields the record of
+    refused starts; a test that expects one clears it."""
     import reviewserve
 
     asked = []
@@ -162,7 +175,9 @@ def no_owner_review_port(monkeypatch):
 
     monkeypatch.setattr(reviewserve, "spawn_service", spawn)
     os.environ["COMPASS_REVIEW_PORT"] = str(SCRATCH_PORT)
+    os.environ["COMPASS_REVIEW_HOME_PORT"] = str(SCRATCH_MAIN_PORT)
     os.environ["COMPASS_HOME"] = str(SCRATCH_HOME)
+    os.environ.pop("COMPASS_REVIEW_SERVICE", None)
     yield asked
     if asked:
         pytest.fail("test started a review service on the machine's review port: " + "; ".join(asked))
