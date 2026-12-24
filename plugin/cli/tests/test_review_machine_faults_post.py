@@ -869,3 +869,40 @@ def test_a_project_that_comes_back_during_the_look_behind_a_link_keeps_its_entry
         assert recorded in world.read_ports(), "the entry of a project that came back was dropped"
     finally:
         link.rmdir()
+
+
+SKIPPED_LOOK = pytest.mark.xfail(reason="at most 4 looks behind a link run at once and the rest are skipped "
+                                        "in record order", strict=False)
+
+
+@pytest.mark.parametrize("healthy", [3, pytest.param(4, marks=SKIPPED_LOOK), pytest.param(40, marks=SKIPPED_LOOK)])
+def test_a_gone_linked_project_recorded_after_healthy_ones_is_dropped(world, tmp_path, healthy):
+    """Adversarial where: only so many looks behind a link run at once and the
+    rest are skipped in record order, so a gone project recorded after many
+    present ones is never looked at."""
+    world.start(world.project())
+    real = tmp_path / "real"
+    for number in range(healthy):
+        (real / f"p{number:02d}" / ".compass").mkdir(parents=True)
+    (real / "gone").mkdir(parents=True)
+    link = link_to(tmp_path / "linked", real)
+    try:
+        add_to_record(world, **{str(link / f"p{number:02d}" / ".compass"): world.first_port + 100 + number
+                                for number in range(healthy)})
+        gone = str(link / "gone" / ".compass")
+        add_to_record(world, **{gone: world.first_port + 99})
+        newcomers = [world.project() for _ in range(10)]
+
+        attaches = 0
+        for project in newcomers:
+            world.attach(project)
+            attaches += 1
+            if wait_until(lambda: gone not in world.read_ports(), 0.5):
+                break
+
+        print(f"{healthy} healthy linked projects: gone entry dropped after {attaches} attach(es): "
+              f"{gone not in world.read_ports()}")
+        assert gone not in world.read_ports(), f"the gone project stays recorded after {attaches} attaches"
+        assert len([held for held in world.read_ports() if "linked" in held]) == healthy
+    finally:
+        link.rmdir()
