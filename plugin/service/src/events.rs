@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
-use std::{fs, mem};
+use std::{fs, io, iter, mem};
 
 use sha2::{Digest, Sha256};
 
@@ -23,7 +23,7 @@ use crate::session::{
     tour_plan,
 };
 use crate::status::{AnswerState, Shown};
-use crate::waiting::{Listing, Meta, NoPage, REQUEST, Reader, Standing, beside, read_object};
+use crate::waiting::{Listing, Meta, NoPage, REQUEST, Reader, Standing, beside};
 use crate::{fault, proof};
 
 pub const ROUTES: &[Route] = &[
@@ -144,17 +144,22 @@ pub struct Kept {
     pages: HashMap<String, KeptPage>,
     /// When age next ends a review, in seconds since the epoch.
     next_end: f64,
-    /// The changed request files that another program kept from being read, and
-    /// when to read them again.
+    /// Whether a notes file changed that the waiting list has not taken in.
+    is_behind: bool,
+    /// The changed files that another program kept from being read, and when to
+    /// read them again.
     unread: Option<(Vec<String>, Instant)>,
     pause: Pause,
 }
 
 impl Kept {
-    /// Keeps those of the changed files `names` that are requests nobody can read
-    /// yet, whose reviews the waiting list lacks until then.
+    /// Keeps those of the changed files `names` that nobody can read yet, which
+    /// the waiting list lacks until then.
     fn keep_unread(&mut self, review: &Path, mut names: Vec<String>) {
-        names.retain(|name| name.ends_with(REQUEST) && read_object(&review.join(to_os(name))).is_err());
+        names.retain(|name| {
+            let is_absent = |error: io::Error| error.kind() == io::ErrorKind::NotFound;
+            name.ends_with(".json") && fs::File::open(review.join(to_os(name))).is_err_and(|error| !is_absent(error))
+        });
         self.unread = self.pause.next(!names.is_empty()).map(|pause| (names, Instant::now() + pause));
     }
 
@@ -223,10 +228,16 @@ impl FolderLook {
         }
         let is_new = !names.is_empty();
         let held = LOOK.take().filter(|look| !is_new && look.at.elapsed() < LOOK_LASTS);
-        // The list and the reviews that are over follow from the other files.
-        files.forget(names.iter().map(String::as_str).filter(|name| is_said(name)));
+        if is_new {
+            kept.unread.take().into_iter().for_each(|(unread, _)| names.extend(unread));
+            files.forget(names.iter().map(String::as_str));
+            kept.keep_unread(files.review_folder(), names.clone());
+        }
+        // Which reviews are over follows from the other files.
+        kept.is_behind |= names.iter().any(|name| is_said(name));
         names.retain(|name| !is_said(name));
         if !names.is_empty() {
+            kept.is_behind = false;
             list.take_changes(files, names.iter().map(String::as_str));
             let open = files.list_open().0;
             let is_open = |id: &str| open.iter().any(|(held, _)| held == id);
@@ -234,10 +245,6 @@ impl FolderLook {
             kept.pages.retain(|notes, _| notes.split_once(".notes.").is_some_and(|(id, _)| is_open(id)));
             let ends = open.iter().filter_map(|(_, ends)| *ends);
             kept.next_end = ends.filter(|&end| end > now).fold(f64::INFINITY, f64::min);
-            if let Some((unread, _)) = kept.unread.take() {
-                names.extend(unread);
-            }
-            kept.keep_unread(files.review_folder(), names);
         }
         let look = held.unwrap_or_else(|| {
             let (at, listing) = (Instant::now(), files.list_folder());
@@ -287,6 +294,8 @@ fn is_said(name: &str) -> bool {
 struct ReviewLook {
     /// The name of its request file.
     name: String,
+    /// Whether a file of the review was kept from being read.
+    is_unread: Cell<bool>,
     is_held: OnceCell<bool>,
     works: OnceCell<bool>,
     answer: OnceCell<Option<(AnswerState, usize)>>,
@@ -299,11 +308,20 @@ impl ReviewLook {
     /// so that its status cannot be judged.
     fn is_held(&self, reader: &mut Reader<'_>) -> bool {
         *self.is_held.get_or_init(|| {
-            let (listing, folder) = (reader.listing, reader.review);
+            let was_whole = mem::replace(&mut reader.is_whole, true);
             let prefix = beside(&self.name, ".notes.");
-            let mut notes = listing.starting(&prefix).filter(|file| file.ends_with(".json"));
-            notes.any(|file| reader.object(file).is_none() && read_object(&folder.join(to_os(file))).is_err())
+            for file in reader.listing.starting(&prefix).filter(|file| file.ends_with(".json")) {
+                reader.object(file);
+            }
+            !mem::replace(&mut reader.is_whole, was_whole)
         })
+    }
+
+    /// Whether a file of the review was kept from being read by `reader` or by a
+    /// check before it, so that what is told of the review may be old.
+    fn is_unread(&self, reader: &Reader<'_>) -> bool {
+        self.is_unread.set(self.is_unread.get() || !reader.is_whole);
+        self.is_unread.get()
     }
 
     fn compass_works(&self, reader: &mut Reader<'_>) -> bool {
@@ -548,6 +566,7 @@ impl Check for Stream {
             }
         }
         out.append(&mut moves);
+        let is_unread = is_unread || review.is_unread(&reader);
         let again = self.pause.next(is_held || is_unread).or_else(|| {
             let now = reader.now;
             find_soonest([review.judge_again(&mut reader), ends.map(|end| wait_for_end(end, now))])
@@ -619,7 +638,9 @@ impl Bar {
         // The questions on the pages of an answered review change with no file of
         // the review folder.
         if self.seen.is_some() && !look.has_caught_up.replace(true) {
-            ground.wakes |= list.catch_up(files, true);
+            let is_behind = mem::take(&mut viewers.kept.is_behind);
+            ground.wakes |=
+                if is_behind { list.take_changes(files, iter::once("")) } else { list.catch_up(files, true) };
         }
         if let Some(news) = self.seen.and_then(|seen| list.format_news(seen, Some(&self.review))) {
             return Ok(format!("{{\"move\": null, \"waiting\": {news}}}"));
@@ -630,12 +651,15 @@ impl Bar {
         let mut again = [end, self.seen.and_then(|_| kept.read_again()), None, None];
         if let Some(mark) = &self.mark {
             let review = look.review(&self.review);
-            if let Some(pause) = self.pause.next(review.is_held(&mut reader)) {
-                return Err(Some(pause));
+            let is_held = review.is_held(&mut reader);
+            if !is_held {
+                let present = review.mark(&mut reader);
+                if present != mark {
+                    return Ok(format!("{{\"move\": null, \"changed\": \"{present}\"}}"));
+                }
             }
-            let present = review.mark(&mut reader);
-            if present != mark {
-                return Ok(format!("{{\"move\": null, \"changed\": \"{present}\"}}"));
+            if let Some(pause) = self.pause.next(is_held || review.is_unread(&reader)) {
+                return Err(Some(pause));
             }
             again[2] = review.judge_again(&mut reader);
             if let Standing::Open(Some(end)) = reader.standing(&review.name, &self.review) {
@@ -934,6 +958,45 @@ mod tests {
         let (text, ends, _) = desk.check(&mut bar);
         assert!(text.contains(later) && ends, "{text}");
         assert!(desk.memory.viewers.kept.unread.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_reply_in_a_notes_file_that_is_held_is_told_once_it_is_free() {
+        let mut desk = Desk::new("notes-held");
+        desk.put(".notes.0.json", NOTES);
+        let mut stream = desk.open(open_stream, "");
+        assert_eq!(desk.hear(&mut stream), EVERY_TYPE);
+        desk.put(".notes.0.json", &NOTES.replace("\"1\"", "\"three\"").replace("done", "working"));
+        let held = hold_file(&desk.project.vault.join(format!("tmp/review/{ID}.notes.0.json")));
+        assert_eq!(desk.check(&mut stream), (String::new(), false, Some(HELD_PAUSE)));
+        assert_eq!(desk.check(&mut stream), (String::new(), false, Some(HELD_PAUSE * 2)));
+        drop(held);
+        std::thread::sleep(LOOK_LASTS);
+        assert_eq!(desk.hear(&mut stream), ["replies", "status"]);
+    }
+
+    #[test]
+    fn an_answer_kept_in_the_notes_takes_a_review_off_the_list_of_the_bars() {
+        let mut desk = Desk::new("answered");
+        let (vault, other) = (desk.project.vault.clone(), "20261111T090000-abc002");
+        let request = format!(r#"{{"id": "{other}", "surface": "web", "file": "specs/b.html", "revisable": true}}"#);
+        write_file(&vault, &format!("tmp/review/{other}.request.json"), &request);
+        write_file(&vault, &format!("tmp/review/{other}.verdict.json"), r#"{"verdict": "approved"}"#);
+        write_file(&vault, "specs/b.html", PAGE);
+        let mut first = desk.open(open_live, "page=abcdefgh");
+        desk.check(&mut first);
+        assert_eq!(desk.memory.list.count(Some(ID)), 1);
+        let mut bar = desk.open(open_live, &format!("page=abcdefgh&seen={}", desk.memory.list.version()));
+        assert_eq!(desk.check(&mut bar).0, "");
+        let notes = format!("{other}.notes.0.json");
+        write_file(&vault, &format!("tmp/review/{notes}"), r#"{"answers": {"q1": {"choice": "yes"}}}"#);
+        desk.memory.changed.push(notes);
+        // A stream that is checked first leaves the list to the bar.
+        let mut stream = desk.open(open_stream, "");
+        desk.check(&mut stream);
+        let (text, ends, _) = desk.check(&mut bar);
+        assert!(text.contains(other) && ends && desk.memory.list.count(Some(ID)) == 0, "{text}");
     }
 
     #[cfg(windows)]
