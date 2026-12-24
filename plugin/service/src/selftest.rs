@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use mio::{Events, Poll, Token, Waker};
 
+use crate::fault;
 use crate::watch::{Folders, Told};
 
 /// The longest a hold waits for its watch to be in place.
@@ -80,16 +81,20 @@ pub fn follow(folders: &[OsString]) -> io::Result<()> {
     }
     let (queue, lines) = channel();
     let waker = Arc::clone(&watching.waker);
-    thread::Builder::new().name("stdin".into()).spawn(move || {
-        for line in io::stdin().lock().lines().map_while(Result::ok) {
-            if queue.send(line).is_err() || waker.wake().is_err() {
-                return;
+    fault::spawn(
+        "stdin",
+        fault::WIDE_STACK,
+        Box::new(move || {
+            for line in io::stdin().lock().lines().map_while(Result::ok) {
+                if queue.send(line).is_err() || waker.wake().is_err() {
+                    return;
+                }
             }
-        }
-        // The loop wakes to find the queue closed.
-        drop(queue);
-        let _ = waker.wake();
-    })?;
+            // The loop wakes to find the queue closed.
+            drop(queue);
+            let _ = waker.wake();
+        }),
+    )?;
     say("ready")?;
     loop {
         let mut news = Vec::new();

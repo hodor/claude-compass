@@ -11,7 +11,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use mio::Waker;
@@ -250,13 +249,17 @@ impl Asking {
             return Err(io::Error::other("too many folders do not answer"));
         }
         let (asking, path) = (self.clone(), folder.to_path_buf());
-        thread::Builder::new().name(name.into()).stack_size(128 * 1024).spawn(move || {
-            #[cfg(test)]
-            while path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(UNANSWERING)) {
-                thread::park();
-            }
-            answer(&path, asking);
-        })?;
+        fault::spawn(
+            name,
+            128 * 1024,
+            Box::new(move || {
+                #[cfg(test)]
+                while path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(UNANSWERING)) {
+                    std::thread::park();
+                }
+                answer(&path, asking);
+            }),
+        )?;
         folders.insert(folder.to_path_buf(), vec![ask]);
         Ok(())
     }
@@ -288,7 +291,7 @@ mod windows {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
-    use std::thread::{self, JoinHandle};
+    use std::thread::JoinHandle;
     use std::time::Instant;
 
     use mio::Waker;
@@ -414,10 +417,11 @@ mod windows {
             let (change_queue, changes) = channel();
             let gone = Arc::new(AtomicBool::new(false));
             let ended = Arc::clone(&gone);
-            let thread = thread::Builder::new()
-                .name("watch".into())
-                .stack_size(128 * 1024)
-                .spawn(move || serve(port as HANDLE, command_queue, change_queue, waker, &ended))?;
+            let thread = fault::spawn(
+                "watch",
+                128 * 1024,
+                Box::new(move || serve(port as HANDLE, command_queue, change_queue, waker, &ended)),
+            )?;
             let (asked, asking) = (HashMap::new(), Asking::default());
             Ok(Self { port, commands, changes, thread: Some(thread), asked, asking, gone })
         }
@@ -704,7 +708,7 @@ mod portable {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, channel, sync_channel};
     use std::sync::{Arc, Mutex};
-    use std::thread::{self, JoinHandle};
+    use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
     use mio::Waker;
@@ -855,28 +859,32 @@ mod portable {
             let (looks, queued) = channel::<Look>();
             let waiting = Waiting::default();
             let (looker, told) = (reader.clone(), Arc::clone(&waiting));
-            thread::Builder::new().name("look".into()).spawn(move || {
-                for Look { path, ends, folders } in queued {
-                    let tell = || {
-                        let watched = lock(&looker.known).contains_key(&path);
-                        looker.tell(&path, ends, watched);
-                    };
-                    if fault::guard(Context::Service, tell).is_none() {
-                        tell_any_file(&looker.known, &looker.changes, None);
-                    }
-                    let mut waiting = lock(&told);
-                    for folder in folders {
-                        if let Entry::Occupied(mut count) = waiting.entry(folder) {
-                            *count.get_mut() -= 1;
-                            if *count.get() == 0 {
-                                count.remove();
+            fault::spawn(
+                "look",
+                fault::WIDE_STACK,
+                Box::new(move || {
+                    for Look { path, ends, folders } in queued {
+                        let tell = || {
+                            let watched = lock(&looker.known).contains_key(&path);
+                            looker.tell(&path, ends, watched);
+                        };
+                        if fault::guard(Context::Service, tell).is_none() {
+                            tell_any_file(&looker.known, &looker.changes, None);
+                        }
+                        let mut waiting = lock(&told);
+                        for folder in folders {
+                            if let Entry::Occupied(mut count) = waiting.entry(folder) {
+                                *count.get_mut() -= 1;
+                                if *count.get() == 0 {
+                                    count.remove();
+                                }
                             }
                         }
+                        drop(waiting);
+                        let _ = looker.waker.wake();
                     }
-                    drop(waiting);
-                    let _ = looker.waker.wake();
-                }
-            })?;
+                }),
+            )?;
             Ok(Self { reader, looks, waiting, gone })
         }
 
@@ -933,7 +941,7 @@ mod portable {
             }
             #[cfg(all(test, target_os = "linux"))]
             if event.paths.iter().any(|path| path.ends_with(DEADLY)) {
-                *lock(&DIED_ON) = thread::current().name().map(str::to_string);
+                *lock(&DIED_ON) = std::thread::current().name().map(str::to_string);
                 panic!("the test ends notify's thread");
             }
             if fault::guard(Context::Service, || self.tell(&event)).is_none() {
@@ -964,7 +972,7 @@ mod portable {
     #[cfg(all(test, target_os = "linux"))]
     fn hang_on(folder: &Path, name: &str) {
         while folder.ends_with(name) {
-            thread::park();
+            std::thread::park();
         }
     }
 
@@ -1165,15 +1173,19 @@ mod portable {
             let (placed, calling) = (HashMap::new(), Calling::default());
             let timer = Arc::clone(&calling);
             let mut system = System { inner, known, placed, changes: queue, waker, stopped: false, calling: timer };
-            let thread = thread::Builder::new().name("watch".into()).spawn(move || {
-                fault::guard(Context::Service, || system.serve(&command_queue));
-                // A command sent from here on fails, so its sender knows.
-                drop(command_queue);
-                ended.store(true, Ordering::Release);
-                let _ = system.waker.wake();
-                // `notify` panics on dropping a watcher whose own thread died.
-                fault::guard(Context::Service, move || drop(system));
-            })?;
+            let thread = fault::spawn(
+                "watch",
+                fault::WIDE_STACK,
+                Box::new(move || {
+                    fault::guard(Context::Service, || system.serve(&command_queue));
+                    // A command sent from here on fails, so its sender knows.
+                    drop(command_queue);
+                    ended.store(true, Ordering::Release);
+                    let _ = system.waker.wake();
+                    // `notify` panics on dropping a watcher whose own thread died.
+                    fault::guard(Context::Service, move || drop(system));
+                }),
+            )?;
             let (asked, asking) = (HashMap::new(), Asking::default());
             Ok(Self { commands, changes, thread, gone, late: None, asked, asking, calling, looking })
         }

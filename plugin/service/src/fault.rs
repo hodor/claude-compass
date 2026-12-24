@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, TryLockError};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::pypath::normcase;
@@ -76,6 +76,15 @@ pub fn guard<T>(context: Context, work: impl FnOnce() -> T) -> Option<T> {
     done.ok()
 }
 
+/// The stack of a thread that asks for no other size.
+pub const WIDE_STACK: usize = 2 * 1024 * 1024;
+
+/// Starts the thread `name` with a stack of `stack` bytes. Every thread starts
+/// here, so the binary holds one copy of what the start of one takes.
+pub fn spawn(name: &str, stack: usize, work: Box<dyn FnOnce() + Send>) -> io::Result<JoinHandle<()>> {
+    thread::Builder::new().name(name.into()).stack_size(stack).spawn(work)
+}
+
 /// The time since the first call of this function, in milliseconds, from 1.
 fn now_ms() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
@@ -101,9 +110,14 @@ pub struct Progress {
 impl Progress {
     /// How long until the latest read is over its limit, zero once it is.
     pub fn time_left(&self) -> Duration {
+        READ_LIMIT.saturating_sub(self.read_time())
+    }
+
+    /// How long the latest read has taken, zero while none is waited for.
+    pub fn read_time(&self) -> Duration {
         match self.read_at.load(Ordering::Acquire) {
-            0 | RESTING => READ_LIMIT,
-            at => READ_LIMIT.saturating_sub(Duration::from_millis(now_ms().saturating_sub(at))),
+            0 | RESTING => Duration::ZERO,
+            at => Duration::from_millis(now_ms().saturating_sub(at)),
         }
     }
 }
@@ -230,7 +244,7 @@ pub fn write_project_apart(vault: PathBuf, message: String) {
     apart.push((name.clone(), VecDeque::from([line])));
     drop(apart);
     let of = name.clone();
-    if thread::Builder::new().name("log".into()).spawn(move || write_waiting(&vault, &of)).is_err() {
+    if spawn("log", WIDE_STACK, Box::new(move || write_waiting(&vault, &of))).is_err() {
         APART.lock().unwrap_or_else(PoisonError::into_inner).retain(|(held, _)| *held != name);
     }
 }
@@ -387,8 +401,8 @@ pub mod inject {
     pub const ROUTES: &[Route] = &[
         row("POST", Shape::Bar("fault-write"), Lane::Write, Body::Open(1024 * 1024), write),
         row("POST", Shape::Bar("fault-write-large"), Lane::Write, Body::Open(4 * 1024 * 1024), write),
-        row("GET", Shape::Bar("fault-part"), Lane::Read, Body::None, send_part),
-        row("GET", Shape::Bar("fault-asset"), Lane::Read, Body::None, send_asset),
+        row("GET", Shape::Bar("fault-part"), Lane::Page, Body::None, send_part),
+        row("GET", Shape::Bar("fault-asset"), Lane::Page, Body::None, send_asset),
         row("GET", Shape::Page("fault-held"), Lane::Read, Body::None, hold),
     ];
 
@@ -438,7 +452,8 @@ pub mod inject {
         Ok(Served::Answer(Answer { kind: "application/octet-stream", body, ..Answer::refusal(200) }))
     }
 
-    /// Tells its page of each check.
+    /// Tells its page of each check, and adds a line to `tmp/fault-left` when the
+    /// page has left.
     struct Teller {
         again: Option<Duration>,
     }
@@ -448,6 +463,12 @@ pub mod inject {
             let ends = ground.project.vault.join("tmp").join("fault-end").exists();
             let bytes = if ends { b"data: end\n\n".to_vec() } else { b"data: check\n\n".to_vec() };
             News { bytes, ends, again: self.again }
+        }
+
+        fn leave(&mut self, ground: &mut Ground<'_>) {
+            let left = ground.project.vault.join("tmp").join("fault-left");
+            let file = OpenOptions::new().append(true).create(true).open(left);
+            let _ = file.and_then(|mut file| file.write_all(b"left\n"));
         }
     }
 
