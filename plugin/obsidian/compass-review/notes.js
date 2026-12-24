@@ -1093,10 +1093,9 @@
       place: null,
       view: null,
       suppressClick: false,
-      // Whether the page was loaded with the note, and the keys of the human's messages in the last
-      // copy of it known to be stored, null while no save of it is.
+      // Whether the page was loaded with the note, and whether a save that held it is known to be stored.
       loaded: false,
-      stored: null,
+      stored: false,
     };
     adoptConfidenceWords(note);
     const stamp = parseStamp(note.confidenceAt);
@@ -1679,21 +1678,21 @@
     }
 
     const humanKeys = (list) => list.filter((m) => m && m.author === "human").map(messageKey);
-    // The saves of notes the host did not confirm yet: rev -> note id -> the keys it held.
+    // The saves of notes the host did not confirm yet: rev -> the ids of the notes it held.
     const unheard = new Map();
 
     function confirmSave(saved) {
       const held = unheard.get(saved);
       if (!held) return;
       storedRev = Math.max(storedRev, saved);
-      for (const n of notes) if (held.has(n.id)) n.stored = held.get(n.id);
+      for (const n of notes) if (held.has(n.id)) n.stored = true;
       for (const earlier of [...unheard.keys()]) if (earlier <= saved) unheard.delete(earlier);
     }
 
     function commit() {
       rev += 1;
       notesRev = rev;
-      unheard.set(rev, new Map(notes.map((n) => [n.id, humanKeys(n.messages.concat(n.removed))])));
+      unheard.set(rev, new Set(notes.map((n) => n.id)));
       hintEl.hidden = true;
       post({ type: "notes", rev, notes: notes.map(serialize) });
       updateSaveState();
@@ -3268,15 +3267,15 @@
 
     // Whether the file's note `entry` is another page's, stored under the id this page gave its note
     // `n`. A note the page was loaded with is the file's, and so is one that holds words said here, those
-    // deleted since included. Of the others, a note that was stored with words would hold them; one
-    // stored with none is told by the host under its own id; one not known to be stored is not in the
-    // file. An entry with no place and no words of the human names a note without describing it.
+    // deleted since included. Of the others, only a mark that is known to be stored and has no words here
+    // is this one: words said here would be in the file, and a note not known to be stored is not. An
+    // entry with no place and no words of the human names a note without describing it.
     function isAnothers(n, entry) {
       if (n.loaded || !Array.isArray(entry.messages)) return false;
       const words = humanKeys(entry.messages.map(cleanMessage).concat(cleanRemoved(entry.removed)));
       if (words.length === 0 && !isObject(entry.anchor)) return false;
-      if (humanKeys(n.messages.concat(n.removed)).some((key) => words.includes(key))) return false;
-      return n.stored === null || n.stored.length > 0;
+      const own = humanKeys(n.messages.concat(n.removed));
+      return !own.some((key) => words.includes(key)) && (own.length > 0 || !n.stored);
     }
 
     function mergeReplies(entry) {

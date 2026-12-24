@@ -3012,6 +3012,18 @@ describe("layer adversarial: nothing the human wrote is lost", () => {
     assert.deepEqual(savedNote(ctx, id).messages.map((m) => m.text).sort(), ["an answer", "from here", "from the other tab"]);
   });
 
+  it("takes nothing of another note on a mark that was stored bare and whose words are not confirmed", () => {
+    /** Adversarial where: the words are stored and their answer was lost, the file no longer names the
+     *  page, and the other page's note is told under the id this page gave its own. */
+    const ctx = startLayer();
+    const id = ctx.layer.draw({ cardId: "c1", area: AREA.first, kind: "note" });
+    ctx.layer.receive({ type: "saved", rev: ctx.host.last("notes").rev });
+    ctx.layer.say(id, "my words");
+    ctx.layer.receive({ type: "replies", notes: [replyTo(id, [msg("human", "their words", 3600)], { anchor: { card_id: "c3", quote: "" } })] });
+    ctx.layer.say(id, "more");
+    assert.deepEqual(savedNote(ctx, id).messages.map((m) => m.text), ["my words", "more"]);
+  });
+
   it("does not take a move proposed for another page's note under the id of its own", () => {
     /** Adversarial where: the note told first is left out as another page's, and the move proposed for
      *  it comes in a message that names only the id. */
