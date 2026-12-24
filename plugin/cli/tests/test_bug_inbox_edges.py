@@ -432,6 +432,28 @@ class SettingsTests(test_bug_inbox.InboxFixture):
                     self.assertIsNone(bugswitch.turn_off())
                     self.assertEqual(json.loads(self.settings.read_bytes()), {**before, "theme": "dark"})
 
+    def test_what_the_person_chose_for_the_skill_since_stays(self):
+        """Adversarial where: the person gives the skill another setting while
+        the switch is on, or takes it out, and `off` writes the one from before
+        over his choice."""
+        for name, chosen in {"another setting": {"report-bug": "on"}, "none": {}}.items():
+            with self.subTest(name):
+                self.settings.write_bytes(b'{"skillOverrides": {"report-bug": "off"}}')
+                bugswitch.turn_on(self.vault)
+                content = json.dumps({"skillOverrides": chosen}).encode("utf-8")
+                self.settings.write_bytes(content)
+                self.assertIsNone(bugswitch.turn_off())
+                self.assertEqual(self.settings.read_bytes(), content)
+
+    def test_a_change_another_program_makes_during_on_is_kept(self):
+        """Adversarial where: Claude Code writes the settings file after `on` has
+        read it, and `on` puts the older text back."""
+        self.settings.write_bytes(b'{"model": "opus"}')
+        self.run_beside_the_first_write(
+            lambda: bugswitch.turn_on(self.vault), lambda: self.settings.write_bytes(b'{"model": "sonnet"}'))
+        self.assertEqual(json.loads(self.settings.read_bytes())["model"], "sonnet")
+        self.assertEqual(self.is_hidden(), self.switch_file.exists())
+
     def test_a_settings_file_broken_since_does_not_keep_the_switch_on(self):
         """Adversarial where: the person's file has a slip in it, so `off` fails
         and the machine stays switched on, the file is written over, or nobody
