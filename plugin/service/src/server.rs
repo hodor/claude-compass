@@ -1117,7 +1117,11 @@ impl Server {
                 self.pump(port);
             }
             if wakes {
-                self.guarded(port, |server| server.want_checks(port, |_| true));
+                self.guarded(port, |server| {
+                    server.want_checks(port, |_| true);
+                    // What was saved may have ended the last open review.
+                    server.start_release(port);
+                });
             }
         }
     }
