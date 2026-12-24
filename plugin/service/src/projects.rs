@@ -464,7 +464,7 @@ pub struct Review {
     /// The surface its request names, empty when it names none.
     pub surface: String,
     pub request: PathBuf,
-    /// The `serve.json` of the vault.
+    /// The `serve.json` of the vault, empty when it cannot be read.
     pub info: Info,
 }
 
@@ -482,7 +482,7 @@ pub fn find_review(folder: &Path, id: &str) -> Option<Review> {
     vaults.filter_map(|vault| project::resolve(&vault)).find_map(|vault| {
         let (request, surface) = Project::open(&vault).find_request(id)?;
         let request = resolve_file(&request);
-        let info = records::read_info(&vault);
+        let info = records::read_info(&vault).unwrap_or_default();
         Some(Review { vault, surface, request, info })
     })
 }
