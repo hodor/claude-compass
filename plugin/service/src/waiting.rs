@@ -593,7 +593,9 @@ impl Project {
     /// time and size stay the same.
     pub fn forget<'n>(&mut self, names: impl Iterator<Item = &'n str>) {
         for name in names {
-            self.cache.objects.remove(name);
+            if let Some((meta, _)) = self.cache.objects.get_mut(name) {
+                meta.size = u64::MAX;
+            }
             if let Some((meta, _)) = self.cache.requests.get_mut(name) {
                 meta.size = u64::MAX;
             }
@@ -765,7 +767,8 @@ impl Project {
         let listing = self.list_folder().unwrap_or_else(|_| self.list_request(id));
         let mut reader = self.read(&listing).in_any_case().for_one();
         let (name, request) = reader.find(id).ok_or(NoPage::Unknown)?;
-        if reader.has_ended(&name) {
+        // With a file that cannot be read now, nothing says that it is over.
+        if reader.has_ended(&name) && reader.is_whole {
             return Err(NoPage::Over);
         }
         let position = request.read_position(position)?;

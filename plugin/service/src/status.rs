@@ -396,7 +396,9 @@ impl Reader<'_> {
         let file = beside(name, ".owner");
         let text = self.listing.get(&file).and_then(|_| {
             fault::tick();
-            String::from_utf8(fs::read(self.review.join(to_os(&file))).ok()?).ok()
+            let read = fs::read(self.review.join(to_os(&file)));
+            self.is_whole &= !read.as_ref().is_err_and(|error| error.kind() != io::ErrorKind::NotFound);
+            String::from_utf8(read.ok()?).ok()
         });
         let named = text.map(pyvalue::hold);
         let named = named.as_deref().map(strip).filter(|owner| !owner.is_empty());
@@ -415,13 +417,13 @@ impl Reader<'_> {
         turn
     }
 
-    fn load_turn(&self, session: &str) -> Option<Turn> {
+    fn load_turn(&mut self, session: &str) -> Option<Turn> {
         let is_plain = session.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte));
         if !is_plain || !(1..=100).contains(&session.len()) {
             return None;
         }
         let path = self.review.parent()?.join("turns").join(format!("{session}.json"));
-        let body = read_object(&path).ok()??;
+        let body = read_object(&path).inspect_err(|_| self.is_whole = false).ok()??;
         let at = read_seconds(body.get("at"))?;
         let state = body.get("state").and_then(Value::as_str);
         let is_dead =

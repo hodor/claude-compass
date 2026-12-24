@@ -67,6 +67,8 @@ pub struct WaitingList {
     held: Vec<Held>,
     /// Whether the review folder could not be listed at the last look.
     is_unlisted: bool,
+    /// Whether a file could not be read at the last look.
+    is_unread: bool,
 }
 
 impl WaitingList {
@@ -77,6 +79,12 @@ impl WaitingList {
     /// Whether the last look failed, so that a change of the folder may be missing.
     pub fn is_unlisted(&self) -> bool {
         self.is_unlisted
+    }
+
+    /// Whether a file was kept from being read at the last look, so that a review
+    /// may stand in the list as it was before.
+    pub fn is_unread(&self) -> bool {
+        self.is_unread
     }
 
     /// Takes in what changed, and says whether the list did. With `is_watched`,
@@ -94,7 +102,7 @@ impl WaitingList {
     /// time or size differs.
     pub fn take_changes<'n>(&mut self, project: &mut Project, names: impl Iterator<Item = &'n str>) -> bool {
         let mut names = names.filter(|name| name.is_empty() || find_key(name).is_some()).peekable();
-        (names.peek().is_some() || self.version == 0)
+        (names.peek().is_some() || self.version == 0 || self.is_unlisted)
             && self.list_again(project, names).is_ok_and(|(_, is_news)| is_news)
     }
 
@@ -120,6 +128,7 @@ impl WaitingList {
         let is_settled = folder.is_none_or(Meta::is_settled);
         let before = self.version;
         let is_whole = self.judge_again(project, &listing);
+        self.is_unread = !is_whole;
         self.folder = (is_whole && is_settled).then_some(folder);
         Ok((listing, self.version != before))
     }

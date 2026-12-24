@@ -589,12 +589,14 @@ impl Stream {
         let Memory { files, viewers, .. } = memory;
         let FolderLook { listing, reviews, replies: messages, .. } = look;
         let kept = viewers.kept.pages.entry(self.notes.clone()).or_default();
-        let mut reader = files.read(listing);
+        let mut reader = files.read(listing).in_any_case();
         let review = find_review(reviews, &self.review);
         let mut out = Vec::new();
         let end = |bytes| News { bytes, ends: true, again: None };
         let ends = match reader.standing(&review.name, &self.review) {
             Standing::Open(ends) => ends,
+            // With a file that cannot be read now, nothing says that it is over.
+            _ if !reader.is_whole => return News { again: self.pause.next(true), ..News::default() },
             Standing::Aged(_) | Standing::Over => {
                 // A review that was withdrawn is not finished.
                 if reader.listing.has(&review.name) {
@@ -769,26 +771,28 @@ impl Bar {
         {
             return Ok(format!("{{\"move\": null, \"waiting\": {news}}}"));
         }
-        let mut reader = files.read(listing);
+        let mut reader = files.read(listing).in_any_case();
         let kept = &viewers.kept;
         let end = self.seen.map(|_| wait_for_end(kept.next_end, reader.now));
         let mut again = [end, self.seen.and_then(|_| kept.read_again()), None, None];
-        if let Some(mark) = &self.mark {
-            let review = find_review(reviews, &self.review);
-            let is_held = review.is_held(&mut reader);
-            if !is_held {
-                let present = review.mark(&mut reader);
-                if present != mark {
-                    return Ok(format!("{{\"move\": null, \"changed\": \"{present}\"}}"));
-                }
+        let is_unread = self.seen.is_some() && list.is_unread();
+        let Some(mark) = &self.mark else {
+            return Err(self.pause.next(is_unread).or_else(|| find_soonest(again)));
+        };
+        let review = find_review(reviews, &self.review);
+        let is_held = review.is_held(&mut reader);
+        if !is_held {
+            let present = review.mark(&mut reader);
+            if present != mark {
+                return Ok(format!("{{\"move\": null, \"changed\": \"{present}\"}}"));
             }
-            if let Some(pause) = self.pause.next(is_held || review.is_unread(&reader)) {
-                return Err(Some(pause));
-            }
-            again[2] = review.judge_again(&mut reader);
-            if let Standing::Open(Some(end)) = reader.standing(&review.name, &self.review) {
-                again[3] = Some(wait_for_end(end, reader.now));
-            }
+        }
+        if let Some(pause) = self.pause.next(is_held || is_unread || review.is_unread(&reader)) {
+            return Err(Some(pause));
+        }
+        again[2] = review.judge_again(&mut reader);
+        if let Standing::Open(Some(end)) = reader.standing(&review.name, &self.review) {
+            again[3] = Some(wait_for_end(end, reader.now));
         }
         Err(find_soonest(again))
     }
@@ -1116,6 +1120,71 @@ mod tests {
         let (text, ends, _) = desk.check(&mut bar);
         assert!(text.contains(later) && ends, "{text}");
         assert!(desk.memory.viewers.kept.unread.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_question_on_a_held_page_reaches_the_bars_once_it_is_free() {
+        let mut desk = Desk::new("page-held");
+        let (vault, other) = (desk.project.vault.clone(), "20261111T090000-abc002");
+        let request = format!(r#"{{"id": "{other}", "surface": "web", "file": "specs/b.html", "revisable": true}}"#);
+        write_file(&vault, &format!("tmp/review/{other}.request.json"), &request);
+        write_file(&vault, &format!("tmp/review/{other}.verdict.json"), r#"{"verdict": "approved"}"#);
+        write_file(&vault, "specs/b.html", "<p>page</p>");
+        let mut first = desk.open(open_live, "page=abcdefgh");
+        desk.check(&mut first);
+        let mut bar = desk.open(open_live, &format!("page=abcdefgh&seen={}", desk.memory.list.version()));
+        assert_eq!(desk.check(&mut bar).0, "");
+        write_file(&vault, "specs/b.html", PAGE);
+        let held = hold_file(&vault.join("specs/b.html"));
+        desk.memory.changed.push(PAGES.to_string());
+        assert_eq!(desk.check(&mut bar), (String::new(), false, Some(HELD_PAUSE)));
+        drop(held);
+        std::thread::sleep(LOOK_LASTS);
+        let (text, ends, _) = desk.check(&mut bar);
+        assert!(text.contains(other) && ends, "{text}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_review_whose_untaken_answer_is_held_is_not_finished() {
+        let mut desk = Desk::new("send-held");
+        let old = std::time::SystemTime::now() - Duration::from_secs(25 * 3600);
+        desk.put(".verdict.json", &format!(r#"{{"id": "{ID}", "verdict": "approved"}}"#));
+        desk.put(".verdict.taken", "");
+        for suffix in [".verdict.json", ".verdict.taken"] {
+            let file = desk.project.vault.join(format!("tmp/review/{ID}{suffix}"));
+            fs::File::options().write(true).open(file).unwrap().set_modified(old).unwrap();
+        }
+        desk.put(".send.1.json", r#"{"index": 0, "n": 1}"#);
+        let mut stream = desk.open(open_stream, "");
+        assert!(!desk.check(&mut stream).1, "the untaken answer keeps the review open");
+        let held = hold_file(&desk.project.vault.join(format!("tmp/review/{ID}.send.1.json")));
+        desk.memory = Memory::new(&desk.project.vault);
+        assert_eq!(desk.check(&mut stream), (String::new(), false, Some(HELD_PAUSE)));
+        assert_eq!(desk.memory.files.list_open().unwrap().0.len(), 1);
+        drop(held);
+        std::thread::sleep(LOOK_LASTS);
+        assert!(!desk.check(&mut stream).1);
+        fs::remove_file(desk.project.vault.join(format!("tmp/review/{ID}.send.1.json"))).unwrap();
+        desk.memory.changed.push(format!("{ID}.send.1.json"));
+        assert_eq!(desk.hear(&mut stream), ["finished"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_that_a_route_could_not_list_holds_no_page_back() {
+        let mut desk = Desk::new("refused");
+        let mut stream = desk.open(open_stream, "");
+        desk.check(&mut stream);
+        let held = hold_listing(desk.memory.files.review_folder());
+        let Memory { files, list, .. } = &mut desk.memory;
+        assert!(!list.catch_up(files, true) && list.is_unlisted());
+        drop(held);
+        desk.memory.changed.push("serve.json".to_string());
+        desk.put(".notes.0.json", NOTES);
+        assert_eq!(desk.hear(&mut stream).first().map(String::as_str), Some("replies"));
+        assert!(!desk.memory.list.is_unlisted());
     }
 
     #[cfg(windows)]

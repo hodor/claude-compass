@@ -84,14 +84,14 @@ fn find_page(reader: &mut Reader<'_>, address: &Address) -> Result<(String, Arc<
 
 // -- the page -----------------------------------------------------------------
 
-/// `GET /r/<id>/<i>/<token>`: the page with what the note layer starts from and
-/// the scripts that run it. A review that is not over gets a new session of the
-/// page and the mark that it was seen.
 /// The refusal of a page while the review folder cannot be listed.
 pub fn refuse_unlisted(_: io::Error) -> Answer {
     Answer::refusal_with(503, "the review folder cannot be read now")
 }
 
+/// `GET /r/<id>/<i>/<token>`: the page with what the note layer starts from and
+/// the scripts that run it. A review that is not over gets a new session of the
+/// page and the mark that it was seen.
 fn send_page(call: &mut Call<'_>) -> Result<Served, Answer> {
     let Call { ground: Ground { project, memory, .. }, address, .. } = call;
     let files = &mut memory.files;
