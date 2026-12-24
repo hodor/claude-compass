@@ -99,22 +99,23 @@ def _try_capture(command, exc):
     never let bug capture itself raise. With the developer switch on, a crash
     in a folder with no vault is recorded in the inbox, the error of a missing
     vault is not recorded, and the fingerprint of the recorded crash is
-    returned; else None."""
+    returned; else None. The switch may name a vault on a drive or share that
+    does not answer, so a caller prints the crash's message first."""
     try:
         import bugs
         import vaultlib
         is_missing_vault = isinstance(exc, FileNotFoundError) and str(exc).startswith("no .compass vault found from ")
-        if is_missing_vault and bugs.is_switched_on():
+        if is_missing_vault and bugs.is_switched_on(is_crash=True):
             return None
         try:
             vault = vaultlib.find_vault_root()
         except FileNotFoundError:
-            if not bugs.is_switched_on():
+            if not bugs.is_switched_on(is_crash=True):
                 return None
             import buginbox
             return buginbox.capture_direct(command, *bugs.describe_crash(exc), is_crash=True)
         fp = bugs.capture_exception(vault, command, exc)
-        return fp if bugs.is_switched_on() else None
+        return fp if bugs.is_switched_on(is_crash=True) else None
     except Exception:
         return None
 
@@ -266,8 +267,10 @@ def main(argv=None):
     except BrokenPipeError:
         return _reader_closed()
     except Exception as exc:  # never surface as a crash/exit-2 that blocks a write
-        fp = _try_capture(command, exc)
-        code = cli_err(f"compass {command}: {exc}")
+        try:
+            code = cli_err(f"compass {command}: {exc}")
+        finally:  # a message that nobody reads costs no record
+            fp = _try_capture(command, exc)
         if fp:
             cli_err(f"recorded as Compass bug {fp}, nothing to report")
         return code

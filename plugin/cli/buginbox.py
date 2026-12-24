@@ -4,6 +4,7 @@ on, in the Compass home and in no repository.
     bugs/<fingerprint>/<project>.json   one project's copy of its bug record
     bugs/<fingerprint>/state.json       what the Compass side knows of the bug
     bug-locks/                          the locks of the writers
+    bug-sweeps/<project>.json           what the last sweep of a project met
 
 `<project>` is a hash of the path of the project's main checkout, or of a linked
 worktree whose main checkout has no vault. A copy holds the fields of the
@@ -25,11 +26,13 @@ named by another hash of the working folder's path and holds no `counted`.
 
 The copy after a report is made by `copy_record`, and `sweep` makes the copies
 that are missing or old. Each caller checks the developer switch, save `sweep`,
-which checks it itself. `reviewprojects` and `reviewserve` are loaded by the
+which checks it itself. A sweep leaves out a project whose records and copies
+have the sizes and times that its last complete sweep met. `reviewprojects` and `reviewserve` are loaded by the
 functions that write, so a reader of the inbox stays small.
 """
 
 import contextlib
+import functools
 import hashlib
 import itertools
 import json
@@ -50,6 +53,8 @@ REPORT_SECONDS = 30
 CRASH_REPORT_SECONDS = 7
 # How long a sweep waits for the folders of the hidden projects.
 CHECK_SECONDS = 2
+# Goes up when a copy is made in another way, so that every copy is made again.
+COPY_FORM = 1
 
 _FINGERPRINT = re.compile(r"[0-9a-f]{8}")
 _REPORT_NAME = re.compile(r"[0-9a-f]{16}\.json")
@@ -85,9 +90,14 @@ def hold_states(seconds):
     return _hold("states", time.monotonic() + seconds)
 
 
+@functools.lru_cache(4096)
+def _clean_text(text):
+    return bugs._clean(text)
+
+
 def _clean_all(value):
     if isinstance(value, str):
-        return bugs._clean(value)
+        return _clean_text(value)
     if isinstance(value, list):
         return [_clean_all(one) for one in value]
     if isinstance(value, dict):
@@ -120,6 +130,16 @@ def _renew(runs, record):
     return [*(runs[:-1] if is_same else runs), run]
 
 
+def _stat_records(directory):
+    """`{file name: [size, time]}` of the records in the folder `directory`."""
+    try:
+        with os.scandir(directory) as entries:
+            found = [(entry.name, entry.stat()) for entry in entries if entry.name.endswith(".json")]
+    except (FileNotFoundError, NotADirectoryError):
+        return {}
+    return {name: [one.st_size, one.st_mtime_ns] for name, one in sorted(found)}
+
+
 def _join(counted, others):
     """Add to `counted` the reports of `others` that it lacks."""
     for key, runs in others.items():
@@ -147,15 +167,64 @@ class _Project:
             if found.setdefault(os.path.realpath(directory), stem) == stem != self.stem:
                 self.trees[stem] = directory
 
-    def copy_all(self):
-        """Copy every record, and return how many were refused. One that is
-        refused holds up no other."""
+    def sweep(self):
+        """Copy the records that changed, or whose copies did, since the last
+        complete sweep, and return how many were refused."""
+        seen_file = _home() / "bug-sweeps" / f"{self.stem}.json"
+        records = {stem: _stat_records(directory)
+                   for stem, directory in [(self.stem, self.directory), *self.trees.items()]}
+        seen = self.read_seen(seen_file)
+        if seen == self.describe(records, seen["copies"]):
+            return 0
+        names, refused, is_whole = self.copy_all(records, seen)
+        seen = self.describe(records, names)
+        if is_whole and not refused and None not in seen["copies"].values():
+            with contextlib.suppress(OSError):
+                seen_file.parent.mkdir(parents=True, exist_ok=True)
+                bugs.put_file(seen_file, json.dumps(seen).encode("utf-8"))
+        return refused
+
+    def read_seen(self, path):
+        """What the last complete sweep has seen, as `describe` gives it. One
+        of another form has seen nothing."""
+        seen = None
+        with contextlib.suppress(OSError, ValueError, RecursionError):
+            seen = json.loads(path.read_bytes())
+        nothing = self.describe({}, ())
+        if not isinstance(seen, dict) or seen.keys() != nothing.keys() or seen["form"] != COPY_FORM:
+            return nothing
+        whole = isinstance(seen["copies"], dict) and isinstance(seen["records"], dict)
+        return seen if whole and all(isinstance(one, dict) for one in seen["records"].values()) else nothing
+
+    def describe(self, records, names):
+        """What a sweep that met `records` and made the copies of the bugs
+        `names` has seen."""
+        return {"form": COPY_FORM, "records": records, "copies": {name: self.stat_copy(name) for name in names}}
+
+    def stat_copy(self, name):
+        """`[size, time]` of the copy of the bug `name`, None when none is
+        there."""
+        try:
+            found = os.stat(inbox_dir() / name / f"{self.stem}.json")
+        except (OSError, ValueError):
+            return None
+        return [found.st_size, found.st_mtime_ns]
+
+    def copy_all(self, met, seen):
+        """Copy each record of which `seen` holds another size or time than
+        `met`, for its file, one of its older names or its copy. `(names of the
+        bugs, how many were refused, whether every record was read)`. One that
+        is refused holds up no other."""
         pauses = itertools.repeat(0.01, 100 * SWEEP_SECONDS)
-        records = {record["fingerprint"]: record for record in bugs.read_records(self.directory)[0]}
+        found, unreadable = bugs.read_records(self.directory)
+        records = {record["fingerprint"]: record for record in found}
         newer = {older: name for name, record in records.items() for older in bugs.names_of(record)[1:]}
         reports = {name: [(self.stem, record)] for name, record in records.items()}
-        in_trees = [(stem, record) for stem, directory in self.trees.items()
-                    for record in bugs.read_records(directory)[0]]
+        in_trees = []
+        for stem, directory in self.trees.items():
+            found, others = bugs.read_records(directory)
+            in_trees += [(stem, record) for record in found]
+            unreadable += others
         places = self.find_places(pauses) if in_trees else {}
         for stem, record in in_trees:
             name = record["fingerprint"]
@@ -170,11 +239,21 @@ class _Project:
             if newer.get(name) in refused:
                 refused.add(name)
                 continue
+            files = [(stem, record["fingerprint"]) for stem, record in reports[name]]
+            if name in records:
+                files += [(self.stem, older) for older in bugs.names_of(records[name])]
+            copy = self.stat_copy(name)
+            if copy is not None and copy == seen["copies"].get(name) and all(
+                    met[stem].get(f"{file}.json") == seen["records"].get(stem, {}).get(f"{file}.json")
+                    for stem, file in files):
+                continue
             try:
                 self.copy(name, reports[name], records, pauses)
             except Exception:
                 refused.add(name)
-        return len(refused)
+        # A file set aside stays as it is. Another one may only be in use.
+        is_whole = all(name.endswith(".unreadable") for name in unreadable)
+        return [name for name in reports if _FINGERPRINT.fullmatch(name)], len(refused), is_whole
 
     def find_places(self, pauses):
         """`{"<vault>/<fingerprint>": the bug whose copy counts its reports}`."""
@@ -304,7 +383,7 @@ def sweep():
                 if bugs.records_dir(one).is_dir() or others:
                     project = _Project(one, others, time.monotonic() + SWEEP_SECONDS)
                     with _hold(project.stem, project.stop):
-                        refused += project.copy_all()
+                        refused += project.sweep()
         except Exception:
             refused += 1
     return refused
@@ -334,7 +413,8 @@ def capture_direct(command, signature, detail, is_crash=False):
     with _hold(stem, stop):
         pauses = _pauses_until(stop)
         path.parent.mkdir(parents=True, exist_ok=True)
-        record = bugs.add_report(bugs._read_or_set_aside(path, pauses), fp, command, signature, detail, version)
+        record = bugs.add_report(bugs._read_or_set_aside(path, pauses), fp, command, signature, detail, version,
+                                 is_crash)
         bugs._write(path, {**record, "project": folder.name or str(folder), "path": str(folder)}, pauses)
     return fp
 
@@ -357,8 +437,8 @@ def read_state(fingerprint):
 def list_bugs(commands):
     """`(found, unreadable)`. `found` has for each bug its `fingerprint`, its
     `count` over all projects, `state`, `is_told`, its `command` when it is one
-    of `commands`, and `crash`, the signature when it has just the form of a
-    crash; each of these two is else None. `unreadable` names the reports that
+    of `commands`, and `crash`, the name a crash gave the bug when it has just
+    the form of one; each of these two is else None. `unreadable` names the reports that
     cannot be read. OSError when the inbox cannot be read."""
     found, unreadable = [], []
     try:
@@ -378,14 +458,13 @@ def list_bugs(commands):
             continue
         state, is_told = read_state(folder.name)
         named = (record.get("command") for record in records)
-        # A sentence has its own text as its detail, a crash its traceback.
-        signatures = (record.get("signature") for record in records if record.get("detail") != record.get("signature"))
+        crashes = (record.get("crash") for record in records)
         found.append({
             "fingerprint": folder.name,
             "count": sum(record["count"] for record in records),
             "state": state,
             "is_told": is_told,
             "command": next((one for one in named if isinstance(one, str) and one in commands), None),
-            "crash": next((one for one in signatures if isinstance(one, str) and _CRASH.fullmatch(one)), None),
+            "crash": next((one for one in crashes if isinstance(one, str) and _CRASH.fullmatch(one)), None),
         })
     return found, unreadable

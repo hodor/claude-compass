@@ -16,12 +16,13 @@ anew.
 
 `version` is the first Compass version seen with the bug and `last_version`
 the latest; `first_seen` and `last_seen` are UTC to the second. A crash is
-named by its error type, file and function. A record whose crash is named by
-its line joins the record of that crash, which keeps the older name in `was`
-(several names are separated by a space). `joining` gives, for each joined
-record whose file is not removed yet, the number of its reports counted here
-and its `first_seen`, which tells it from a later file of the same name. `took` gives
-for each older name the `first_seen` of every record that was joined.
+named by its error type, file and function, and `crash` holds that name: only
+a crash sets the field. A record whose crash is named by its line joins the
+record of that crash, which keeps the older name in `was` (several names are
+separated by a space). `joining` gives, for each joined record whose file is
+not removed yet, the number of its reports counted here and its `first_seen`,
+which tells it from a later file of the same name. `took` gives for each older
+name the `first_seen` of every record that was joined.
 
 On a machine whose developer switch is on, `capture` also copies the record to
 the inbox (`buginbox`). A copy that fails changes nothing for the caller.
@@ -234,12 +235,13 @@ def find_main_vault(vault_root):
     return main if main.is_dir() else vault
 
 
-def is_switched_on():
+def is_switched_on(is_crash=False):
     """Whether this machine's developer switch is on. A `bugswitch` that cannot
-    be loaded reads as off, so that a crash caused by it is recorded too."""
+    be loaded reads as off, so that a crash caused by it is recorded too. For a
+    crash the answer comes without a wait for a drive or share."""
     try:
         import bugswitch
-        return bugswitch.developer_vault() is not None
+        return bugswitch.developer_vault(is_local_only=is_crash) is not None
     except Exception:
         return False
 
@@ -304,9 +306,18 @@ def _retry(action, pauses):
             time.sleep(pause)
 
 
-def put_file(path, content, pauses=None, mode=0o666):
+def drop_draft(draft):
+    """Remove a file that `put_file` has not moved into place."""
+    with contextlib.suppress(OSError):
+        # Windows removes no file that may not be written.
+        os.chmod(draft, 0o600)
+        draft.unlink()
+
+
+def put_file(path, content, pauses=None, mode=0o666, check=None):
     """Move the bytes `content` into place whole, from a draft of this process.
-    A new draft has the permissions `mode`. A refused draft is removed."""
+    A new draft has the permissions `mode`. `check` runs right before the move
+    and stops it by an OSError or ValueError. A draft that stays is removed."""
     draft = path.with_name(f"{path.stem}.{os.getpid()}.tmp")
     pauses = _pauses() if pauses is None else pauses
 
@@ -314,14 +325,16 @@ def put_file(path, content, pauses=None, mode=0o666):
         with open(draft, "wb", opener=lambda name, flags: os.open(name, flags, mode)) as file:
             file.write(content)
 
+    def move():
+        if check is not None:
+            check()
+        os.replace(draft, path)
+
     try:
         _retry(write_draft, pauses)
-        _retry(lambda: os.replace(draft, path), pauses)
-    except OSError:
-        with contextlib.suppress(OSError):
-            # Windows removes no file that may not be written.
-            os.chmod(draft, 0o600)
-            draft.unlink()
+        _retry(move, pauses)
+    except (OSError, ValueError):
+        drop_draft(draft)
         raise
 
 
@@ -449,7 +462,7 @@ def _join_older(directory, fp, record, pauses, stop):
     return record, joined, {name: mark for name, mark in unread.items() if (directory / f"{name}.json").exists()}
 
 
-def add_report(record, fp, command, signature, detail, version):
+def add_report(record, fp, command, signature, detail, version, is_crash):
     """`record`, None when there is none, with one more report of the bug `fp`.
     The three texts are clean."""
     now = _now()
@@ -458,6 +471,7 @@ def add_report(record, fp, command, signature, detail, version):
                   "filed": False, "issue_url": None}
     return {
         **record,
+        **({"crash": signature} if is_crash else {}),
         "fingerprint": fp,
         "command": command,
         "signature": signature,
@@ -486,7 +500,7 @@ def capture(vault_root, command, signature, detail, version=None, is_crash=False
         record, joined = _read_or_set_aside(path, pauses), {}
         if is_crash:
             record, joined, unread = _join_older(directory, fp, record, pauses, start + CRASH_SECONDS)
-        record = add_report(record, fp, command, signature, detail, version)
+        record = add_report(record, fp, command, signature, detail, version, is_crash)
         if is_crash:
             record["joining"] = {**unread, **{file.stem: _mark(older) for file, older in joined.items()}}
             took = read_took(record)
@@ -508,14 +522,14 @@ def capture(vault_root, command, signature, detail, version=None, is_crash=False
     seconds = COPY_SECONDS
     if is_crash:
         seconds = min(CRASH_COPY_SECONDS, start + CRASH_END_SECONDS - time.monotonic())
-    _copy_to_inbox(vault, fp, seconds)
+    _copy_to_inbox(vault, fp, seconds, is_crash)
     return fp
 
 
-def _copy_to_inbox(vault, fp, seconds):
+def _copy_to_inbox(vault, fp, seconds, is_crash):
     """Copy the record of the bug `fp` when the developer switch is on. A sweep
     of the inbox makes the copy that fails here."""
-    if is_switched_on():
+    if is_switched_on(is_crash):
         with contextlib.suppress(Exception):
             import buginbox
             buginbox.copy_record(vault, fp, seconds)

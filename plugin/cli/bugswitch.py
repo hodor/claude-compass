@@ -17,13 +17,17 @@ While the switch is on, the user's Claude Code settings hold
     is_new_file   whether `turn_on` made the file
     is_new_object whether `turn_on` added `skillOverrides`
 
-`turn_on` and `turn_off` change only the text of that one setting, so every other byte of the file
-stays.
+`turn_on` and `turn_off` change only the text of that one setting, so every
+other byte of the file stays. Each holds one lock from its first read to its
+last write, and stops or begins again when another program has written the
+settings in between. First they remove the drafts of commands that ended part
+way, since a draft is a copy of the settings.
 """
 
 import contextlib
 import json
 import os
+import re
 import stat
 import sys
 from pathlib import Path
@@ -34,6 +38,10 @@ from pathlib import Path
 SKILL = "report-bug"
 SKILL_SETTING = '"name-only"'
 SKILL_MEMBER = f'"{SKILL}": {SKILL_SETTING}'
+# How long a switch command waits for another one.
+LOCK_SECONDS = 10
+# How often `turn_off` begins again when another program writes the settings.
+TRIES = 5
 
 
 def switch_path():
@@ -52,10 +60,19 @@ def _read_field(path, field, kind=str):
     return value if isinstance(value, kind) else None
 
 
-def developer_vault():
-    """The vault the switch names, or None when the switch is off."""
+def developer_vault(is_local_only=False):
+    """The vault the switch names, or None when the switch is off. With
+    `is_local_only` a vault that is not on a disk of this machine gives None
+    and is not looked at, since a share that is away answers after many
+    seconds."""
     vault = _read_field(switch_path(), "vault")
-    if vault is None or not os.path.isabs(vault) or not os.path.isdir(vault):
+    if vault is None or not os.path.isabs(vault):
+        return None
+    if is_local_only:
+        import reviewserve
+        if not reviewserve.is_local_path(vault):
+            return None
+    if not os.path.isdir(vault):
         return None
     return Path(vault)
 
@@ -130,14 +147,22 @@ def _find_members(text, start):
     return members
 
 
+def _read_bytes(path):
+    """The content of the file `path`, None when there is no file."""
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
 def read_settings(path):
     """The text of the settings file `path`, a byte order mark included, None
     when there is no file. ValueError when it holds no JSON object, or a
     `skillOverrides` that is none."""
-    try:
-        text = path.read_bytes().decode("utf-8")
-    except FileNotFoundError:
+    content = _read_bytes(path)
+    if content is None:
         return None
+    text = content.decode("utf-8")
     try:
         body = json.loads(text.removeprefix("\ufeff"))
     except RecursionError:
@@ -213,12 +238,24 @@ def _is_hidden(text):
     return body.get("skillOverrides", {}).get(SKILL) == json.loads(SKILL_SETTING)
 
 
-def _put(path, content):
+class Changed(ValueError):
+    """Another program has written the file since it was read."""
+
+
+def _put(path, content, expected):
     """Write the bytes `content` as the file `path`, whole, or remove it for
-    None. A link keeps its place and its file is written."""
+    None. `Changed` when the file does not hold the bytes `expected`, None for
+    no file, right before that. A link keeps its place and its file is
+    written."""
     import bugs
     path = Path(os.path.realpath(path))
+
+    def check():
+        if _read_bytes(path) != expected:
+            raise Changed("another program changed it at the same moment")
+
     if content is None:
+        check()
         path.unlink(missing_ok=True)
         return
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -226,35 +263,59 @@ def _put(path, content):
         mode = stat.S_IMODE(os.stat(path).st_mode)
     except FileNotFoundError:
         mode = 0o600
-    bugs.put_file(path, content, mode=mode)
+    bugs.put_file(path, content, mode=mode, check=check)
+
+
+def _encode(text):
+    return None if text is None else text.encode("utf-8")
+
+
+@contextlib.contextmanager
+def _hold_switch():
+    """The lock of the switch commands, with the drafts of ended ones gone."""
+    import reviewserve
+    path = switch_path()
+    with reviewserve.hold_file_lock(path.parent.parent / "bug-locks" / "switch.lock", LOCK_SECONDS):
+        for changed in (path, find_settings()):
+            _drop_old_drafts(Path(os.path.realpath(changed)))
+        yield
+
+
+def _drop_old_drafts(path):
+    """Remove the drafts of the file `path` whose processes are gone."""
+    import bugs
+    import proctree
+    form = re.compile(rf"{re.escape(path.stem)}\.([0-9]{{1,9}})\.tmp")
+    with contextlib.suppress(OSError):
+        for draft in list(path.parent.iterdir()):
+            found = form.fullmatch(draft.name)
+            if found and not proctree.is_running(int(found[1])):
+                bugs.drop_draft(draft)
 
 
 def turn_on(vault):
     """Switch on, naming `vault`, and set the skill `report-bug` to name-only in
     the user's settings. OSError or ValueError when one of the two files cannot
     be changed, and then both are as before."""
-    path, settings = switch_path(), find_settings()
-    text = read_settings(settings)
-    undo = _read_field(path, "settings", dict)
-    changed = text
-    if undo is None or not _is_hidden(text):
-        changed, undo = _hide_skill(text)
-        undo["file"] = str(settings)
-    try:
-        before = path.read_bytes()
-    except FileNotFoundError:
-        before = None
-    # The switch file comes first: it holds the way back.
-    _put(path, (json.dumps({"vault": str(vault), "settings": undo}) + "\n").encode("utf-8"))
-    try:
-        if changed != text:
-            if read_settings(settings) != text:
-                raise ValueError("another program changed it at the same moment, so run the command again")
-            _put(settings, changed.encode("utf-8"))
-    except (OSError, ValueError):
-        with contextlib.suppress(OSError):
-            _put(path, before)
-        raise
+    with _hold_switch():
+        path, settings = switch_path(), find_settings()
+        text = read_settings(settings)
+        undo = _read_field(path, "settings", dict)
+        changed = text
+        if undo is None or not _is_hidden(text):
+            changed, undo = _hide_skill(text)
+            undo["file"] = str(settings)
+        before = _read_bytes(path)
+        # The switch file comes first: it holds the way back.
+        switch = (json.dumps({"vault": str(vault), "settings": undo}) + "\n").encode("utf-8")
+        _put(path, switch, before)
+        try:
+            if changed != text:
+                _put(settings, _encode(changed), _encode(text))
+        except (OSError, ValueError):
+            with contextlib.suppress(OSError, ValueError):
+                _put(path, before, switch)
+            raise
 
 
 def turn_off():
@@ -262,29 +323,42 @@ def turn_off():
     unless the person has changed it since. OSError when the switch file cannot
     be removed, and then both files are as before. Returns None, or a sentence
     on the skill's setting when that could not be given back."""
-    settings, undo = find_settings(), _read_field(switch_path(), "settings", dict)
-    text = left = None
-    if undo is not None:
+    with _hold_switch():
+        settings, undo = find_settings(), _read_field(switch_path(), "settings", dict)
+        hidden = shown = left = None
+        if undo is not None:
+            try:
+                hidden, shown = _give_back(settings, undo)
+            except (OSError, ValueError) as exc:
+                own = undo.get("own")
+                wanted = f"set it to {own}" if isinstance(own, str) else "remove it"
+                left = (f"{settings} cannot be changed ({exc}), so skillOverrides there may still hold "
+                        f"{SKILL_MEMBER}: {wanted} by hand")
         try:
-            text = read_settings(settings)
-            if _is_hidden(text):
-                shown = _show_skill(text, undo)
-                _put(settings, None if shown is None else shown.encode("utf-8"))
-            else:
-                text = None
-        except (OSError, ValueError) as exc:
-            own = undo.get("own")
-            wanted = f"set it to {own}" if isinstance(own, str) else "remove it"
-            text, left = None, (f"{settings} cannot be changed ({exc}), so skillOverrides there may still hold "
-                                f"{SKILL_MEMBER}: {wanted} by hand")
-    try:
-        switch_path().unlink(missing_ok=True)
-    except OSError:
-        if text is not None:
-            with contextlib.suppress(OSError):
-                _put(settings, text.encode("utf-8"))
-        raise
+            switch_path().unlink(missing_ok=True)
+        except OSError:
+            if hidden is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    _put(settings, _encode(hidden), _encode(shown))
+            raise
     return left
+
+
+def _give_back(settings, undo):
+    """Write the settings with the skill's setting from before. `(text before,
+    text after)`, both None when the person has changed the setting since."""
+    for tries_left in reversed(range(TRIES)):
+        hidden = read_settings(settings)
+        if not _is_hidden(hidden):
+            return None, None
+        shown = _show_skill(hidden, undo)
+        try:
+            _put(settings, _encode(shown), _encode(hidden))
+        except Changed:
+            if not tries_left:
+                raise
+        else:
+            return hidden, shown
 
 
 def has_terminal():
