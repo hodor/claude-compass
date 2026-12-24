@@ -3,16 +3,21 @@
 Turns the local bug queue into one GitHub issue per fingerprint, against the
 Compass repository (from `.compass/meta/plugin.yaml`). Before filing, it
 searches existing issues for the fingerprint and skips any already open - that
-is the no-duplicates guarantee across sessions and repos. Filing is
-outward-facing, so it is dry-run by default; `--apply` actually creates issues.
-Requires `gh` authenticated.
+is the no-duplicates guarantee across sessions and repos. A bug whose only
+match is a closed issue is reported as closed, gets no new issue and stays in
+the queue. A bug whose search gives no readable answer stays there too. Filing
+is outward-facing, so it is dry-run by default; `--apply` actually creates
+issues. With the developer switch on (`bugswitch`), `--apply` shows each issue
+and posts it only when a person at a terminal types yes. Requires `gh`
+authenticated.
 
 An issue is public, so its text is built from scrubbed fields (no absolute
 path, see `bugs.scrub`) and then scanned with the privacy guard
 (`compassapi.privacy.scan_text`). A bug whose text still holds a home path, an
 address, a credential or a denylist term is refused: it is not posted, stays
 in the queue, and the output names each finding's line and class, never the
-matched text. The dry run prints the exact title and body `--apply` posts.
+matched text. The dry run prints the title and body `--apply` posts, with a
+character that a terminal does not show written as its escape.
 """
 
 import json
@@ -21,8 +26,11 @@ import subprocess
 import sys
 
 import bugs
+import bugswitch
 import vaultlib
 from compassapi import privacy
+
+NO_TERMINAL = "compass file-bugs: an issue is posted only when a person types yes in a terminal\n"
 
 
 def _repo_slug(vault_root):
@@ -39,26 +47,38 @@ def _repo_slug(vault_root):
 def _gh(args):
     """Run a gh command -> (returncode, stdout, stderr). Mockable in tests."""
     try:
-        result = subprocess.run(["gh", *args], capture_output=True, text=True)
+        result = subprocess.run(["gh", *args], capture_output=True, encoding="utf-8", errors="replace")
         return result.returncode, result.stdout, result.stderr
     except FileNotFoundError:
         return 127, "", "gh not found on PATH"
 
 
-def _existing_issue(slug, fp):
-    code, out, _ = _gh([
+class SearchFailed(Exception):
+    """The search for a bug's issue gave no readable answer."""
+
+
+def _find_issue(slug, fp):
+    """`(state, url)` of the issue whose title holds the fingerprint, an open
+    one before a closed one; None when the repository has none. SearchFailed
+    when gh fails or its answer is no list of issues."""
+    code, out, err = _gh([
         "issue", "list", "-R", slug, "--search", fp,
-        "--state", "all", "--json", "url,title", "--limit", "10",
+        "--state", "all", "--json", "url,title,state", "--limit", "10",
     ])
     if code != 0:
-        return None
+        raise SearchFailed(" ".join(err.split()) or f"gh exited {code}")
     try:
-        items = json.loads(out or "[]")
-    except ValueError:
-        return None
-    for item in items:
-        if fp in (item.get("title") or ""):
-            return item.get("url")
+        issues = json.loads(out)
+        if not isinstance(issues, list):
+            raise TypeError
+        found = {issue["state"]: issue["url"] for issue in issues if fp in issue["title"]}
+    except (ValueError, TypeError, KeyError):
+        raise SearchFailed("the answer of gh is not a list of issues") from None
+    for state in ("OPEN", "CLOSED"):
+        if state in found:
+            return state, found[state]
+    if found:
+        raise SearchFailed("the issue is neither open nor closed")
     return None
 
 
@@ -69,13 +89,17 @@ def _issue_title(bug):
 
 def _issue_body(bug):
     detail = bugs.scrub(bug.get("detail")).strip()[:4000]
+    # A code block ends only at a run of backticks as long as its fence.
+    longest = max(map(len, re.findall("`+", detail)), default=0)
+    fence = "`" * max(3, longest + 1)
+    command = " ".join(bugs.scrub(bug.get("command")).split()).replace("`", "'")
     return (
         "Auto-reported by `compass file-bugs`.\n\n"
         f"- fingerprint: `{bug['fingerprint']}`\n"
-        f"- command: `{bugs.scrub(bug.get('command'))}`\n"
+        f"- command: `{command}`\n"
         f"- occurrences: {bug.get('count', 1)} (first {bug.get('first_seen')}, last {bug.get('last_seen')})\n"
         f"- compass version: {bugs.scrub(str(bug.get('version')))}\n\n"
-        f"```\n{detail}\n```\n"
+        f"{fence}\n{detail}\n{fence}\n"
     )
 
 
@@ -87,6 +111,12 @@ def _findings(title, body):
 
 def _describe(findings):
     return ", ".join(sorted({f"line {f.line} {f.kind}" for f in findings}))
+
+
+def _show_issue(heading, title, body):
+    text = f"  {heading}: {title}\n----- issue body -----\n{body}----- end of issue body -----\n"
+    sys.stdout.write("".join(
+        c if c.isprintable() or c in "\n\t" else c.encode("unicode_escape").decode("ascii") for c in text))
 
 
 def _create_issue(slug, title, body):
@@ -112,13 +142,27 @@ def run(args):
         sys.stdout.write("compass file-bugs: no unfiled bugs\n")
         return 0
 
-    new, dup, filed, refused = 0, 0, 0, 0
+    asks = apply and bugswitch.developer_vault() is not None
+    if asks and not bugswitch.has_terminal():
+        sys.stderr.write(NO_TERMINAL)
+        return 1
+
+    new, dup, closed, unchecked, filed, refused = 0, 0, 0, 0, 0, 0
     for bug in pending:
-        existing = _existing_issue(slug, bug["fingerprint"])
-        if existing:
+        try:
+            state, existing = _find_issue(slug, bug["fingerprint"]) or (None, None)
+        except SearchFailed as exc:
+            sys.stderr.write(f"  could not check {bug['fingerprint']}, so it is not filed: {exc}\n")
+            unchecked += 1
+            continue
+        if state == "OPEN":
             bugs.mark_filed(vault_root, bug["fingerprint"], existing)
             sys.stdout.write(f"  already open {bug['fingerprint']}: {existing}\n")
             dup += 1
+            continue
+        if state == "CLOSED":
+            sys.stdout.write(f"  closed {bug['fingerprint']}: {existing} (no new issue)\n")
+            closed += 1
             continue
         title, body = _issue_title(bug), _issue_body(bug)
         findings = _findings(title, body)
@@ -131,6 +175,15 @@ def run(args):
                 sys.stdout.write(
                     f"  would refuse {bug['fingerprint']}: private text found ({_describe(findings)})\n")
             continue
+        if asks:
+            _show_issue(f"to post {bug['fingerprint']}", title, body)
+            answer = bugswitch.ask("type yes to post this as a public GitHub issue: ")
+            if answer is None:
+                sys.stderr.write(NO_TERMINAL)
+                return 1
+            if not answer:
+                sys.stdout.write(f"  not posted {bug['fingerprint']}\n")
+                continue
         if apply:
             url, err = _create_issue(slug, title, body)
             if url:
@@ -140,15 +193,15 @@ def run(args):
             else:
                 sys.stderr.write(f"  FAILED {bug['fingerprint']}: {err}\n")
         else:
-            sys.stdout.write(f"  would file {bug['fingerprint']}: {title}\n")
-            sys.stdout.write(f"----- issue body -----\n{body}----- end of issue body -----\n")
+            _show_issue(f"would file {bug['fingerprint']}", title, body)
             new += 1
 
+    rest = f"{closed} closed, {unchecked} not checked"
     if apply:
-        sys.stdout.write(f"compass file-bugs: filed {filed}, already-open {dup}, refused {refused}\n")
-        return 1 if refused else 0
+        sys.stdout.write(f"compass file-bugs: filed {filed}, already-open {dup}, refused {refused}, {rest}\n")
+        return 1 if refused or unchecked else 0
     sys.stdout.write(
         f"compass file-bugs: {new} new to file (dry-run; pass --apply), {dup} already open, "
-        f"{refused} would be refused\n"
+        f"{refused} would be refused, {rest}\n"
     )
-    return 0
+    return 1 if unchecked else 0

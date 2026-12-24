@@ -1,0 +1,76 @@
+"""The developer switch, and the question only a person at a terminal answers.
+
+The switch is `meta/developer.json` in the Compass home (`COMPASS_HOME`, else
+`~/.compass`) and holds `{"vault": "<absolute path of a .compass folder>"}`,
+the vault of the project where Compass is developed. A file that is missing,
+unreadable or of another form, and a vault that is no folder, mean off. Every
+reader of the switch asks `developer_vault`.
+"""
+
+import json
+import os
+import sys
+from pathlib import Path
+
+
+def switch_path():
+    home = os.environ.get("COMPASS_HOME", "").strip() or Path.home() / ".compass"
+    return Path(home) / "meta" / "developer.json"
+
+
+def _read_field(path, field):
+    """The text `field` of the JSON object in the file `path`, else None."""
+    try:
+        body = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    value = body.get(field) if isinstance(body, dict) else None
+    return value if isinstance(value, str) else None
+
+
+def developer_vault():
+    """The vault the switch names, or None when the switch is off."""
+    vault = _read_field(switch_path(), "vault")
+    if vault is None or not os.path.isabs(vault) or not os.path.isdir(vault):
+        return None
+    return Path(vault)
+
+
+def holds_source(vault):
+    """Whether the project of `vault` holds the source of the Compass plugin."""
+    manifest = Path(vault).parent / "plugin" / ".claude-plugin" / "plugin.json"
+    return _read_field(manifest, "name") == "compass"
+
+
+def turn_on(vault):
+    path = switch_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"vault": str(vault)}) + "\n", encoding="utf-8", newline="\n")
+
+
+def turn_off():
+    switch_path().unlink(missing_ok=True)
+
+
+def has_terminal():
+    """Whether standard input is a terminal."""
+    try:
+        return sys.stdin.isatty()
+    except (AttributeError, ValueError):
+        return False
+
+
+def ask(question):
+    """Print `question` and read one line. True when the line is `yes`, False
+    for any other line, None when no person can answer: standard input is no
+    terminal, or it ends at the question, as the null device of Windows does
+    while it reports a terminal."""
+    if not has_terminal():
+        return None
+    sys.stdout.write(question)
+    sys.stdout.flush()
+    line = sys.stdin.readline()
+    if not line:
+        sys.stdout.write("\n")
+        return None
+    return line.rstrip("\r\n") == "yes"
