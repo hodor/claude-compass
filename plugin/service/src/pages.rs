@@ -39,6 +39,11 @@ const READ_REST: Duration = Duration::from_millis(20);
 /// The scripts of a page and of a page to read, in their order.
 const SCRIPTS: [&str; 3] = ["redirect.js", "page.js", "host.js"];
 const READING_SCRIPTS: [&str; 3] = ["redirect.js", "reading.js", "read-only.js"];
+/// What the note layer starts from on a page with no notes file, its members in
+/// their order.
+const STATE: &str = r#"{"saved": {"notes": [], "draft": "", "draft_note": null, "drafts": {}, "status": null,
+"tour": [], "tour_plan": [], "answers": {}, "widgets": []}, "sends": 0, "seen_round": 0, "document": 0,
+"answer": "idle", "answers": 0, "page": "", "channel": ""}"#;
 const STATE_OPEN: &str = r#"<script type="application/json" id="compass-notes-state">"#;
 const SCRIPT_OPEN: &str = "<script>";
 const SCRIPT_CLOSE: &str = "</script>";
@@ -118,13 +123,9 @@ fn send_page(call: &mut Call<'_>) -> Result<Served, Answer> {
         page
     });
     let hash = hex(&Sha256::digest(&bytes));
-    let mut state = build_state(&mut reader, &name, &request, position, notes.body, &hash);
-    state.insert("page".into(), Value::Str(hash));
-    state.insert("channel".into(), Value::Str(channel_key(&project.secret, &address.id, position)));
-    if has_ended {
-        state.insert("finished".into(), Value::Bool(true));
-    }
-    let state = dumps(&Value::Dict(state), Form::Line).unwrap_or_default();
+    let channel = channel_key(&project.secret, &address.id, position);
+    let body = notes.body.unwrap_or(Value::Null);
+    let state = write_state(&mut reader, &name, &request, position, body, hash, channel);
     let page = build_page(&text, &folder, Some(state), SCRIPTS).map_err(unread)?;
     if let Some(session) = session {
         project.sessions.replace(&address.id, position, session);
@@ -182,76 +183,88 @@ impl Notes {
     }
 }
 
-/// What the note layer starts from: what `body`, the object of the notes file,
-/// holds, as far as each member has its kind, and what the other files of the
-/// review say. `hash` is that of the page file.
-fn build_state(
+fn set(members: &mut Members, name: &str, value: Value) {
+    members.insert(name.to_string(), value);
+}
+
+fn number(digits: impl ToString) -> Value {
+    Value::Int(digits.to_string().into())
+}
+
+/// What the note layer starts from, as JSON: what `body`, the object of the notes
+/// file, holds, and what the other files of the review say. `hash` is that of the
+/// page file.
+fn write_state(
     reader: &mut Reader<'_>,
     name: &str,
     request: &Request,
     position: usize,
-    body: Option<Value>,
-    hash: &str,
-) -> Members {
-    let mut body = body.unwrap_or(Value::Null);
-    let mut seen_round = match body.get("tour_seen") {
-        Some(Value::Int(digits)) => digits.clone(),
-        _ => "0".into(),
+    mut body: Value,
+    hash: String,
+    channel: String,
+) -> String {
+    let mut whole = pyvalue::loads(STATE).unwrap_or(Value::Null);
+    let Value::Dict(state) = &mut whole else {
+        return String::new();
     };
-    // A tour that was seen on another version of the page file is not seen.
-    if body.get("tour_seen_page").and_then(Value::as_str).is_some_and(|page| page != hash)
-        && let Ok(round @ 1..) = seen_round.parse::<i128>()
-    {
-        seen_round = (round - 1).to_string().into();
+    if let Some(Value::Int(round)) = body.get("tour_seen") {
+        // A tour that was seen on another version of the page file is not seen.
+        let is_other = body.get("tour_seen_page").and_then(Value::as_str).is_some_and(|page| page != hash);
+        let earlier = round.parse::<i128>().ok().filter(|&round| is_other && round > 0).map(|round| round - 1);
+        set(state, "seen_round", earlier.map_or_else(|| Value::Int(round.clone()), number));
     }
     let judged = reader.judge_status(name).0.filter(|shown| shown.value().get("judged").is_some_and(is_true));
     let judged = judged.and_then(|shown| pyvalue::loads(&dumps(shown.value(), Form::Line)?));
-
-    let number = |number: usize| Value::Int(number.to_string().into());
-    let mut state = Members::default();
-    state.insert("saved".into(), Value::Dict(read_saved(&mut body, judged)));
-    state.insert(
-        "sends".into(),
-        Value::Int(reader.read_sends(name).last().map_or(0, |send| send.number).to_string().into()),
-    );
-    state.insert("seen_round".into(), Value::Int(seen_round));
-    state.insert("document".into(), number(position));
-    state.insert("answer".into(), Value::Str(reader.read_answer_state(name).as_str().into()));
-    state.insert("answers".into(), number(reader.read_answers(name, request).files.len()));
-    state
+    if let Some(Value::Dict(saved)) = state.get_mut("saved") {
+        read_saved(saved, &mut body, judged);
+    }
+    set(state, "sends", number(reader.read_sends(name).last().map_or(0, |send| send.number)));
+    set(state, "document", number(position));
+    set(state, "answer", Value::Str(reader.read_answer_state(name).as_str().into()));
+    set(state, "answers", number(reader.read_answers(name, request).files.len()));
+    set(state, "page", Value::Str(hash));
+    set(state, "channel", Value::Str(channel));
+    if reader.has_ended(name) {
+        set(state, "finished", Value::Bool(true));
+    }
+    dumps(&whole, Form::Line).unwrap_or_default()
 }
 
-/// The members of `body` that a page shows, one of the wrong kind left empty.
-/// `judged` is shown in place of the status it holds.
-fn read_saved(body: &mut Value, judged: Option<Value>) -> Members {
-    let no_list = || Value::List(Vec::new());
-    let no_object = || Value::Dict(Members::default());
+/// Moves into `saved` the members of `body` that a page shows, each where it has
+/// its kind. `judged` is shown in place of the status that `body` holds.
+fn read_saved(saved: &mut Members, body: &mut Value, judged: Option<Value>) {
     let is_text = |value: &Value| matches!(value, Value::Str(_));
     let is_list = |value: &Value| matches!(value, Value::List(_));
     let is_object = |value: &Value| matches!(value, Value::Dict(_));
-    let mut drafts = Members::default();
-    if let Some(Value::Dict(held)) = body.get("drafts") {
-        for (note, draft) in held.iter() {
-            if let Value::Str(draft) = draft {
-                drafts.insert(note.clone(), Value::Str(draft.clone()));
-            }
+    if tour_plan(body).is_empty() {
+        body.take("tour_plan");
+    }
+    let kinds: [(&str, fn(&Value) -> bool); 8] = [
+        ("notes", is_list),
+        ("draft", is_text),
+        ("draft_note", is_text),
+        ("drafts", is_object),
+        ("status", is_object),
+        ("tour", is_list),
+        ("tour_plan", is_list),
+        ("answers", is_object),
+    ];
+    for (name, fits) in kinds {
+        if let Some(value) = body.take(name).filter(fits) {
+            set(saved, name, value);
         }
     }
-    let has_plan = !tour_plan(body).is_empty();
-    let widgets = take_widgets(body);
-    let mut take = |key: &str, fits: fn(&Value) -> bool| body.take(key).filter(fits);
-    let mut saved = Members::default();
-    let mut set = |key: &str, value: Value| saved.insert(key.to_string(), value);
-    set("notes", take("notes", is_list).unwrap_or_else(no_list));
-    set("draft", take("draft", is_text).unwrap_or_else(|| Value::Str(String::new())));
-    set("draft_note", take("draft_note", is_text).unwrap_or(Value::Null));
-    set("drafts", Value::Dict(drafts));
-    set("status", judged.or_else(|| take("status", is_object)).unwrap_or(Value::Null));
-    set("tour", take("tour", is_list).unwrap_or_else(no_list));
-    set("tour_plan", take("tour_plan", is_list).filter(|_| has_plan).unwrap_or_else(no_list));
-    set("answers", take("answers", is_object).unwrap_or_else(no_object));
-    set("widgets", Value::List(widgets));
-    saved
+    if let Some(judged) = judged {
+        set(saved, "status", judged);
+    }
+    if let Some(Value::Dict(drafts)) = saved.get_mut("drafts") {
+        let wrong: Vec<String> =
+            drafts.iter().filter(|(_, draft)| !is_text(draft)).map(|(note, _)| note.clone()).collect();
+        for note in wrong {
+            drafts.remove(&note);
+        }
+    }
+    set(saved, "widgets", Value::List(take_widgets(body)));
 }
 
 /// The records of the widgets that the notes body `body` holds, oldest first.
@@ -308,7 +321,7 @@ fn build_page(text: &str, folder: &Folder, state: Option<String>, scripts: [&str
     }
     page.extend_from_slice(&bytes[written..end]);
     if let Some(state) = state {
-        write_state(&mut page, &state);
+        write_state_block(&mut page, &state);
     }
     for file in opened {
         write_script(&mut page, file)?;
@@ -334,7 +347,7 @@ fn write_script(page: &mut Vec<u8>, mut file: File) -> io::Result<()> {
 
 /// Appends the state block. Its JSON has no `<`, `>` or `&`, so no text in it
 /// ends the element or opens a comment.
-fn write_state(page: &mut Vec<u8>, state: &str) {
+fn write_state_block(page: &mut Vec<u8>, state: &str) {
     page.extend_from_slice(STATE_OPEN.as_bytes());
     for piece in state.split_inclusive(['<', '>', '&']) {
         let plain = piece.trim_end_matches(['<', '>', '&']);
