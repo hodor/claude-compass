@@ -317,6 +317,9 @@ def machine(built, tmp_path, monkeypatch):
     monkeypatch.setenv("COMPASS_REVIEW_SERVICE", "rust")
     monkeypatch.setenv("COMPASS_NO_LAUNCH", str(machine.launches))
     monkeypatch.setenv("COMPASS_OBSIDIAN_CONFIG", str(tmp_path / "obsidian.json"))
+    claude = tmp_path / "claude"
+    claude.mkdir()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude))
     yield machine
     machine.close()
 

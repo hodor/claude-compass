@@ -1,0 +1,78 @@
+{
+  "states": {
+    "open": "Ready for you",
+    "working": "Compass is working on your send.",
+    "closed": "Review finished: closed, read-only",
+    "preparing": "Compass is preparing the next version",
+    "ready": "Next version is ready",
+    "saved": "Answer saved. Waiting for Compass to take it.",
+    "acting": "Compass took your answer and is acting on it.",
+    "to_read": "To read: nothing to answer"
+  },
+  "verdicts": {
+    "approved": "You approved this document",
+    "changes": "You asked for changes"
+  },
+  "waiting_states": {
+    "stopped": "Compass stopped.",
+    "session_gone": "Compass is not running. Open Claude Code here and send any message.",
+    "handed_off": "Waiting for your answer in {title}.",
+    "unheard": "Saved. Send Claude Code any message and Compass takes it."
+  },
+  "open_questions": "Answer the {n} open questions first.",
+  "open_question": "Answer the 1 open question first.",
+  "untitled_question": "Approve this, or ask for changes?",
+  "untitled_reading": "A page to read",
+  "close_label": "Close",
+  "close_hint": "Closes this page. Nothing is answered.",
+  "next_link": "Open the next version",
+  "waiting_head": "Waiting on you",
+  "waiting_more": "Show more",
+  "waiting_words": "A new review is waiting ",
+  "waiting_link": "Open it",
+  "approve_label": "Approve this document",
+  "changes_label": "Needs changes",
+  "answer_hint": "The review stays open: you can keep adding notes or change your answer.",
+  "edit_label": "Edit here",
+  "finish_label": "Finish review",
+  "finish_hint": "Approves anything not yet answered and closes the review. Nothing can be changed after.",
+  "open_go_words": "Go to the first",
+  "landing": "#first-question",
+  "limits": {
+    "waiting_shown": 20,
+    "title_bytes": 262144,
+    "title_chars": 200,
+    "activity_chars": 300
+  },
+  "page_sandbox": "allow-scripts allow-popups allow-popups-to-escape-sandbox",
+  "page_allow": "autoplay *; fullscreen *",
+  "deck_nav": "<div class=\"deck-nav\" hidden><button type=\"button\" class=\"icon-only\" data-deck=\"previous\" aria-label=\"Previous slide\" title=\"Previous slide\"><svg class=\"ico\" viewBox=\"0 0 24 24\" aria-hidden=\"true\" focusable=\"false\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"m15 18-6-6 6-6\" /></svg></button><span class=\"deck-count\" aria-live=\"polite\"></span><button type=\"button\" class=\"icon-only\" data-deck=\"next\" aria-label=\"Next slide\" title=\"Next slide\"><svg class=\"ico\" viewBox=\"0 0 24 24\" aria-hidden=\"true\" focusable=\"false\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"m9 18 6-6-6-6\" /></svg></button><button type=\"button\" class=\"icon-only\" data-deck=\"since\" aria-pressed=\"false\" aria-label=\"What changed since your last review\" title=\"What changed since your last review\" hidden><svg class=\"ico\" viewBox=\"0 0 24 24\" aria-hidden=\"true\" focusable=\"false\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"18\" cy=\"18\" r=\"3\" /><circle cx=\"6\" cy=\"6\" r=\"3\" /><path d=\"M13 6h3a2 2 0 0 1 2 2v7\" /><path d=\"M11 18H8a2 2 0 0 1-2-2V9\" /></svg></button></div>",
+  "icons": {
+    "thumbs-up": "<svg class=\"ico\" viewBox=\"0 0 24 24\" aria-hidden=\"true\" focusable=\"false\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88\" /><path d=\"M7 10v12\" /></svg>",
+    "pencil-line": "<svg class=\"ico\" viewBox=\"0 0 24 24\" aria-hidden=\"true\" focusable=\"false\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M13 21h8\" /><path d=\"m15 5 4 4\" /><path d=\"M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z\" /></svg>",
+    "file-pen-line": "<svg class=\"ico\" viewBox=\"0 0 24 24\" aria-hidden=\"true\" focusable=\"false\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M14.364 13.634a2 2 0 0 0-.506.854l-.837 2.87a.5.5 0 0 0 .62.62l2.87-.837a2 2 0 0 0 .854-.506l4.013-4.009a1 1 0 0 0-3.004-3.004z\" /><path d=\"M14.487 7.858A1 1 0 0 1 14 7V2\" /><path d=\"M20 19.645V20a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l2.516 2.516\" /><path d=\"M8 18h1\" /></svg>",
+    "circle-x": "<svg class=\"ico\" viewBox=\"0 0 24 24\" aria-hidden=\"true\" focusable=\"false\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"12\" cy=\"12\" r=\"10\" /><path d=\"m15 9-6 6\" /><path d=\"m9 9 6 6\" /></svg>",
+    "square-check": "<svg class=\"ico\" viewBox=\"0 0 24 24\" aria-hidden=\"true\" focusable=\"false\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\" /><path d=\"m16 9-5.5 5.5L8 12\" /></svg>"
+  },
+  "widget_types": [
+    "note",
+    "mark",
+    "answer",
+    "choice",
+    "waiting",
+    "verdict",
+    "done"
+  ],
+  "file_types": {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".svg": "image/svg+xml",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".json": "application/json; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".woff2": "font/woff2"
+  }
+}

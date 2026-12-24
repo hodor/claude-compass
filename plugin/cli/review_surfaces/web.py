@@ -99,6 +99,7 @@ a review starts the service when none answers; the review's address opens in the
 browser only when no live page of the project took it (`reviewserve.arrive`).
 """
 
+import hashlib
 import html
 import json
 import os
@@ -2363,6 +2364,21 @@ def _read_only_panel(document, selected):
             f'data-document="{position}"{"" if selected else " hidden"}>{stage}</section>')
 
 
+def _bar_style(has_band):
+    """The style of a bar, with that of its band when it shows one."""
+    return BAR_STYLE if has_band else BAR_STYLE.replace(BAND_STYLE, "")
+
+
+def _bar_script(layer_script):
+    """The script of a bar, after `layer_script`, the first text of
+    `widget_layer`."""
+    return "\n".join((layer_script, RELAY_SCRIPT, BAR_SCRIPT, FOLLOW_SCRIPT))
+
+
+def _read_only_bar_script():
+    return f"{READ_ONLY_BAR_SCRIPT}\n{FOLLOW_SCRIPT}"
+
+
 def _style_tag(text, asset):
     return f"<style>{text}</style>" if asset is None else f'<link rel="stylesheet" href="{asset("css", text)}">'
 
@@ -2401,12 +2417,12 @@ def _read_only_bar_html(question, documents, finished, project, waiting, push=No
     marked = " data-finished" if finished else ""
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
-            f'<title>{html.escape(tab_title)}</title>{_style_tag(BAR_STYLE.replace(BAND_STYLE, ""), asset)}</head>'
+            f'<title>{html.escape(tab_title)}</title>{_style_tag(_bar_style(False), asset)}</head>'
             f'<body{marked} data-read-only><header class="top">{heading}{origin}{banner}'
             f'<div role="tablist" aria-label="Documents of this page">{tabs}</div>'
             f'<span class="spacer"></span>{DECK_NAV}{close}</header>'
             f'{render_waiting_list(entries_waiting, push, total)}{panels}'
-            f'{_script_tag(f"{READ_ONLY_BAR_SCRIPT}{chr(10)}{FOLLOW_SCRIPT}", asset)}</body></html>')
+            f'{_script_tag(_read_only_bar_script(), asset)}</body></html>')
 
 
 def bar_html(question, documents, finished=False, working=False, activity=None, following=None, project=None,
@@ -2491,9 +2507,141 @@ def bar_html(question, documents, finished=False, working=False, activity=None, 
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
             f'<title>{html.escape(tab_title)}</title>'
-            f'{_style_tag(BAR_STYLE if band else BAR_STYLE.replace(BAND_STYLE, ""), asset)}</head><body{marked}>'
+            f'{_style_tag(_bar_style(bool(band)), asset)}</head><body{marked}>'
             f'{band}<header class="top">{heading}{origin}{banner}'
             f'<div role="tablist" aria-label="Documents of this review">{tabs}</div>'
             f'<span class="spacer"></span>{DECK_NAV}{done}</header>'
             f'{waiting_list}{panels}<div hidden data-widget-types="{types}"></div>'
-            f'{_script_tag(chr(10).join((layer_script, RELAY_SCRIPT, BAR_SCRIPT, FOLLOW_SCRIPT)), asset)}</body></html>')
+            f'{_script_tag(_bar_script(layer_script), asset)}</body></html>')
+
+
+# -- the asset folder of the review service -----------------------------------
+
+# The icons of the bar's own controls; those of a deck's are in `DECK_NAV`.
+BAR_ICONS = ("thumbs-up.svg", "pencil-line.svg", "file-pen-line.svg", "circle-x.svg", "square-check.svg")
+
+
+def _build_words(types):
+    """What `words.json` holds: the words, limits, icons and file types that the
+    review service shows or applies. `types` are the widget type names."""
+    import reviewfiles
+
+    return {
+        "states": STATE_WORDS,
+        "verdicts": VERDICT_WORDS,
+        # What the state list says of a review that waits on the human; `{title}`
+        # stands for the review that a handed-off one waits behind.
+        "waiting_states": {state: reviewlib.word_status({"state": state, "title": "{title}"})
+                           for state in ("stopped", "session_gone", "handed_off", "unheard")},
+        # `{n}` stands for the count.
+        "open_questions": reviewlib.open_questions_words("{n}"),
+        "open_question": reviewlib.open_questions_words(1),
+        "untitled_question": UNTITLED_QUESTION,
+        "untitled_reading": UNTITLED_READING,
+        "close_label": CLOSE_LABEL,
+        "close_hint": CLOSE_HINT,
+        "next_link": NEXT_LINK_WORDS,
+        "waiting_head": WAITING_HEAD,
+        "waiting_more": WAITING_MORE,
+        "waiting_words": WAITING_WORDS,
+        "waiting_link": WAITING_LINK,
+        "approve_label": APPROVE_LABEL,
+        "changes_label": CHANGES_LABEL,
+        "answer_hint": ANSWER_HINT,
+        "edit_label": EDIT_LABEL,
+        "finish_label": FINISH_LABEL,
+        "finish_hint": FINISH_HINT,
+        "open_go_words": OPEN_GO_WORDS,
+        "landing": LANDING,
+        "limits": {"waiting_shown": WAITING_SHOWN, "title_bytes": TITLE_BYTES, "title_chars": TITLE_CHARS,
+                   "activity_chars": ACTIVITY_CHARS},
+        "page_sandbox": PAGE_SANDBOX,
+        "page_allow": PAGE_ALLOW,
+        "deck_nav": DECK_NAV,
+        "icons": {name.partition(".")[0]: icon_svg(name) for name in BAR_ICONS},
+        "widget_types": types,
+        "file_types": reviewfiles.TYPES,
+    }
+
+
+def _build_assets():
+    """`{name: bytes}` of the asset folder but its record. ValueError when the
+    state list is not sound or Node does not give the widget names."""
+    import reviewfiles
+    import reviewserve
+
+    reviewlib.load_machine(reviewserve.MACHINE_FILE)
+    types = registry_types()
+    if not types:
+        raise ValueError("Node gives no widget names: it is not on the PATH, or it cannot run the note layer with "
+                         "the widgets")
+
+    def read(*paths):
+        return script_text("\n".join(path.read_text(encoding="utf-8") for path in paths))
+
+    texts = {"page.js": read(reviewserve.MACHINE_FILE, reviewserve.LAYER_FILE, reviewserve.WIDGETS_FILE,
+                             reviewserve.CHARACTER_FILE),
+             "reading.js": read(reviewserve.MACHINE_FILE, reviewserve.CHARACTER_FILE),
+             "redirect.js": script_text(reviewserve.REDIRECT_SCRIPT), "host.js": script_text(reviewserve.HOST_SCRIPT),
+             "read-only.js": script_text(reviewserve.READ_ONLY_SCRIPT), "base.js": reviewfiles.BASE_SCRIPT}
+    for extension, text in (("css", _bar_style(False)), ("css", _bar_style(True)),
+                            ("js", _bar_script(widget_layer()[0])), ("js", _read_only_bar_script())):
+        texts[f"{hashlib.sha256(text.encode('utf-8')).hexdigest()[:16]}.{extension}"] = text
+    texts["words.json"] = json.dumps(_build_words(types), ensure_ascii=False, indent=2) + "\n"
+    return {name: text.encode("utf-8") for name, text in texts.items()}
+
+
+def _read_source_stamp():
+    """The code stamp of the plugin's sources, in the form `manifest.json` gives
+    a binary's: the commit of the checkout, its time, and for uncommitted
+    sources the time of their newest edit."""
+    plugin = Path(__file__).resolve().parents[2]
+
+    def run_git(*args):
+        done = subprocess.run(["git", "-C", str(plugin), *args], capture_output=True, text=True, encoding="utf-8",
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if done.returncode:
+            raise ValueError(f"git {args[0]} gives no code stamp of {plugin}: {done.stderr.strip()}")
+        return done.stdout
+
+    commit, at = run_git("log", "-1", "--format=%H %ct").split()
+    listed = run_git("ls-files", "-z", "--modified", "--others", "--exclude-standard", "--",
+                     str(plugin / "cli"), str(LAYER_DIR))
+    changed = [path for path in (plugin / name for name in listed.split("\0") if name) if path.is_file()]
+    return {"commit": commit, "time": int(at),
+            "edited": int(max(path.stat().st_mtime for path in changed)) if changed else ""}
+
+
+def write_assets(folder, stamp=None):
+    """Replace the content of `folder`, made when absent, by what the review
+    service shows and does not decide:
+
+        page.js, reading.js        the scripts of a review's page and of a page to read
+        redirect.js, host.js,
+        read-only.js, base.js      the scripts beside them
+        <16 hex>.css               the two styles of a bar, named by their SHA-256; the one with
+                                   the band's style in it is the longer
+        <16 hex>.js                the scripts of the bar and of the bar of a page to read, named
+                                   likewise; the first, which holds the note layer, is the longer
+        words.json                 `_build_words`
+        assets.json                `{"digest", "stamp"}`: the digest of the other files
+                                   (`reviewmachine.compute_assets_digest`), and `stamp`, that of the
+                                   sources when None
+
+    ValueError or OSError, with `folder` as it was, when the state list is not
+    sound, Node does not give the widget names, or `folder` holds files and is no
+    asset folder."""
+    import reviewmachine
+
+    folder = Path(folder)
+    if folder.is_dir() and any(folder.iterdir()) and not (folder / reviewmachine.ASSETS_RECORD).is_file():
+        raise ValueError(f"{folder} holds files and is no asset folder")
+    files = _build_assets()
+    record = {"digest": reviewmachine.compute_assets_digest(files), "stamp": stamp or _read_source_stamp()}
+    files[reviewmachine.ASSETS_RECORD] = (json.dumps(record, indent=2) + "\n").encode("utf-8")
+    folder.mkdir(parents=True, exist_ok=True)
+    for name, data in files.items():
+        (folder / name).write_bytes(data)
+    for path in folder.iterdir():
+        if path.name not in files:
+            path.unlink()

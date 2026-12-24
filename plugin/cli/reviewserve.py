@@ -3689,7 +3689,10 @@ def stop_running(compass_vault):
             found.setdefault(info["port"], info)
     outcomes = [stop_service_of(info) for info in found.values()]
     if all(outcome is None for outcome in outcomes):
-        print("no review service is running")
+        listed = reviewmachine.stop_listed(compass_vault)
+        if listed is None:
+            print("no review service is running")
+        outcomes = [listed]
     return 1 if 1 in outcomes else 0
 
 
@@ -3701,9 +3704,14 @@ def stop_service_of(info):
         sys.stderr.write(f"compass review: the service on port {info['port']} takes no proof of the secret; "
                          f"end process {info['pid']} to stop it\n")
         return 1
+    was_service = state == PROVED and reviewmachine._is_service_process(info["pid"])
     answered = post_call(info, "stop", {}, challenge, STOP_ANSWER_SECONDS) if state == PROVED else None
+    # The machine's service refuses with these while it changes hands.
+    if was_service and answered is not None and answered[0] in (403, 503):
+        answered = None
     if answered is None:
-        if state == ABSENT or not reviewpost.is_alive(info["pid"]):
+        # A service that closed the connection to end takes a moment to do so.
+        if state == ABSENT or reviewmachine.wait_for_end(info["pid"], was_service, STOP_SECONDS):
             return None
         sys.stderr.write(f"compass review: the service on port {info['port']}, process {info['pid']}, did not "
                          "answer; it may still be running\n")

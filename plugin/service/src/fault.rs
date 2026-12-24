@@ -27,7 +27,7 @@ use crate::pypath::normcase;
 type Line = ([u32; 6], String);
 
 /// The longest one read of a project's files may take.
-const READ_LIMIT: Duration = Duration::from_secs(1);
+pub const READ_LIMIT: Duration = Duration::from_secs(1);
 /// The size past which a project's log is moved aside, as `LOG_BYTES` of
 /// `reviewserve.py`.
 const LOG_BYTES: u64 = 256 * 1024;
@@ -126,7 +126,7 @@ pub fn tick() {
 
 /// The local date and time: year, month, day, hour, minute, second.
 #[cfg(windows)]
-fn local_time() -> [u32; 6] {
+pub fn local_time() -> [u32; 6] {
     use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 
     // SAFETY: the call fills the structure it is given.
@@ -139,7 +139,7 @@ fn local_time() -> [u32; 6] {
 }
 
 #[cfg(not(windows))]
-fn local_time() -> [u32; 6] {
+pub fn local_time() -> [u32; 6] {
     // SAFETY: both calls take pointers to locals.
     let at = unsafe {
         let now = libc::time(std::ptr::null_mut());
