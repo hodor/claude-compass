@@ -149,9 +149,10 @@ def day(days_ago):
 
 
 def add_answered(reviews, number, ago, *, closed=True, taken=True, sent_ago=None, **fields):
-    """A one-document review answered `ago` seconds ago."""
+    """A one-document review answered `ago` seconds ago. Each review here has a
+    document of its own: a newer review of the same document ends an answered one."""
     now = time.time()
-    rid = reviews.request(number, ["specs/a.md"], sent=now - (ago + HOUR if sent_ago is None else sent_ago), **fields)
+    rid = reviews.request(number, [f"specs/{number}.md"], sent=now - (ago + HOUR if sent_ago is None else sent_ago), **fields)
     reviews.answer(rid, at=iso(now - ago), written=now - ago, taken=taken)
     if closed:
         marker = reviews.put(f"{rid}.closed")
@@ -173,7 +174,7 @@ def write_mixed(reviews):
     page = reviews.page("q.html")
     ids["asking"] = reviews.request(8, [page], sent=now - 4 * HOUR, revisable=True)
     reviews.answer(ids["asking"], at=iso(now - HOUR))
-    ids["read-only"] = reviews.request(9, ["specs/a.md"], sent=now - DAY, read_only=True)
+    ids["read-only"] = reviews.request(9, ["specs/9.md"], sent=now - DAY, read_only=True)
     reviews.put(f"{ids['read-only']}.closed")
     reviews.put(f"{reviews.name(10)}.request.json", '{"id": "' + reviews.name(10) + '", "surface": "we')
     return ids
