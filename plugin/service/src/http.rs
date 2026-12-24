@@ -5,11 +5,10 @@ use std::io::Write;
 
 /// The most bytes of a request head, the blank line that ends it included.
 pub const MAX_HEAD: usize = 16 * 1024;
-/// The most bytes of a request body.
-pub const MAX_BODY: usize = 1024 * 1024;
 
 const HEAD_END: &[u8] = b"\r\n\r\n";
 
+#[derive(Default)]
 pub struct Request {
     pub method: String,
     /// The target without its query and fragment.
@@ -24,7 +23,17 @@ pub struct Request {
     pub challenge: Option<String>,
     /// The value of the first `X-Compass-Proof` line.
     pub proof: Option<String>,
+    /// The values of the first `Sec-Fetch-Mode` and `Sec-Fetch-Dest` lines.
+    pub fetch_mode: Option<String>,
+    pub fetch_dest: Option<String>,
+    /// The values of the first `If-None-Match`, `If-Range` and `Range` lines.
+    pub none_match: Option<String>,
+    pub if_range: Option<String>,
+    pub range: Option<String>,
+    /// The `Content-Length`, None when no line gives it.
+    pub length: Option<u64>,
     pub keep_alive: bool,
+    /// Empty until the body has arrived whole.
     pub body: Vec<u8>,
 }
 
@@ -32,7 +41,7 @@ pub enum Parsed {
     Incomplete,
     /// The status to refuse with; the connection holds no further request.
     Invalid(u16),
-    /// The request and the number of bytes it takes, its body included.
+    /// The request without its body, and the number of bytes its head takes.
     Complete(Request, usize),
 }
 
@@ -40,8 +49,8 @@ fn is_name_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
 }
 
-/// Reads the request at the start of `input`.
-pub fn parse_request(input: &[u8]) -> Parsed {
+/// Reads the head of the request at the start of `input`.
+pub fn parse_head(input: &[u8]) -> Parsed {
     let window = &input[..input.len().min(MAX_HEAD)];
     let Some(head_end) = window.windows(HEAD_END.len()).position(|bytes| bytes == HEAD_END) else {
         return if input.len() >= MAX_HEAD { Parsed::Invalid(431) } else { Parsed::Incomplete };
@@ -62,9 +71,9 @@ pub fn parse_request(input: &[u8]) -> Parsed {
     if !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
         return Parsed::Invalid(400);
     }
-    let (mut hosts, mut origins) = (Vec::new(), Vec::new());
-    let (mut challenge, mut proof) = (None, None);
-    let mut length = None;
+    let target = target.split('#').next().unwrap_or("");
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let mut request = Request { method: method.into(), path: path.into(), query: query.into(), ..Request::default() };
     let (mut close, mut keep) = (false, false);
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
@@ -74,18 +83,25 @@ pub fn parse_request(input: &[u8]) -> Parsed {
             return Parsed::Invalid(400);
         }
         let value = value.trim_matches([' ', '\t']);
-        if name.eq_ignore_ascii_case("host") {
-            hosts.push(value.to_string());
+        let single = [
+            ("x-compass-challenge", &mut request.challenge),
+            ("x-compass-proof", &mut request.proof),
+            ("sec-fetch-mode", &mut request.fetch_mode),
+            ("sec-fetch-dest", &mut request.fetch_dest),
+            ("if-none-match", &mut request.none_match),
+            ("if-range", &mut request.if_range),
+            ("range", &mut request.range),
+        ];
+        if let Some((_, held)) = single.into_iter().find(|(known, _)| name.eq_ignore_ascii_case(known)) {
+            held.get_or_insert_with(|| value.to_string());
+        } else if name.eq_ignore_ascii_case("host") {
+            request.hosts.push(value.to_string());
         } else if name.eq_ignore_ascii_case("origin") {
-            origins.push(value.to_string());
-        } else if name.eq_ignore_ascii_case("x-compass-challenge") {
-            challenge.get_or_insert_with(|| value.to_string());
-        } else if name.eq_ignore_ascii_case("x-compass-proof") {
-            proof.get_or_insert_with(|| value.to_string());
+            request.origins.push(value.to_string());
         } else if name.eq_ignore_ascii_case("content-length") {
             let digits = !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
             match value.parse::<u64>() {
-                Ok(n) if digits && length.is_none_or(|held| held == n) => length = Some(n),
+                Ok(n) if digits && request.length.is_none_or(|held| held == n) => request.length = Some(n),
                 _ => return Parsed::Invalid(400),
             }
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
@@ -97,65 +113,74 @@ pub fn parse_request(input: &[u8]) -> Parsed {
             }
         }
     }
-    let length = match usize::try_from(length.unwrap_or(0)) {
-        Ok(length) if length <= MAX_BODY => length,
-        _ => return Parsed::Invalid(413),
-    };
-    let total = head_end + HEAD_END.len() + length;
-    if input.len() < total {
-        return Parsed::Incomplete;
-    }
     // `close` ends the connection wherever it stands (RFC 9112, section 9.3).
-    let keep_alive = !close && (keep || version == "HTTP/1.1");
-    let target = target.split('#').next().unwrap_or("");
-    let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let request = Request {
-        method: method.to_string(),
-        path: path.to_string(),
-        query: query.to_string(),
-        hosts,
-        origins,
-        challenge,
-        proof,
-        keep_alive,
-        body: input[head_end + HEAD_END.len()..total].to_vec(),
-    };
-    Parsed::Complete(request, total)
+    request.keep_alive = !close && (keep || version == "HTTP/1.1");
+    Parsed::Complete(request, head_end + HEAD_END.len())
 }
 
-/// Appends one answer to `out`. Every answer forbids sending its address on,
-/// reading it as another type than it names, and storing it.
-pub fn write_response(out: &mut Vec<u8>, status: u16, kind: &str, body: &[u8], keep_alive: bool) {
-    let reason = match status {
+/// What stands in the head of an answer beside the lines of every answer.
+pub struct Head<'a> {
+    pub status: u16,
+    pub kind: &'a str,
+    /// The value of `Cache-Control`.
+    pub cache: &'a str,
+    /// Whole lines that each end in CRLF.
+    pub headers: &'a str,
+    /// The bytes of the body that follows.
+    pub length: u64,
+    pub keep_alive: bool,
+}
+
+fn reason_of(status: u16) -> &'static str {
+    match status {
         200 => "OK",
+        204 => "No Content",
+        206 => "Partial Content",
+        303 => "See Other",
+        304 => "Not Modified",
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
         410 => "Gone",
+        411 => "Length Required",
         413 => "Content Too Large",
+        416 => "Range Not Satisfiable",
+        422 => "Unprocessable Content",
         431 => "Request Header Fields Too Large",
         501 => "Not Implemented",
+        502 => "Bad Gateway",
         503 => "Service Unavailable",
         _ => "Internal Server Error",
-    };
-    let connection = if keep_alive { "keep-alive" } else { "close" };
+    }
+}
+
+/// Appends the head of an answer to `out`. Every answer forbids sending its
+/// address on and reading it as another type than it names.
+pub fn write_head(out: &mut Vec<u8>, head: &Head) {
+    let Head { status, kind, cache, headers, length, keep_alive } = head;
+    let connection = if *keep_alive { "keep-alive" } else { "close" };
     // Writing to a `Vec` cannot fail.
+    let _ = write!(out, "HTTP/1.1 {status} {}\r\n", reason_of(*status));
+    // These two have no body and name none.
+    if !matches!(status, 204 | 304) {
+        let _ = write!(out, "Content-Type: {kind}\r\nContent-Length: {length}\r\n");
+    }
     let _ = write!(
         out,
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nConnection: {connection}\r\n\r\n",
-        body.len()
+        "{headers}Cache-Control: {cache}\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nConnection: {connection}\r\n\r\n"
     );
-    out.extend_from_slice(body);
 }
 
 /// Appends to `out` the head of an event stream, an answer that ends when the
-/// connection closes, and the event that opens it.
-pub fn write_stream_opening(out: &mut Vec<u8>) {
-    out.extend_from_slice(
-        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\
-          Referrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n\
-          event: hello\ndata: {}\n\n",
+/// connection closes, with `headers`, whole lines that each end in CRLF.
+pub fn write_stream_head(out: &mut Vec<u8>, headers: &str) {
+    let _ = write!(
+        out,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n{headers}Cache-Control: no-store\r\n\
+         Referrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
     );
 }
 
@@ -164,7 +189,7 @@ mod tests {
     use super::*;
 
     fn refusal(input: &[u8]) -> Option<u16> {
-        match parse_request(input) {
+        match parse_head(input) {
             Parsed::Invalid(status) => Some(status),
             _ => None,
         }
@@ -178,7 +203,7 @@ mod tests {
 
     #[test]
     fn a_head_over_16_kb_gets_431() {
-        assert!(matches!(parse_request(&request_of_size(MAX_HEAD)), Parsed::Complete(_, MAX_HEAD)));
+        assert!(matches!(parse_head(&request_of_size(MAX_HEAD)), Parsed::Complete(_, MAX_HEAD)));
         assert_eq!(refusal(&request_of_size(MAX_HEAD + 1)), Some(431));
         assert_eq!(refusal(&request_of_size(MAX_HEAD + 4096)[..MAX_HEAD]), Some(431));
     }
@@ -198,6 +223,54 @@ mod tests {
     #[test]
     fn two_host_lines_are_both_kept_for_the_403() {
         let request = b"GET / HTTP/1.1\r\nHost: a\r\nhost: b\r\n\r\n";
-        assert!(matches!(parse_request(request), Parsed::Complete(r, _) if r.hosts == ["a", "b"]));
+        assert!(matches!(parse_head(request), Parsed::Complete(r, _) if r.hosts == ["a", "b"]));
+    }
+
+    #[test]
+    fn the_lines_a_page_sends_for_a_file_are_read_once_each() {
+        let request =
+            b"GET /r/a/1/t/files/x.mp4?a=1#b HTTP/1.1\r\nSec-Fetch-Mode: navigate\r\nsec-fetch-dest: iframe\r\n\
+            If-None-Match: \"a\"\r\nIF-NONE-MATCH: \"b\"\r\nIf-Range: \"c\"\r\nRange:  bytes=0-1 \r\n\r\n";
+        let Parsed::Complete(request, _) = parse_head(request) else {
+            panic!("refused");
+        };
+        assert_eq!((&*request.path, &*request.query), ("/r/a/1/t/files/x.mp4", "a=1"));
+        let read = [&request.fetch_mode, &request.fetch_dest, &request.none_match, &request.if_range, &request.range];
+        assert_eq!(read.map(|value| value.as_deref().unwrap()), ["navigate", "iframe", "\"a\"", "\"c\"", "bytes=0-1"]);
+        assert_eq!(request.length, None);
+    }
+
+    #[test]
+    fn a_declared_length_is_told_apart_from_none() {
+        let read = |line: &str| match parse_head(format!("POST / HTTP/1.1\r\n{line}\r\n").as_bytes()) {
+            Parsed::Complete(request, _) => Ok(request.length),
+            Parsed::Invalid(status) => Err(status),
+            Parsed::Incomplete => Err(0),
+        };
+        assert_eq!(read(""), Ok(None));
+        assert_eq!(read("Content-Length: 0\r\n"), Ok(Some(0)));
+        assert_eq!(read("Content-Length: 18446744073709551615\r\n"), Ok(Some(u64::MAX)));
+        assert_eq!(read(&format!("Content-Length: {}\r\n", "9".repeat(40))), Err(400));
+    }
+
+    #[test]
+    fn each_status_an_answer_uses_has_its_own_reason() {
+        let known =
+            [200, 204, 206, 303, 304, 400, 403, 404, 405, 408, 409, 410, 411, 413, 416, 422, 431, 500, 501, 502, 503];
+        let reasons: std::collections::HashSet<_> = known.into_iter().map(reason_of).collect();
+        assert_eq!(reasons.len(), known.len());
+    }
+
+    #[test]
+    fn an_answer_with_no_body_names_no_type_and_no_length() {
+        for (status, is_named) in [(200, true), (204, false), (304, false)] {
+            let mut out = Vec::new();
+            let head =
+                Head { status, kind: "a/b", cache: "no-cache", headers: "ETag: x\r\n", length: 3, keep_alive: true };
+            write_head(&mut out, &head);
+            let text = String::from_utf8(out).unwrap();
+            assert_eq!(text.contains("Content-Type: a/b\r\nContent-Length: 3\r\n"), is_named, "{text}");
+            assert!(text.contains("\r\nETag: x\r\nCache-Control: no-cache\r\n") && !text.contains("no-store"));
+        }
     }
 }

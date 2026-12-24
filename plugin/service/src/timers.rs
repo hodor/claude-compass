@@ -21,9 +21,11 @@ const SINCE_LIMIT: f64 = u32::MAX as f64;
 /// The two times of the service.
 #[derive(Clone, Copy)]
 pub struct Times {
-    /// How long the review folder stays watched after the last page left.
+    /// How long the review folder stays watched after the last page left, and
+    /// the process stays for the main page after its last one left.
     pub watch: Duration,
-    /// How long a project with no page and no open review stays served.
+    /// How long a project with no page and no open review stays served, and a
+    /// process that serves no project stays after a request for the main page.
     pub release: Duration,
 }
 
@@ -87,6 +89,14 @@ impl Clock {
         }
         self.watch_ends = Some(now + times.watch);
         true
+    }
+
+    /// A request with no page connected left something to keep: the watch gets its
+    /// time to end, if it has none, and what is kept ends with it.
+    pub fn keep_watch(&mut self, now: Instant, times: Times) {
+        if self.pages == 0 {
+            self.watch_ends.get_or_insert(now + times.watch);
+        }
     }
 
     /// Starts the release time of a project with no page, whose reviews are
@@ -171,5 +181,24 @@ impl Clock {
     pub fn next_due(&self) -> Option<Instant> {
         let (release_at, age_at) = if self.reading { (None, None) } else { (self.release_at, self.age_at) };
         [self.watch_ends, release_at, age_at].into_iter().flatten().min()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_request_leaves_is_kept_for_the_watch_time_and_no_timer_runs_with_a_page() {
+        let (now, times) = (Instant::now(), Times::default());
+        let mut clock = Clock::default();
+        clock.keep_watch(now, times);
+        clock.keep_watch(now + Duration::from_secs(30), times);
+        assert_eq!(clock.next_due(), Some(now + times.watch));
+        assert!(!clock.take_watch_end(now) && clock.take_watch_end(now + times.watch));
+        assert_eq!(clock.next_due(), None);
+        clock.join();
+        clock.keep_watch(now, times);
+        assert_eq!(clock.next_due(), None);
     }
 }

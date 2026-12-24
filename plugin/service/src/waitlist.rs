@@ -1,0 +1,291 @@
+//! The list of the reviews of a project that wait on the human, with its
+//! versions and changes, as `ReviewIndex` of `reviewindex.py` keeps it.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
+use std::io::{self, BufRead};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::print;
+use crate::pyvalue::{Value, loads, write_string};
+use crate::server::read_review_id;
+use crate::status::open_at;
+use crate::waiting::{Files, Meta, Project, Waiting, format_list, is_filed};
+
+/// The most reviews sent at once, as `WAITING_SHOWN` of `web.py`.
+pub const SHOWN: usize = 20;
+/// The changes kept for a page that asks what changed since it was drawn.
+const HISTORY: usize = 4096;
+
+/// The highest version a list of this process had. A new list starts above it,
+/// so no version of a list that was dropped is ever a current one.
+static LAST_VERSION: AtomicU64 = AtomicU64::new(0);
+
+/// The waiting list of one project, kept between the jobs of its read lane.
+/// `catch_up` builds it.
+#[derive(Default)]
+pub struct WaitingList {
+    /// Newest request first.
+    reviews: Vec<Waiting>,
+    /// Counts from the clock in milliseconds, one more for each review that
+    /// joins, leaves, or takes another title or time; 0 before the list is built.
+    version: u64,
+    /// The review that each of the last versions changed.
+    history: VecDeque<(u64, Arc<str>)>,
+    /// The review folder as it was before it was listed, None when it has to be
+    /// listed again.
+    folder: Option<Option<Meta>>,
+    pages: Files,
+    /// When time alone changes the list, in seconds since the epoch.
+    until: f64,
+}
+
+impl WaitingList {
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// Takes in what changed, and says whether the list did. With `is_watched`,
+    /// for a folder whose changes `take_changes` hears of, the folder is listed
+    /// only when its time or a page's differs, or a review's time has passed.
+    pub fn catch_up(&mut self, project: &mut Project, is_watched: bool) -> bool {
+        let is_current = is_watched
+            && self.folder.is_some_and(|folder| folder == Meta::look(project.review_folder()))
+            && project.now() < self.until
+            && self.pages.iter().all(|(path, meta)| Meta::look(path) == *meta);
+        !is_current && self.read_again(project)
+    }
+
+    /// Takes in the files `names` of the review folder, which its watch names,
+    /// and says whether the list changed. An empty name stands for any file whose
+    /// time or size differs.
+    pub fn take_changes<'n>(&mut self, project: &mut Project, names: impl Iterator<Item = &'n str>) -> bool {
+        let is_reviews = |name: &&str| {
+            name.is_empty()
+                || !name.ends_with(".tmp")
+                    && !name.ends_with(".lock")
+                    && name.split_once('.').is_some_and(|(id, _)| is_filed(id))
+        };
+        let mut names = names.filter(is_reviews).peekable();
+        if names.peek().is_none() && self.version > 0 {
+            return false;
+        }
+        project.forget(names);
+        self.read_again(project)
+    }
+
+    fn read_again(&mut self, project: &mut Project) -> bool {
+        // Looked at first, so that a change during the reading shows.
+        let folder = Meta::look(project.review_folder());
+        let found = project.read_waiting(true);
+        let is_settled = folder.is_none_or(Meta::is_settled);
+        self.folder = (found.is_whole && is_settled).then_some(folder);
+        self.pages = found.pages;
+        self.until = found.until;
+        let former = std::mem::replace(&mut self.reviews, found.reviews);
+        let before = self.version;
+        if before == 0 {
+            let clock = (project.now() * 1000.0) as u64;
+            self.version = clock.max(LAST_VERSION.load(Ordering::Relaxed) + 1);
+        } else {
+            let mut left: HashMap<&str, &Waiting> = former.iter().map(|review| (&*review.id, review)).collect();
+            let is_new = |review: &&Waiting| {
+                left.remove(&*review.id).is_none_or(|held| held.sent != review.sent || held.title != review.title)
+            };
+            let mut changed: Vec<Arc<str>> =
+                self.reviews.iter().filter(is_new).map(|review| Arc::clone(&review.id)).collect();
+            changed.extend(left.values().map(|review| Arc::clone(&review.id)));
+            changed.sort_unstable();
+            for id in changed {
+                self.version += 1;
+                if self.history.len() == HISTORY {
+                    self.history.pop_front();
+                }
+                self.history.push_back((self.version, id));
+            }
+        }
+        LAST_VERSION.fetch_max(self.version, Ordering::Relaxed);
+        self.version != before
+    }
+
+    /// `SHOWN` of the reviews but `own`, from the place `offset`.
+    pub fn list(&self, own: Option<&str>, offset: usize) -> Vec<&Waiting> {
+        self.reviews.iter().filter(|review| Some(&*review.id) != own).skip(offset).take(SHOWN).collect()
+    }
+
+    /// How many reviews but `own` wait.
+    pub fn count(&self, own: Option<&str>) -> usize {
+        self.reviews.iter().filter(|review| Some(&*review.id) != own).count()
+    }
+
+    /// What a bar of the review `own` that was drawn with the version `seen` has
+    /// to change, as the JSON object `{"seen", "reset", "count", "add",
+    /// "remove"}`; None when it stands.
+    ///
+    /// With `reset`, `add` is the start of the whole list. A change of more reviews
+    /// than a bar shows is a reset. A review that leaves, or joins below the newest,
+    /// sends that start in `add` too, so a bar holds the newest in their order.
+    pub fn format_news(&self, seen: u64, own: Option<&str>) -> Option<String> {
+        if seen == self.version {
+            return None;
+        }
+        let newest = self.list(own, 0);
+        let oldest = self.history.front().map_or(self.version + 1, |(at, _)| *at);
+        let since = self.history.iter().rev().take_while(|(at, _)| *at > seen);
+        let mut changed = HashSet::new();
+        // The newest change first.
+        let mut left: Vec<&str> = since.map(|(_, id)| &**id).filter(|id| changed.insert(*id)).collect();
+        let mut add: Vec<&Waiting> = self.reviews.iter().filter(|review| changed.remove(&*review.id)).collect();
+        left.retain(|id| changed.contains(id));
+        let is_reset = seen > self.version || seen + 1 < oldest || add.len() > SHOWN;
+        if is_reset {
+            add = newest;
+            left.clear();
+        } else {
+            add.retain(|review| Some(&*review.id) != own);
+            let is_start = add.iter().zip(&newest).all(|(a, b)| a.id == b.id);
+            if !left.is_empty() || !is_start {
+                add.retain(|review| newest.iter().all(|held| held.id != review.id));
+                add.splice(0..0, newest);
+            }
+        }
+        add.retain(|review| is_listed(&review.id));
+        left.retain(|id| Some(*id) != own);
+        if add.is_empty() && left.is_empty() && !is_reset {
+            return None;
+        }
+        Some(format!(
+            "{{\"seen\":{},\"reset\":{is_reset},\"count\":{},\"add\":{},\"remove\":{}}}",
+            self.version,
+            self.count(own),
+            format_pairs(&add),
+            format_list(&left, |out, id| write_string(out, id)),
+        ))
+    }
+}
+
+/// Whether an address can hold the review id `id`; a bar links to no other.
+pub fn is_listed(id: &str) -> bool {
+    read_review_id(id).is_some_and(|read| read == id)
+}
+
+/// `reviews` as the JSON array `[[id, title]]`.
+pub fn format_pairs(reviews: &[&Waiting]) -> String {
+    format_list(reviews, |out, review| {
+        out.push('[');
+        write_string(out, &review.id);
+        out.push(',');
+        write_string(out, &review.title);
+        out.push(']');
+    })
+}
+
+/// `parity waitlist <vault> --now <seconds>`: answers each line of the standard
+/// input, a command as a JSON array, from one waiting list.
+pub fn answer_commands(args: &[OsString]) -> Option<io::Result<()>> {
+    let mut project = open_at(args)?;
+    let mut list = WaitingList::default();
+    let answer = |line: io::Result<String>| {
+        let answer = loads(&line?).and_then(|command| answer_command(&mut project, &mut list, command.as_list()?));
+        print(&(answer.ok_or_else(|| io::Error::other("a line is no command"))? + "\n"))
+    };
+    Some(io::stdin().lock().lines().try_for_each(answer))
+}
+
+fn answer_command(project: &mut Project, list: &mut WaitingList, command: &[Value]) -> Option<String> {
+    let (name, args) = command.split_first()?;
+    let name = name.as_str()?;
+    if name == "drop" {
+        *list = WaitingList::default();
+        return Some("null".to_string());
+    }
+    if name == "sync" || list.version() == 0 {
+        list.catch_up(project, false);
+    }
+    let version = list.version();
+    match (name, args) {
+        ("sync", []) => {}
+        ("changed", names) => {
+            list.take_changes(project, names.iter().filter_map(Value::as_str));
+        }
+        ("page", [offset, own]) => {
+            let items = format_pairs(&list.list(own.as_str(), offset.as_position()?));
+            return Some(format!("{{\"version\":{version},\"count\":{},\"items\":{items}}}", list.count(own.as_str())));
+        }
+        ("news", [seen, own]) => {
+            let news = list.format_news(seen.as_position()? as u64, own.as_str());
+            return Some(news.unwrap_or_else(|| "null".to_string()));
+        }
+        _ => return None,
+    }
+    Some(format!("{{\"version\":{}}}", list.version()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::time::{Duration, SystemTime};
+
+    use super::*;
+    use crate::waiting::tests::{ID, PAGE, make_vault, write};
+
+    #[test]
+    fn a_watched_folder_is_listed_again_only_when_something_differs() {
+        let vault = make_vault("watched");
+        let request = format!(r#"{{"id": "{ID}", "surface": "web", "file": "specs/a.html", "revisable": true}}"#);
+        write(&vault, "specs/a.html", PAGE);
+        write(&vault, &format!("tmp/review/{ID}.request.json"), &request);
+        let answer = format!(r#"{{"id": "{ID}", "verdict": "approved", "at": "2026-12-24T10:00:00Z"}}"#);
+        write(&vault, &format!("tmp/review/{ID}.verdict.json"), &answer);
+        write(&vault, &format!("tmp/review/{ID}.verdict.taken"), "");
+        let noon = crate::pytext::parse_iso("2026-12-24T12:00:00Z").unwrap();
+        let mut project = Project::open(&vault).at(noon);
+        let mut list = WaitingList::default();
+        assert!(list.catch_up(&mut project, true));
+        assert_eq!((list.count(None), list.count(Some(ID))), (1, 0));
+        assert!(list.folder.is_none(), "a folder changed a moment ago is listed again");
+
+        // The time of an open folder that changed long ago.
+        let old = SystemTime::now() - Duration::from_secs(60);
+        list.folder = Some(Meta::look(project.review_folder()));
+        let page = fs::OpenOptions::new().write(true).open(vault.join("specs/a.html")).unwrap();
+        assert!(!list.catch_up(&mut project, true) && list.folder.is_some());
+        page.set_modified(old).unwrap();
+        drop(page);
+        assert!(!list.catch_up(&mut project, true) && list.folder.is_none(), "a page has another time");
+
+        list.folder = Some(Meta::look(project.review_folder()));
+        let mut project = project.at(noon + 86_400.0);
+        assert!(list.catch_up(&mut project, true), "the review ended by age");
+        assert_eq!(list.count(None), 0);
+        fs::remove_dir_all(vault.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_file_written_again_with_the_same_time_and_size_is_read_when_it_is_named() {
+        let vault = make_vault("same");
+        let name = format!("{ID}.request.json");
+        let path = vault.join("tmp/review").join(&name);
+        let time = SystemTime::now() - Duration::from_secs(60);
+        let put = |title: &str| {
+            fs::write(&path, format!(r#"{{"id": "{ID}", "surface": "web", "file": "a.md", "title": "{title}"}}"#))
+                .unwrap();
+            fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(time).unwrap();
+        };
+        put("One");
+        let (mut project, mut list) = (Project::open(&vault), WaitingList::default());
+        list.catch_up(&mut project, true);
+        let seen = list.version();
+        put("Two");
+        assert!(!list.take_changes(&mut project, ["x.lock", "y.tmp", "serve.json", "log"].into_iter()));
+        assert!(list.take_changes(&mut project, [name.as_str()].into_iter()));
+        assert_eq!((list.list(None, 0)[0].title.as_str(), list.version()), ("Two", seen + 1));
+        assert!(!list.take_changes(&mut project, [""].into_iter()));
+        let news = format!(r#"{{"seen":{},"reset":false,"count":1,"add":[["{ID}","Two"]],"remove":[]}}"#, seen + 1);
+        assert_eq!(list.format_news(seen, None), Some(news));
+        fs::remove_file(&path).unwrap();
+        assert!(list.take_changes(&mut project, [""].into_iter()) && list.count(None) == 0);
+        fs::remove_dir_all(vault.parent().unwrap()).unwrap();
+    }
+}

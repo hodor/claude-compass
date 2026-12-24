@@ -1,56 +1,56 @@
 {
   "x86_64-pc-windows-msvc": {
     "file": "x86_64-pc-windows-msvc/compass-review-service.exe",
-    "size": 909312,
-    "sha256": "2f431c5e90b2b85fac2c34c47d4d4c8f8164532fdd5fcbdbe6bb25075b1cc7ec",
+    "size": 1150976,
+    "sha256": "26fa5f3248e870dcfc929cde8bd1a5fe925aa95291ce1ee0adcaba9dbf77f9e3",
     "protocol": 1,
     "stamp": {
-      "commit": "774f07d302d26b8355a9eb4494179339b63fd7d4",
-      "time": 1798102155,
+      "commit": "c26161745ae723c2ed223d28db5a304b764b00ce",
+      "time": 1798124093,
       "edited": ""
     }
   },
   "x86_64-unknown-linux-musl": {
     "file": "x86_64-unknown-linux-musl/compass-review-service",
-    "size": 980848,
-    "sha256": "81b602e48b75fb32da08a7c2549e92e5454e343a84d8596bc25e6f4aa4f35168",
+    "size": 1187344,
+    "sha256": "635db0d79ed419ecbd9ea462d43397ce151f06acdb068660207b72687dea7111",
     "protocol": 1,
     "stamp": {
-      "commit": "774f07d302d26b8355a9eb4494179339b63fd7d4",
-      "time": 1798102155,
+      "commit": "c26161745ae723c2ed223d28db5a304b764b00ce",
+      "time": 1798124093,
       "edited": ""
     }
   },
   "aarch64-unknown-linux-musl": {
     "file": "aarch64-unknown-linux-musl/compass-review-service",
-    "size": 893104,
-    "sha256": "e187646ad30d33c48cd50ddaac08df2bbfd8181284787dd5d29226c7d1432231",
+    "size": 1065344,
+    "sha256": "e65d24f5d48d23a4d564bcd1732b71d5130532a3a432eaec06f8abe9d306e594",
     "protocol": 1,
     "stamp": {
-      "commit": "774f07d302d26b8355a9eb4494179339b63fd7d4",
-      "time": 1798102155,
+      "commit": "c26161745ae723c2ed223d28db5a304b764b00ce",
+      "time": 1798124093,
       "edited": ""
     }
   },
   "x86_64-apple-darwin": {
     "file": "x86_64-apple-darwin/compass-review-service",
-    "size": 817548,
-    "sha256": "c8c234479913642fdaccda414d03dc24dd6605ec7c20bd9eadbf538907d51021",
+    "size": 987428,
+    "sha256": "8d7dc49aaaf9871457e601d5c36fcc64036da16a2ba251f778055005b75a5712",
     "protocol": 1,
     "stamp": {
-      "commit": "774f07d302d26b8355a9eb4494179339b63fd7d4",
-      "time": 1798102155,
+      "commit": "c26161745ae723c2ed223d28db5a304b764b00ce",
+      "time": 1798124093,
       "edited": ""
     }
   },
   "aarch64-apple-darwin": {
     "file": "aarch64-apple-darwin/compass-review-service",
-    "size": 769744,
-    "sha256": "0c1cc9336f6c12a238ee894e00ecb7c438e0b7ad0a2406bc9a661d4fa40e81ad",
+    "size": 903728,
+    "sha256": "aec982da6f0bfd2fe372d1f0471c00b7ac93dd02a2f033b8aa29a5cec08895a4",
     "protocol": 1,
     "stamp": {
-      "commit": "774f07d302d26b8355a9eb4494179339b63fd7d4",
-      "time": 1798102155,
+      "commit": "c26161745ae723c2ed223d28db5a304b764b00ce",
+      "time": 1798124093,
       "edited": ""
     }
   }
