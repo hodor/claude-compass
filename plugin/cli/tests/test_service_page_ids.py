@@ -1,0 +1,221 @@
+"""The ids that a page's notes have in the notes file, asked of the Python and of
+the Rust service: several loads of one page, by name or without one, that number
+their notes alike.
+
+Adversarial themes: a note stored twice or joined with another page's, a map that
+is read from memory after the file changed, a draft, a move or a send that names
+another page's note, a map of the wrong shape, and a send of words that the file
+does not hold.
+"""
+
+import copy
+import json
+import random
+
+import pytest
+
+from tests.servicepair import open_side, rust_service  # noqa: F401
+from tests.test_review_notes import make_message, make_note
+from tests.test_review_page_writes import CASES
+from tests.test_service_writes_held import draw_notes
+from tests.test_service_writes_parity import (  # noqa: F401
+    FILES, PAGE, compare_both, files_of, leftovers, make_project, message, notes_of, restart, send_and_kill, words)
+
+VIEW, OTHER = "0123456789abcdef", "fedcba9876543210"
+NOTES_FILE = f"notes.{PAGE}.json"
+
+
+@pytest.fixture
+def project(tmp_path):
+    return make_project(tmp_path / "project")
+
+
+def say(text, day):
+    return make_message("human", text, day)
+
+
+def put_notes(side, rid, notes, **fields):
+    side.put(f".compass/tmp/review/{rid}.{NOTES_FILE}", json.dumps({"notes": notes, **fields}))
+
+
+def read_words(side, rid):
+    return {note["id"]: [m["text"] for m in note["messages"]] for note in notes_of(side, rid)["notes"]}
+
+
+def test_the_shared_cases_hold_for_a_page_that_gives_its_name(open_side, project):
+    """Adversarial where: the ids in the file are not those the page is known by,
+    or a change of them is not written."""
+    cases = CASES["merge_cases"]
+    ids = [project.pair(number) for number in range(len(cases))]
+    side = open_side(project.folder)
+    for rid, case in zip(ids, cases):
+        named = {"view": VIEW, **({"loaded": case["loaded"]} if "loaded" in case else {})}
+        if case["frame_base"]:
+            first = {"type": "notes", "notes": list(case["frame_base"].values()), **named}
+            assert message(side, rid, first).status == 200, case["name"]
+        put_notes(side, rid, case["file_before"], page_ids={VIEW: case["id_map"]} if case["id_map"] else {})
+        assert message(side, rid, {"type": "notes", "notes": case["page_notes"], **named}).status == 200, case["name"]
+        body = notes_of(side, rid)
+        assert body["notes"] == case["file_after"], case["name"]
+        assert body["page_ids"].get(VIEW, {}) == case.get("id_map_after", case["id_map"]), case["name"]
+
+
+def test_a_send_is_taken_when_the_file_holds_the_words_of_its_notes(open_side, project):
+    cases = CASES["holds_cases"]
+    ids = [project.pair(number) for number in range(len(cases))]
+    side = open_side(project.folder)
+    for rid, case in zip(ids, cases):
+        put_notes(side, rid, case["file_notes"])
+        names = [note["id"] for note in case["notes"]]
+        send = {"type": "send", "notes": names, "of": case["notes"], "loaded": names, "view": VIEW}
+        assert message(side, rid, send).status == (200 if case["holds"] else 409), case["name"]
+        assert (f"{rid}.send.1.json" in files_of(side, rid)) == case["holds"], case["name"]
+
+
+def test_a_note_made_on_a_page_is_sent_once_it_is_saved(open_side, project):
+    """Adversarial where: the send names the note that another page stored under
+    the same id, since that is there and holds the words of no copy."""
+    rid = project.pair(0)
+    project.put_notes(rid, [make_note("n1")])
+    side = open_side(project.folder)
+    named = {"view": VIEW, "loaded": []}
+    send = {"type": "send", "notes": ["n1"], **named}
+    answer = message(side, rid, send)
+    assert (answer.status, words(answer)) == (409, "not sent, the notes file does not hold 'n1'")
+    mine = make_note("n1", messages=[say("mine", 2)])
+    assert message(side, rid, {"type": "notes", "notes": [mine], **named}).status == 200
+    assert message(side, rid, {**send, "of": [mine]}).status == 200
+    mine["messages"].append(say("more", 3))
+    assert message(side, rid, {**send, "of": [mine]}).status == 409
+    assert "page_ids" in notes_of(side, rid) and f"{rid}.send.2.json" not in files_of(side, rid)
+
+
+def test_the_next_service_knows_the_notes_of_an_open_page(open_side, restart, project):  # noqa: F811
+    """Adversarial where: the map lived in the service that ended, so the words
+    of the page go to the other page's note with the same id."""
+    rid = project.pair(0)
+    side = open_side(project.folder, own_process=True)
+    named = {"view": VIEW, "loaded": []}
+    put_notes(side, rid, [make_note("n1", messages=[say("theirs", 1)])])
+    mine = make_note("n1", messages=[say("mine", 2)])
+    first = {"type": "notes", "notes": [mine], "rev": 1, **named}
+    assert send_and_kill(side, side.page(rid, PAGE, "/message"), first, lambda: False), "it ended before its answer"
+    side = restart(side)
+    assert message(side, rid, {"type": "draft", "note": "n1", "text": "typed", "of": [mine], **named}).status == 200
+    mine["messages"] = [say("other words", 4)]
+    mine["removed"] = [{"author": "human", "at": say("mine", 2)["at"]}]
+    assert message(side, rid, {"type": "notes", "notes": [mine], "rev": 2, **named}).status == 200
+    body = notes_of(side, rid)
+    assert read_words(side, rid) == {"n1": ["theirs"], "n2": ["other words"]}
+    assert (body["drafts"], body["page_ids"]) == ({"n2": "typed"}, {VIEW: {"n1": "n2"}})
+
+
+def test_a_draft_and_a_move_store_the_note_that_no_save_did(open_side, project):
+    """Adversarial where: the draft goes to the other page's note, the move
+    changes its anchor, or the save that comes late stores the note again."""
+    ids = [project.pair(number) for number in range(2)]
+    for rid in ids:
+        project.put_notes(rid, [make_note("n1", messages=[say("theirs", 1)])])
+    side = open_side(project.folder)
+    mine = make_note("n1", messages=[say("mine", 2)])
+    named = {"view": VIEW, "loaded": [], "of": [mine]}
+    posts = [{"type": "draft", "note": "n1", "text": "typed", **named},
+             {"type": "move-accepted", "note": "n1", "card_id": "c-new", **named}]
+    for rid, post in zip(ids, posts):
+        assert message(side, rid, post).status == 200
+        late = {"type": "notes", "notes": [mine], "view": VIEW, "loaded": []}
+        assert message(side, rid, late).status == 200
+        assert read_words(side, rid) == {"n1": ["theirs"], "n2": ["mine"]}
+        assert notes_of(side, rid)["page_ids"] == {VIEW: {"n1": "n2"}}
+    assert notes_of(side, ids[0])["drafts"] == {"n2": "typed"}
+    assert notes_of(side, ids[1])["notes"][0]["anchor"] == make_note("n1")["anchor"]
+    # A move that is refused stores nothing.
+    before = files_of(side, ids[1])
+    answer = message(side, ids[1], {"type": "move-accepted", "note": "n8", "card_id": "c", **named})
+    assert (answer.status, files_of(side, ids[1])) == (409, before)
+
+
+def test_two_loads_of_a_page_keep_their_copies_and_their_revisions_apart(open_side, project):
+    """Adversarial where: a save is refused as older than one of another tab, or a
+    field that one tab set is taken back by the copy of the other."""
+    rid = project.pair(0)
+    note = make_note("n1", messages=[say("a", 1)])
+    project.put_notes(rid, [note])
+    side = open_side(project.folder)
+
+    def save(view, rev, **fields):
+        post = {"type": "notes", "notes": [{**note, **fields}], "rev": rev, "view": view, "loaded": ["n1"]}
+        return message(side, rid, post).status
+
+    assert [save(VIEW, 5), save(OTHER, 1), save(VIEW, 6, resolved=True), save(OTHER, 2), save(VIEW, 4)] == [
+        200, 200, 200, 200, 409]
+    assert notes_of(side, rid)["notes"][0]["resolved"] is True
+
+
+class Pages:
+    """Random messages of a few loads of one page and of what else writes the
+    notes file."""
+
+    ODD = [None, 7, "n1", {}, [["n1"]]]
+
+    def __init__(self, seed):
+        self.draw = draw = random.Random(f"page ids {seed}")
+        self.held = draw_notes(draw, draw.randint(0, 4))
+        ids = [note["id"] for note in self.held]
+        self.pages = []
+        for view in draw.sample([VIEW, OTHER, "a" * 8, None, "short", "with-a-dash", 5], 3):
+            loaded = draw.choice([[], ids, draw.sample(ids, len(ids) // 2), None, {"n1": 1}, [*ids, 3]])
+            self.pages.append({"view": view, "loaded": loaded, "notes": draw_notes(draw, draw.randint(1, 3))})
+        maps = [{"n1": "n2"}, {"n1": "n9", "n2": "n1"}, {"n1": 3, "x": "n1"}, *self.ODD]
+        self.ids = draw.choice([None, None, *self.ODD, {VIEW: draw.choice(maps), "": draw.choice(maps)},
+                                {f"load{at:04d}": {"n1": "n2"} for at in range(64)}])
+
+    def file(self):
+        return json.dumps({"notes": self.held, **({} if self.ids is None else {"page_ids": self.ids})})
+
+    def step(self, day):
+        draw = self.draw
+        page = draw.choice(self.pages)
+        notes = page["notes"]
+        for note in notes:
+            if draw.random() < 0.4:
+                note["messages"].append(say(f"d{day}", day))
+            if draw.random() < 0.1 and note["messages"]:
+                gone = note["messages"].pop(0)
+                note.setdefault("removed", []).append({"author": gone["author"], "at": gone["at"]})
+        if draw.random() < 0.2:
+            notes.extend(n for n in draw_notes(draw, 1) if n["id"] not in {m["id"] for m in notes})
+        kind = draw.choice(["notes", "notes", "draft", "move-accepted", "send"])
+        said = {"type": kind, **{key: page[key] for key in ("view", "loaded") if page[key] is not None}}
+        if kind == "notes":
+            return copy.deepcopy({**said, "notes": notes})
+        named = draw.sample([*(note["id"] for note in notes), "n1", "n5"], 2)
+        of = [note for note in notes if note["id"] in named]
+        said["of"] = draw.choice([of, of, of, [], [*of, 4, {"id": 2}], "n1", of * 2])
+        said.update({"draft": {"note": named[0], "text": draw.choice(["typed", ""])},
+                     "move-accepted": {"note": named[0], "card_id": draw.choice(["a", "z"])},
+                     "send": {"notes": named[: draw.randint(1, 2)]}}[kind])
+        return copy.deepcopy(said)
+
+
+@pytest.mark.parametrize("block", range(3))
+def test_the_messages_of_several_loads_leave_the_same_files_in_both_services(open_side, project, block):
+    """Adversarial where: a rule for the id of a note differs in one of its
+    clauses, or the map is written when it did not change, in another order, or
+    not at all."""
+    pages = [Pages(seed) for seed in range(100 * block, 100 * block + 100)]
+    ids = []
+    for number, held in enumerate(pages):
+        ids.append(project.pair(number))
+        project.put(f"{ids[-1]}.{NOTES_FILE}", held.file())
+    posts = [[held.step(day) for day in range(6, 13)] for held in pages]
+    side = open_side(project.folder)
+
+    def case(one):
+        return {rid: [[message(one, rid, post) for post in sent], files_of(one, rid)] for rid, sent in zip(ids, posts)}
+
+    seen = compare_both(side, case, [FILES])
+    asked = [(post["type"], answer.status) for rid, sent in zip(ids, posts) for post, answer in zip(sent, seen[rid][0])]
+    assert {(kind, status) for kind, status in asked} >= {
+        ("notes", 200), ("draft", 200), ("move-accepted", 200), ("move-accepted", 409), ("send", 200), ("send", 409)}
+    assert leftovers(side) == []
