@@ -270,7 +270,11 @@ impl Attacher {
         fault::inject::at_attach_check(&written);
         let Some(folder) = written.is_absolute().then(|| resolve(&written)).flatten() else {
             progress.checked.store(true, Ordering::Release);
-            return Outcome::Refused(404);
+            // A project handed on, which no client waits for, is gone only where
+            // that is known: a share can be away for a moment.
+            fault::tick();
+            let away = caller.is_none() && !records::is_known_gone(vault);
+            return Outcome::Refused(if away { 503 } else { 404 });
         };
         let key = Resolver::default().key(&folder);
         // Attaches of one project, however its vault is spelled, take turns.
@@ -565,6 +569,18 @@ impl Attaches {
         let queued = self.queue.len();
         self.queue.retain(|(waiting, ..)| *waiting != token);
         self.queue.len() < queued
+    }
+
+    /// Drops the attach of `token`, whose project is no longer wanted: one that
+    /// waits is not started, and one that runs keeps no project.
+    pub fn cancel(&mut self, token: Token) {
+        self.forget(token);
+        for attempt in &mut self.running {
+            // One that has added its project answers by itself.
+            if attempt.token == Some(token) && self.attacher.table.abandon(&attempt.progress) {
+                attempt.token = None;
+            }
+        }
     }
 
     /// Whether a connection waits for an attach.

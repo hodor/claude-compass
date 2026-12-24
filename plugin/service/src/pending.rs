@@ -64,14 +64,21 @@ impl Pending {
         Some(false)
     }
 
-    /// Drops the project of `vault`, which is served; whether it was held.
-    pub fn remove(&mut self, vault: &str) -> bool {
-        let count = self.projects.len();
-        self.projects.retain(|project| project.vault != vault);
+    /// Drops the project of `vault`; None when it was not held, else the attach
+    /// at work on it.
+    pub fn remove(&mut self, vault: &str) -> Option<Option<Token>> {
+        let at = self.projects.iter().position(|project| project.vault == vault)?;
+        let attach = self.projects.remove(at).attach;
         if self.projects.is_empty() {
             self.retry_at = None;
         }
-        self.projects.len() < count
+        Some(attach)
+    }
+
+    /// Drops every project, and returns the attaches at work on them.
+    pub fn clear(&mut self) -> Vec<Token> {
+        self.retry_at = None;
+        self.projects.drain(..).filter_map(|project| project.attach).collect()
     }
 
     /// When the attaches that failed are to be made again.
@@ -123,12 +130,21 @@ mod tests {
     }
 
     #[test]
+    fn dropping_projects_names_the_attaches_at_work_on_them() {
+        let mut pending = listed();
+        let tokens = start(&mut pending, 0);
+        assert_eq!(pending.remove("b"), Some(Some(tokens[1])));
+        assert_eq!(pending.clear(), [tokens[0], tokens[2], tokens[3]]);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
     fn a_served_vault_is_dropped_and_leaves_no_timer() {
         let (mut pending, now) = (Pending::new(vec![("a".to_string(), 1)]), Instant::now());
         let tokens = start(&mut pending, 0);
         pending.settle(tokens[0], 503, now);
-        assert!(!pending.remove("b"));
-        assert!(pending.remove("a"));
+        assert_eq!(pending.remove("b"), None);
+        assert_eq!(pending.remove("a"), Some(None));
         assert!(pending.is_empty() && pending.retry_at().is_none());
     }
 }

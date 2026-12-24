@@ -20,8 +20,9 @@
 //! `/handover` on the main port ends the process for a successor: it takes no
 //! further attach, waits for the answers it is making, names its projects in the
 //! machine record, and releases them all. The service that starts next attaches
-//! each project the record names, and keeps naming those it has yet to attach,
-//! which also keep the process.
+//! each project the record names. The record names the projects a service serves
+//! and those it has yet to attach; the latter keep the process, for at most the
+//! release time while no project is attached.
 
 use std::collections::HashMap;
 use std::env;
@@ -62,6 +63,9 @@ const END_WAIT: Duration = Duration::from_secs(1);
 /// The longest a handover waits for the answers being made, below the time a
 /// client gives the process to end.
 const HANDOVER_WAIT: Duration = Duration::from_secs(4);
+/// How long the changes to the projects are gathered into one write of the
+/// machine record.
+const RECORD_WAIT: Duration = Duration::from_millis(100);
 /// The longest a connection may take to send a whole request.
 const REQUEST_WAIT: Duration = Duration::from_secs(30);
 /// The largest body of a `/stop` and of an `/attach`.
@@ -284,6 +288,11 @@ struct Server {
     handover: Option<Instant>,
     /// The inherited projects that are not attached yet.
     pending: Pending,
+    /// When the inherited projects are given up, set while no project is
+    /// attached.
+    drop_pending_at: Option<Instant>,
+    /// When the machine record is to be written again.
+    record_at: Option<Instant>,
     /// The machine secret, which opens `/attach`.
     secret: String,
     challenges: Challenges,
@@ -535,7 +544,7 @@ impl Server {
     fn reply(&mut self, token: Token, answer: &Answer) {
         if let Some(dropped) = self.pending.settle(token, answer.status, Instant::now()) {
             if dropped {
-                self.keep_record();
+                self.mark_record();
             }
             return;
         }
@@ -568,6 +577,8 @@ impl Server {
         }
         if answer.release {
             self.release(port);
+            // At once: the project the human stopped is not to be inherited.
+            self.keep_record();
         }
     }
 
@@ -869,26 +880,40 @@ impl Server {
     }
 
     /// Writes the machine record of this process, with the projects a successor
-    /// is to attach.
+    /// is to attach: those it serves and those it has yet to attach.
     fn write_record(&self) -> io::Result<()> {
         let ending = self.handover.is_some();
         let mut listed: Vec<(String, u16)> = self.pending.listed().collect();
-        if ending {
-            for (&port, project) in &self.projects {
-                listed.push((from_os(project.vault.as_os_str()), port));
-            }
+        for (&port, project) in &self.projects {
+            listed.push((from_os(project.vault.as_os_str()), port));
         }
         records::write_machine_record(&self.home, self.main_port, &self.secret, &self.stamp, &listed, ending)
     }
 
     /// Brings the machine record up to date, unless it names a successor or the
     /// projects are handed on already.
-    fn keep_record(&self) {
+    fn keep_record(&mut self) {
+        self.record_at = None;
         if self.end_by.is_some() || records::names_another_process(&self.home) {
             return;
         }
         if let Err(error) = self.write_record() {
             fault::report(&format!("machine record: {error}"));
+        }
+    }
+
+    fn mark_record(&mut self) {
+        self.record_at.get_or_insert_with(|| Instant::now() + RECORD_WAIT);
+    }
+
+    /// Gives up the inherited project of `vault`, if one is held, with its
+    /// attach.
+    fn drop_pending(&mut self, vault: &str) {
+        if let Some(attach) = self.pending.remove(vault) {
+            if let Some(token) = attach {
+                self.attaches.cancel(token);
+            }
+            self.mark_record();
         }
     }
 
@@ -955,6 +980,7 @@ impl Server {
             return;
         };
         self.table.lock().served.remove(&project.key);
+        self.mark_record();
         if let Some(review) = &project.review {
             self.folders.release(review);
         }
@@ -996,9 +1022,8 @@ impl Server {
         let project = Served { key, secret, vault, review: None, clock: Clock::default(), worker: Worker::default() };
         self.projects.insert(port, project);
         self.used = true;
-        if self.pending.remove(&from_os(self.projects[&port].vault.as_os_str())) {
-            self.keep_record();
-        }
+        self.drop_pending(&from_os(self.projects[&port].vault.as_os_str()));
+        self.mark_record();
         fault::inject::at_serve(&self.projects[&port].vault);
         self.start_release(port);
         Answer::attached()
@@ -1064,6 +1089,10 @@ impl Server {
                 Outcome::Refused(503) => Answer::unreachable(),
                 Outcome::Refused(status) => Answer::refusal(status),
             };
+            // Another service has the project, so it is not attached again.
+            if answer.status == 409 {
+                self.drop_pending(&vault);
+            }
             self.reply(token, &answer);
             self.start_attaches();
         }
@@ -1119,8 +1148,20 @@ impl Server {
             }
             self.start_attaches();
         }
+        if self.handover.is_some() || !self.projects.is_empty() || self.pending.is_empty() {
+            self.drop_pending_at = None;
+        } else if *self.drop_pending_at.get_or_insert(now + self.times.release) <= now {
+            self.drop_pending_at = None;
+            for token in self.pending.clear() {
+                self.attaches.cancel(token);
+            }
+            self.mark_record();
+        }
         if self.handover.is_none() && self.pending.retry_at().is_some_and(|at| at <= now) {
             self.start_pending();
+        }
+        if self.record_at.is_some_and(|at| at <= now) {
+            self.keep_record();
         }
         if self.end_by.is_none() {
             if self.handover.is_some_and(|by| by <= now || !self.is_answering()) {
@@ -1129,6 +1170,9 @@ impl Server {
                 self.hand_over();
                 self.end(now);
             } else if self.used && self.projects.is_empty() && !self.attaches.is_waiting() && self.pending.is_empty() {
+                if self.record_at.is_some() {
+                    self.keep_record();
+                }
                 self.end(now);
             }
         }
@@ -1155,6 +1199,8 @@ impl Server {
             .chain(self.retry_at)
             .chain(self.handover.filter(|_| self.end_by.is_none()))
             .chain(self.pending.retry_at().filter(|_| self.handover.is_none()))
+            .chain(self.drop_pending_at)
+            .chain(self.record_at.filter(|_| self.end_by.is_none()))
             .chain(self.end_by)
             .min();
         due.map(|at| at.saturating_duration_since(now))
@@ -1212,6 +1258,8 @@ fn serve_until_end(home: &Path, options: Options) -> io::Result<()> {
         handover: None,
         // Read before this process writes its own record over it.
         pending: Pending::new(records::read_handover(home)),
+        drop_pending_at: None,
+        record_at: None,
         secret: proof::new_secret()?,
         challenges: Challenges::new()?,
         table,

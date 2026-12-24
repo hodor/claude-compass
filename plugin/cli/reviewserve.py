@@ -3687,18 +3687,12 @@ def stop_running(compass_vault):
     for info in (read_info(compass_vault), reviewmachine.read_python_info(compass_vault)):
         if info is not None:
             found.setdefault(info["port"], info)
-    outcomes = []
-    for info in found.values():
-        record = reviewmachine._read_record()
-        outcome = stop_service_of(info)
-        # The machine's service can end for a successor before it reads the call.
-        if outcome is None and record is not None and record["pid"] == info["pid"]:
-            successor = reviewmachine.find_successor(compass_vault, info)
-            if successor is not None:
-                outcome = stop_service_of(successor)
-        outcomes.append(outcome)
+    outcomes = [stop_service_of(info) for info in found.values()]
     if all(outcome is None for outcome in outcomes):
-        print("no review service is running")
+        listed = reviewmachine.stop_listed(compass_vault)
+        if listed is None:
+            print("no review service is running")
+        outcomes = [listed]
     return 1 if 1 in outcomes else 0
 
 
@@ -3712,6 +3706,9 @@ def stop_service_of(info):
         return 1
     was_service = state == PROVED and reviewmachine._is_service_process(info["pid"])
     answered = post_call(info, "stop", {}, challenge, STOP_ANSWER_SECONDS) if state == PROVED else None
+    # The machine's service refuses with these while it changes hands.
+    if was_service and answered is not None and answered[0] in (403, 503):
+        answered = None
     if answered is None:
         # A service that closed the connection to end takes a moment to do so.
         if state == ABSENT or reviewmachine.wait_for_end(info["pid"], was_service, STOP_SECONDS):

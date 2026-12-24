@@ -19,8 +19,8 @@ own copy, which serves each of them again on its port. A process is stopped by
 its recorded id alone, and only once it is seen to run a service binary of the
 code home. A service has ended once its process is gone or no longer runs that
 binary. A copy takes over only after its binary ran `--version`, and a failure
-note that names it holds further automatic replacements back until a start
-succeeds.
+note that names it holds further automatic replacements back for
+`HOLD_BACK_SECONDS`, or until that binary starts.
 
 A service whose process runs and does not answer is asked for `SILENT_SECONDS`
 and is never doubled: a send the machine's service does not answer uses the
@@ -93,6 +93,10 @@ ATTACH_SECONDS = 30
 BUSY_SECONDS = 20
 # How long a service has to end after it answered a handover, before it is stopped.
 HANDOVER_SECONDS = 5
+# How long a binary that failed is not tried again in place of a service that runs.
+HOLD_BACK_SECONDS = 3600
+# The pause before a process image that could not be told is looked at again.
+SECOND_LOOK_SECONDS = 0.1
 
 _WINDOWS = "x86_64-pc-windows-msvc"
 # The target of each pair of `sys.platform` and `platform.machine()` in lower
@@ -277,21 +281,28 @@ def _remove_unused_copies(root, kept):
         shutil.rmtree(folder, ignore_errors=True)
 
 
-def code_home():
+def _place_copy():
     """The folder `<COMPASS_HOME>/service/<sha256>/` holding a copy of this
     system's binary, made when absent, or None when there is no binary to copy
-    or the copy cannot be made. Copies that no live process uses are removed."""
+    or the copy cannot be made."""
     path, data, digest, _ = _read_build()
     if path is None:
         return None
     try:
-        root = find_compass_home() / "service"
-        folder = root / digest
+        folder = find_compass_home() / "service" / digest
         if not _holds(folder / path.name, digest):
             _write_copy(folder, path.name, data, digest)
     except (OSError, RuntimeError):
         return None
-    _remove_unused_copies(root, digest)
+    return folder
+
+
+def code_home():
+    """`_place_copy`, with the copies that no live process uses removed. The
+    caller holds the start lock."""
+    folder = _place_copy()
+    if folder is not None:
+        _remove_unused_copies(folder.parent, folder.name)
     return folder
 
 
@@ -370,13 +381,24 @@ def _list_project(vault):
         log(f"{vault}: the project is not listed: {error}")
 
 
+def _read_record_file():
+    """The object the machine record holds, or None. A read that meets the file
+    being replaced is made again."""
+    import reviewserve
+
+    try:
+        path = find_compass_home() / RECORD_NAME
+        record = json.loads(reviewserve.retry_while_open(lambda: path.read_text(encoding="utf-8-sig")))
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
 def _read_record():
     """`{pid, port, secret, protocol, stamp, handing_over}` of the machine
     record, or None when its first three are not whole. The other three are as
     the record holds them."""
-    import reviewlib
-
-    record = reviewlib.read_json(find_compass_home() / RECORD_NAME)
+    record = _read_record_file()
     if record is None:
         return None
     pid, port, secret = record.get("pid"), record.get("port"), record.get("secret")
@@ -499,7 +521,13 @@ def _has_ended(pid, was_service):
     """Whether the process `pid` is gone, or, for one that ran the service
     binary (`was_service`), no longer runs it, as a process that has ended and
     waits for its parent to take its exit code."""
-    return not proctree.is_running(pid) or (was_service and not _is_service_process(pid))
+    if not proctree.is_running(pid):
+        return True
+    if not was_service or _is_service_process(pid):
+        return False
+    # One look that cannot tell the image is not taken for the end.
+    time.sleep(SECOND_LOOK_SECONDS)
+    return not proctree.is_running(pid) or not _is_service_process(pid)
 
 
 def wait_for_end(pid, was_service, seconds):
@@ -551,7 +579,7 @@ def _check_copy():
     the code home and run with `--version`."""
     import reviewserve
 
-    folder = code_home()
+    folder = _place_copy()
     if folder is None:
         return find_binary()[1] or "the review service binary cannot be copied into the Compass home"
     binary = os.path.abspath(folder / Path(find_build_file(find_target()[0])).name)
@@ -565,26 +593,59 @@ def _check_copy():
     return None if done.returncode == 0 else f"{binary} --version ended with exit code {done.returncode}"
 
 
-def find_successor(vault, info):
-    """The `serve.json` of the project of `vault` once it names a live process
-    other than that of `info`, the machine's service that ended: the one that
-    took over serves the project again. None when no service took over, or it
-    does not within `HANDOVER_SECONDS`."""
+def stop_listed(vault):
+    """`--serve --stop` of a project that no service answers for and the machine
+    record hands on: a service that runs is given the project and told to stop
+    it, and with none running it is taken off the list. None when there was
+    nothing to stop, else the exit status."""
     import reviewserve
 
-    # A replacement holds the lock from the handover to the start.
-    with contextlib.suppress(OSError), reviewserve.hold_file_lock(find_compass_home() / LOCK_NAME, LOCK_SECONDS):
-        pass
-    deadline = time.monotonic() + HANDOVER_SECONDS
-    while True:
-        found = reviewserve.read_info(vault)
-        if found is not None and found["pid"] != info["pid"] and proctree.is_running(found["pid"]):
-            return found
-        record = _read_record()
-        if (record is None or record["pid"] == info["pid"] or not proctree.is_running(record["pid"])
-                or time.monotonic() > deadline):
-            return None
-        time.sleep(0.05)
+    folder = str(Path(vault).resolve())
+
+    def is_other(entry):
+        return not (isinstance(entry, list) and entry and os.path.normcase(str(entry[0])) == os.path.normcase(folder))
+
+    if _read_record_file() is None:
+        return None
+    try:
+        # A replacement holds the lock from the handover to the start.
+        with reviewserve.hold_file_lock(find_compass_home() / LOCK_NAME, LOCK_SECONDS):
+            held = _read_record_file()
+            listed = held.get("handover") if held else None
+            if not isinstance(listed, list) or all(map(is_other, listed)):
+                return None
+            record, challenge = _ask_recorded_service()
+            if challenge is None:
+                held["handover"] = [entry for entry in listed if is_other(entry)]
+                _write_record(held)
+                return None
+    except (_NoService, OSError, RuntimeError) as why:
+        sys.stderr.write(f"compass review: {why}\n")
+        return 1
+    answer = challenge and reviewserve.post_call(record, "attach", {"vault": folder}, challenge, ATTACH_SECONDS)
+    # 409: another service has the project, the one its `serve.json` names.
+    if answer and answer[0] in (200, 409):
+        info = reviewserve.read_info(vault)
+        outcome = None if info is None else reviewserve.stop_service_of(info)
+        if outcome is not None:
+            return outcome
+    sys.stderr.write("compass review: the project still waits for the review service, which may serve it again\n")
+    return 1
+
+
+def _write_record(held):
+    """Replace the machine record, which holds the machine secret, with `held`,
+    readable by its owner alone."""
+    import reviewserve
+
+    target = find_compass_home() / RECORD_NAME
+    draft = target.with_name(f"{target.name}.{os.getpid()}.{os.urandom(4).hex()}.tmp")
+    try:
+        with os.fdopen(os.open(draft, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as file:
+            json.dump(held, file, indent=2)
+        reviewserve.retry_while_open(lambda: os.replace(draft, target))
+    finally:
+        draft.unlink(missing_ok=True)
 
 
 def restart():
@@ -592,11 +653,12 @@ def restart():
     one when none runs: None, or why it cannot be done."""
     import reviewserve
 
+    # The binary is tried before the lock, which other sends wait for.
+    why = _check_copy()
     try:
         with reviewserve.hold_file_lock(find_compass_home() / LOCK_NAME, LOCK_SECONDS):
             service, challenge = _ask_recorded_service()
             if challenge is not None:
-                why = _check_copy()
                 if why:
                     raise _NoBuild(why)
                 if not challenge or not _end_service(service, challenge):
@@ -639,7 +701,17 @@ def _note_failure(why, build, replacing=False):
 
     with contextlib.suppress(OSError):
         reviewserve.write_ports(find_compass_home() / FAILURE_NAME,
-                                {"id": os.urandom(8).hex(), "why": str(why), "build": build, "replacing": replacing})
+                                {"id": os.urandom(8).hex(), "why": str(why), "build": build, "replacing": replacing,
+                                 "at": time.time()})
+
+
+def _is_held_back(failed, build):
+    """Whether the failure note `failed` keeps `build` from being tried in place
+    of a service that runs."""
+    if failed is None or failed.get("build") != build:
+        return False
+    at = failed.get("at")
+    return isinstance(at, (int, float)) and 0 <= time.time() - at < HOLD_BACK_SECONDS
 
 
 def _name_build(digest):
@@ -657,6 +729,11 @@ def _reach_service():
 
     seen = _read_failure()
     build = _name_build(_read_build()[2])
+    # The binary that would take over is tried before the lock, which other sends
+    # wait for.
+    checked, record = None, _read_record()
+    if record and not _is_held_back(seen, build) and _is_later(_read_copy_order(), _read_order(record)):
+        checked = (_check_copy(),)
     with reviewserve.hold_file_lock(find_compass_home() / LOCK_NAME, LOCK_SECONDS):
         failed = _read_failure()
         if (failed is not None and failed != seen and not failed.get("replacing")
@@ -664,9 +741,9 @@ def _reach_service():
             raise _NoService(f"the start this send waited for failed: {failed.get('why')}")
         try:
             service, challenge = _ask_recorded_service()
-            held_back = failed is not None and failed.get("build") == build
-            if challenge and not held_back and _is_later(_read_copy_order(), _read_order(service)):
-                why = _check_copy()
+            if (challenge and not _is_held_back(failed, build)
+                    and _is_later(_read_copy_order(), _read_order(service))):
+                why = checked[0] if checked else _check_copy()
                 if why:
                     log(f"the review service, process {service['pid']}, stays: {why}")
                     _note_failure(why, build, replacing=True)
@@ -852,8 +929,11 @@ def _start_service():
             _stop(child, record_file)
             raise
         if found is not None:
-            with contextlib.suppress(OSError):
-                (find_compass_home() / FAILURE_NAME).unlink(missing_ok=True)
+            note = _read_failure()
+            # The copy's folder is named as the build is.
+            if note is not None and note.get("build") == folder.name:
+                with contextlib.suppress(OSError):
+                    (find_compass_home() / FAILURE_NAME).unlink(missing_ok=True)
             return found
         _stop(child, record_file)
         if not _is_taken(port):

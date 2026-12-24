@@ -318,7 +318,7 @@ fn passes_a_link(path: &Path) -> bool {
 /// or moved, by the rules of `is_known_gone` in `reviewserve.py`: the vault is
 /// absent while the folder that held the project is there. Only a path named as
 /// one on a fixed disk of this machine is tested; a link on it may lead away.
-fn is_known_gone(vault: &str) -> bool {
+pub fn is_known_gone(vault: &str) -> bool {
     let path = PathBuf::from(to_os(vault));
     fault::inject::at_look(&path);
     is_local(&path)
