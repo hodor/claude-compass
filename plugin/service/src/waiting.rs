@@ -368,7 +368,7 @@ pub fn split_extension(name: &str) -> (&str, &str) {
 
 /// The parsed object at `path`, or None when absent or not a whole JSON object.
 /// An error for a file that is there and cannot be read now.
-pub fn read_object(path: &Path) -> io::Result<Option<Value>> {
+fn read_object(path: &Path) -> io::Result<Option<Value>> {
     fault::tick();
     fault::inject::at_read(path);
     let bytes = match fs::read(path) {
@@ -385,6 +385,8 @@ struct Cache {
     requests: HashMap<String, (Meta, Arc<Request>)>,
     objects: HashMap<String, (Meta, Arc<Value>)>,
     pages: HashMap<PathBuf, (Meta, Arc<Vec<String>>)>,
+    /// The last record of a turn read of each session.
+    turns: HashMap<String, Arc<Value>>,
     /// Whether a request was replaced since `pages` was held against them.
     is_replaced: bool,
 }
@@ -918,6 +920,22 @@ impl<'a> Reader<'a> {
         let value = Arc::new(value?);
         self.cache.objects.insert(fold.into_owned(), (meta, Arc::clone(&value)));
         Some(value)
+    }
+
+    /// The record of the last turn of `session` in the file at `path`, None for one
+    /// that is not there or is not whole. One that is kept from being read counts
+    /// as it was read before.
+    pub fn turn_record(&mut self, session: &str, path: &Path) -> Option<Arc<Value>> {
+        let Ok(record) = read_object(path) else {
+            self.is_whole = false;
+            return self.cache.turns.get(session).cloned();
+        };
+        let record = record.map(Arc::new);
+        match &record {
+            Some(record) => self.cache.turns.insert(session.to_string(), Arc::clone(record)),
+            None => self.cache.turns.remove(session),
+        };
+        record
     }
 
     /// Drops what was read from the files that are gone, and from the pages that no

@@ -17,8 +17,8 @@ use crate::pyvalue::{self, Form, Members, Value, dumps, to_os, write_string};
 use crate::review::Next;
 use crate::session::{is_true, mark};
 use crate::waiting::{
-    Meta, Project, Reader, Request, Verdict, beside, format_list, join_words, read_object, read_title, stamp_of,
-    stem_of, strip, to_position,
+    Meta, Project, Reader, Request, Verdict, beside, format_list, join_words, read_title, stamp_of, stem_of, strip,
+    to_position,
 };
 use crate::{fault, print};
 
@@ -423,7 +423,7 @@ impl Reader<'_> {
             return None;
         }
         let path = self.review.parent()?.join("turns").join(format!("{session}.json"));
-        let body = read_object(&path).inspect_err(|_| self.is_whole = false).ok()??;
+        let body = self.turn_record(session, &path)?;
         let at = read_seconds(body.get("at"))?;
         let state = body.get("state").and_then(Value::as_str);
         let is_dead =
