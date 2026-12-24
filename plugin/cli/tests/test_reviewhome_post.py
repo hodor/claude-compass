@@ -31,7 +31,7 @@ import reviewserve  # noqa: E402
 from tests import servicebin, servicevaults  # noqa: E402
 from tests.test_review_machine_faults import block, fault_build  # noqa: E402,F401  (fixtures)
 from tests.test_review_serve import free_start_port, token_for  # noqa: E402
-from tests.test_review_serve_projects import HeldRequest, proves, wait_until  # noqa: E402
+from tests.test_review_serve_projects import proves, wait_until  # noqa: E402
 from tests.test_reviewhome import (  # noqa: E402
     COMPASS,
     HOUR,
@@ -194,19 +194,22 @@ def test_a_change_that_keeps_time_and_size_shows_while_the_time_is_young(machine
     assert waiting_ids(machine.get_list(), alpha.vault.parent) == set()
 
 
-@pytest.mark.parametrize("what", ["request", "answer of an open review", "answer of a closed review"])
+@pytest.mark.parametrize("what", ["request", "part answer", "answer of a closed review"])
 def test_a_half_written_file_shows_once_it_is_whole(machine, what):
     """Adversarial where: a file met half written is finished in place, which
     leaves the time of its folder as it was, and the rows stay without it."""
     alpha = machine.project("alpha")
     machine.start(alpha)
     now = time.time()
-    rid = alpha.request(1, ["specs/a.md"], sent=now - HOUR, revisable=True)
+    rid = alpha.request(1, ["specs/a.md", "specs/b.md"], sent=now - HOUR, revisable=True)
     path = alpha.review / f"{rid}.request.json"
-    if what != "request":
+    if what == "part answer":
+        for index in range(2):
+            alpha.answer(rid, suffix=f"verdict.{index}", index=index, at=iso(now - HOUR), written=now - HOUR)
+        path = alpha.review / f"{rid}.verdict.1.json"
+    elif what == "answer of a closed review":
         alpha.answer(rid, at=iso(now - HOUR), written=now - HOUR)
         path = alpha.review / f"{rid}.verdict.json"
-    if what == "answer of a closed review":
         alpha.put(f"{rid}.closed")
     whole = path.read_bytes()
     path.write_bytes(whole[:len(whole) // 2])
@@ -306,8 +309,8 @@ def test_a_project_that_answers_again_shows_its_reviews(machine, block):
 @WINDOWS_ONLY
 def test_a_request_is_not_answered_from_a_look_that_began_before_it(machine, block):
     """Adversarial where: a project of slow reads, each within its limit, is
-    still being read for a client that has left when its list is asked for, and
-    the review sent since that reading began is left out."""
+    still being read for a page when its list is asked for, and the review sent
+    since that reading began is left out."""
     alpha, beta = machine.project("alpha"), machine.project("beta")
     machine.start(alpha)
     names = [beta.name(5), beta.name(7)]
@@ -319,9 +322,9 @@ def test_a_request_is_not_answered_from_a_look_that_began_before_it(machine, blo
         # The end of the oplock's wait says that the service opens the file.
         return wait_until(lambda: held.overlapped.internal != pending, 4)
 
-    left = HeldRequest(machine.port, f"/home/{machine.token}/list")
+    # The page's round ends after 1 s, and the reading it began goes on.
+    machine.open_stream()
     assert is_opened(slow[0])
-    left.leave()
     added = beta.request(6, ["specs/y.md"])
     time.sleep(0.7)
     slow[0].release()
@@ -365,7 +368,7 @@ def test_a_panic_in_one_project_leaves_the_others_listed(machine, fault_build):
 
 @WINDOWS_ONLY
 def test_a_held_project_list_stalls_no_project(machine):
-    """Adversarial where: the loop that serves every project waits for
+    """Adversarial where: the loop that serves every project waits for a changed
     `projects.json`, so while another program holds it no page, save or ping of
     any project is answered."""
     alpha = machine.project("alpha")
@@ -376,6 +379,8 @@ def test_a_held_project_list_stalls_no_project(machine):
     info = reviewserve.read_info(alpha.vault)
     worst, slow = 0.0, 0.0
     began = time.monotonic()
+    # A list that was just written is read at the next look.
+    os.utime(machine.home / "projects.json")
     with held_alone(machine.home / "projects.json"):
         while time.monotonic() - began < 7:
             asked = time.monotonic()
@@ -520,7 +525,7 @@ def test_the_process_stays_for_a_page_and_ends_after_it(machine):
     alpha = machine.project("alpha")
     alpha.request(1, ["specs/a.md"])
     start(machine, alpha, "--watch-release-seconds", "2", "--idle-release-seconds", "5")
-    port, token, pid = machine.port, machine.token, machine.pid
+    port, pid = machine.port, machine.pid
     page = machine.open_stream()
     assert page.wait_for(lambda got: len(got["projects"]) == 1, 3)
     stop_project(alpha)
@@ -544,37 +549,29 @@ def test_a_list_asked_while_the_service_stops_is_answered_or_closed(machine):
     is answered with an empty list as if nothing waited."""
     alpha, beta = machine.project("alpha"), machine.project("beta")
     rid = beta.request(1, ["specs/a.md"])
-    got, wrong = [], []
-
-    def keep_asking(port, token, pid, pause):
-        while reviewpost.is_alive(pid):
-            asked = time.monotonic()
-            try:
-                status, _, body = ask(port, f"/home/{token}/list")
-            except (OSError, http.client.HTTPException) as error:
-                got.append(type(error).__name__)
-            else:
-                got.append(status)
-                if status == 200 and waiting_ids(json.loads(body), beta.vault.parent) != {rid}:
-                    wrong.append(body)
-            if time.monotonic() - asked > 5:
-                wrong.append(f"waited {time.monotonic() - asked:.1f} s")
-            time.sleep(pause)
-
-    # The process ends 1 s after the last request, so these pauses meet its end.
-    for pause in (0.98, 1.0, 1.005, 1.01, 1.02):
+    refused = 0
+    for step in range(8):
         start(machine, alpha, "--watch-release-seconds", "1", "--idle-release-seconds", "1")
-        threads = [threading.Thread(target=keep_asking, args=(machine.port, machine.token, machine.pid, pause),
-                                    daemon=True) for _ in range(6)]
+        port, path, pid = machine.port, f"/home/{machine.token}/list", machine.pid
         page = machine.open_stream()
         stop_project(alpha)
-        for thread in threads:
-            thread.start()
+        assert ask(port, path)[0] == 200
         page.held.leave()
-        for thread in threads:
-            thread.join(12)
-    print({kind: got.count(kind) for kind in set(got)})
-    assert not wrong, wrong[:3]
+        began = time.monotonic()
+        while reviewpost.is_alive(pid) and time.monotonic() - began < 25:
+            # The process ends 1 s after the last answer, so these pauses meet its end.
+            time.sleep(0.985 + step * 0.005)
+            asked = time.monotonic()
+            try:
+                status, _, body = ask(port, path)
+            except (OSError, http.client.HTTPException):
+                refused += 1
+            else:
+                assert status in (200, 503)
+                assert status == 503 or waiting_ids(json.loads(body), beta.vault.parent) == {rid}
+            assert time.monotonic() - asked < 5
+        assert not reviewpost.is_alive(pid)
+    assert refused, "no request met the end of the process"
 
 
 # -- the command line ---------------------------------------------------------
