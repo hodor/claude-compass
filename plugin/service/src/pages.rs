@@ -53,9 +53,8 @@ const RAW_ELEMENTS: [&str; 4] = ["<script", "<style", "<textarea", "<title"];
 /// The files that a page's script or style reads across origins, as the origin
 /// of a page is its own.
 const CROSS_ORIGIN_READS: [&str; 2] = [".json", ".woff2"];
-/// The record beside the review folder that holds the secret of the Python
-/// service.
-const SECRET_NAME: &str = "serve-python.json";
+/// The records that hold a secret of a review service.
+const SECRET_NAMES: [&str; 3] = ["serve.json", "serve-python.json", "review-service.json"];
 
 fn not_placed() -> Answer {
     Answer::refusal_with(404, "the review's documents cannot be placed")
@@ -560,16 +559,14 @@ fn read_range(line: &str, size: u64) -> Span {
     }
 }
 
-/// Whether `target` is in the review folder `review` or is the record
-/// `SECRET_NAME` beside it. Letter case is ignored, as some disks do.
+/// Whether `target` is in the review folder `review` or has one of the
+/// `SECRET_NAMES`, wherever it lies. Letter case is ignored, as some disks do.
 fn holds_a_secret(target: &Path, review: &Path) -> bool {
     let read_parts = |path: &Path| -> Vec<String> {
         path.components().map(|part| part.as_os_str().to_string_lossy().to_lowercase()).collect()
     };
     let (target, review) = (read_parts(target), read_parts(review));
-    let beside = target.split_last().zip(review.split_last());
-    target.starts_with(&review)
-        || beside.is_some_and(|((name, folder), (_, held))| name == SECRET_NAME && folder == held)
+    target.starts_with(&review) || target.last().is_some_and(|name| SECRET_NAMES.contains(&name.as_str()))
 }
 
 /// The file that `path`, the end of an address, names inside `folder`. None for

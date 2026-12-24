@@ -3,13 +3,11 @@
 
 use std::cmp;
 use std::collections::{HashSet, VecDeque};
-use std::ffi::{OsStr, OsString};
-use std::path::Path;
+use std::ffi::OsString;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::{fs, io, mem};
+use std::{io, mem};
 
-use crate::fault;
 use crate::order;
 use crate::print;
 use crate::pyvalue::{Value, loads, write_string};
@@ -23,11 +21,6 @@ use crate::waiting::{
 pub const SHOWN: usize = 20;
 /// The changes kept for a page that asks what changed since it was drawn.
 const HISTORY: usize = 4096;
-/// The fewest pages of one folder that are looked at by listing the folder.
-const PAGES_LISTED: usize = 8;
-/// The most entries of a folder listed for each of its pages.
-const ENTRIES_PER_PAGE: usize = 16;
-
 /// The highest version a list of this process had. A new list starts above it,
 /// so no version of a list that was dropped is ever a current one.
 static LAST_VERSION: AtomicU64 = AtomicU64::new(0);
@@ -136,20 +129,9 @@ impl WaitingList {
     /// Marks the reviews whose time has passed at `now`, or with a page that
     /// differs, and says whether there are any.
     fn mark_stale(&mut self, now: f64) -> bool {
-        let pages: Vec<_> = self.held.iter().flat_map(|held| held.pages.iter().map(|page| (held.key, page))).collect();
-        let mut stale: Vec<u64> = Vec::new();
-        for pages in pages.chunk_by(|(_, (a, _)), (_, (b, _))| a.parent() == b.parent()) {
-            let names = pages.iter().filter_map(|(_, (path, _))| path.file_name()).collect();
-            let listed = pages[0].1.0.parent().map(|folder| list_pages(folder, names)).unwrap_or_default();
-            for (key, (path, meta)) in pages {
-                let at = path.file_name().and_then(|name| listed.binary_search_by(|(held, _)| (*held).cmp(name)).ok());
-                if at.and_then(|at| listed[at].1).or_else(|| Meta::look(path)) != *meta {
-                    stale.push(*key);
-                }
-            }
-        }
         for held in &mut self.held {
-            held.is_due |= held.ends.is_some_and(|end| end <= now) || stale.contains(&held.key);
+            held.is_due |= held.ends.is_some_and(|end| end <= now)
+                || held.pages.iter().any(|(path, meta)| Meta::look(path) != *meta);
         }
         self.held.iter().any(|held| held.is_due)
     }
@@ -320,30 +302,6 @@ impl WaitingList {
             format_list(&left, |out, id| write_string(out, id)),
         ))
     }
-}
-
-/// The size and time of each of the files `names` of `folder` that the listing
-/// of the folder gives, in the order of the names. A file looked at alone is
-/// opened for it, and one that is listed is not. None for a link and for one that
-/// the listing does not hold by that name.
-fn list_pages<'n>(folder: &Path, names: Vec<&'n OsStr>) -> Vec<(&'n OsStr, Option<Meta>)> {
-    if !cfg!(windows) || names.len() < PAGES_LISTED {
-        return Vec::new();
-    }
-    let most = names.len() * ENTRIES_PER_PAGE;
-    let mut found: Vec<(&OsStr, Option<Meta>)> = names.into_iter().map(|name| (name, None)).collect();
-    order::sort_by(&mut found, |a, b| a.0.cmp(b.0));
-    found.dedup_by(|a, b| a.0 == b.0);
-    fault::tick();
-    for entry in fs::read_dir(folder).into_iter().flatten().take(most).filter_map(Result::ok) {
-        fault::tick();
-        if let Ok(at) = found.binary_search_by(|(name, _)| (*name).cmp(&entry.file_name()))
-            && entry.file_type().is_ok_and(|kind| kind.is_file())
-        {
-            found[at].1 = entry.metadata().ok().map(|metadata| Meta::of(&metadata));
-        }
-    }
-    found
 }
 
 /// Whether an address can hold the review id `id`; a bar links to no other.
@@ -547,6 +505,8 @@ mod tests {
     fn a_request_that_could_not_be_read_is_read_at_the_next_look() {
         use std::os::windows::fs::OpenOptionsExt;
 
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+
         let vault = make_vault("kept-held");
         let name = format!("{ID}.request.json");
         let path = vault.join("tmp/review").join(&name);
@@ -559,6 +519,11 @@ mod tests {
         list.catch_up(&mut project, true);
         put("Seeds, all of them");
         let held = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        // The time of a folder that changed long ago, which asks for no other look.
+        let mut open = fs::OpenOptions::new();
+        let folder = open.write(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(project.review_folder()).unwrap();
+        folder.set_modified(SystemTime::now() - Duration::from_secs(60)).unwrap();
+        drop(folder);
         list.take_changes(&mut project, [name.as_str()].into_iter());
         assert_eq!(list.list(None, 0)[0].title, "Seeds");
         drop(held);

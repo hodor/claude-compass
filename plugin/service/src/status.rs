@@ -17,8 +17,8 @@ use crate::pyvalue::{self, Form, Members, Value, dumps, to_os, write_string};
 use crate::review::Next;
 use crate::session::{is_true, mark};
 use crate::waiting::{
-    Meta, Project, Reader, Request, Verdict, beside, format_list, join_words, read_object, read_title, stamp_of,
-    stem_of, strip, to_position,
+    Meta, Project, Reader, Request, Verdict, beside, format_list, join_words, read_title, stamp_of, stem_of, strip,
+    to_position,
 };
 use crate::{fault, print};
 
@@ -429,10 +429,8 @@ impl Reader<'_> {
         if !is_plain || !(1..=100).contains(&session.len()) {
             return None;
         }
-        let name = format!("{session}.json");
-        let path = self.review.parent()?.join("turns").join(&name);
-        let body = self.read_settled(&name, false, &|| read_object(&path));
-        let body = body.inspect_err(|_| self.is_whole = false).ok()??;
+        let path = self.review.parent()?.join("turns").join(format!("{session}.json"));
+        let body = self.turn_record(session, &path)?;
         let at = read_seconds(body.get("at"))?;
         let state = body.get("state").and_then(Value::as_str);
         let is_dead =

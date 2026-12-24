@@ -102,6 +102,8 @@ PLACES = {
     "a comment that never ends": "<html><head>{base}</head><body>a{tail}</body><!-- </body>",
     "a script that never ends": "<html><head>{base}</head><body>a{tail}</body><SCRIPT></body></scripts>",
     "a script with an end tag in capitals": "<html><head>{base}</head><script>1</SCRIPT ><body>{tail}</body>",
+    "a tag that only starts like a script": "<html><scripty><head>{base}</head><body>a{tail}</body></html>",
+    "a tag that only starts like a title": "<html><titles><head>{base}</head><body>a{tail}</body></html>",
     "a base of its own": "<html><head><base href=\"https://example.invalid/\"></head><body>{tail}</body></html>",
     "a base of its own on two lines": "<html><head><BASE target=\"_top\"\n HREF = x></head><body>{tail}</body></html>",
     "a base with no address": "<html><head>{base}<base target=\"_top\" data-href=\"x\"></head><body>{tail}</body>",
@@ -446,6 +448,24 @@ def test_a_page_marks_its_review_as_seen_once_and_writes_nothing_else(open_side,
     assert read_state(seen[1]) is None
 
 
+def test_a_later_request_in_other_letter_case_replaces_the_review(open_side, reviews):  # noqa: F811
+    """Adversarial where: a later request is looked for by the exact end of its
+    name, so on a disk that ignores case the page of a replaced review still takes
+    answers."""
+    rid = write_review(reviews)
+    reviews.answer(rid)
+    later = reviews.request(2, [reviews.page("p1.html", text=PLAIN)], revisable=True)
+    (reviews.review / f"{later}.request.json").rename(reviews.review / f"{later}.REQUEST.JSON")
+
+    def case(side):
+        return side.ask("GET", side.page(rid, 0)), f"{rid}.seen" in side.review_files()
+
+    answer, is_marked = compare(open_side(reviews.vault.parent), case)
+    assert answer.status == 200
+    if sys.platform == "win32":
+        assert read_state(answer).get("finished") is True and not is_marked
+
+
 # -- the files beside the page ------------------------------------------------
 
 def write_files(side):
@@ -590,7 +610,7 @@ def test_no_address_reaches_a_file_that_is_not_the_pages(open_side, reviews):  #
         "beside.png%00.png", "%00", "beside.png::$DATA", "beside.png%3A%3A%24DATA", "beside.png/", "", "%FF.png",
         "%20beside.png", "NUL.png", "a.txt", "a.html", "a.jpeg", "plain", ".env", ".png",
         "a.png.bak", "dir.png", "sub", "missing.png", "p1.html", "x" * 300 + ".png", "linked/secret.png",
-        "%6C%69nked/secret.png"]
+        "%6C%69nked/secret.png", "sub%2Fdeep%2Fin.png", "sub%5Cdeep%5Cin.png"]
 
     def case(side):
         write_files(side)
@@ -651,6 +671,66 @@ def test_a_page_above_the_review_folder_reads_nothing_of_it(open_side, reviews):
     assert not [name for name, answer in seen.items() if side.secret.encode() in answer.body]
 
 
+def test_a_page_reads_no_secret_beside_a_review_folder_that_is_a_link(open_side, reviews):  # noqa: F811
+    """Adversarial where: the record of the Python service is looked for beside the
+    folder that the link of the review folder leads to, while the service writes it
+    beside the link, so a page at the root of the vault reads the secret."""
+    (reviews.vault / "root.html").write_text(PLAIN, encoding="utf-8")
+    rid = reviews.request(1, ["root.html"], revisable=True)
+
+    def case(side):
+        review, kept = reviewlib.review_dir(side.vault), side.folder / "kept"
+        assert wait_until(lambda: try_rename(review, kept), 5), "the review folder cannot be moved"
+        link_folder(kept, review)
+        try:
+            side.put(".compass/tmp/draft.json", "{}")
+            side.put(".compass/tmp/serve-python.json", json.dumps({"secret": side.secret}))
+            return {name: side.ask("GET", side.page(rid, 0, "/files/tmp/" + name))
+                    for name in ("draft.json", "review/serve.json", "serve-python.json")}
+        finally:
+            unlink_folder(review)
+            kept.rename(review)
+
+    side = open_side(reviews.vault.parent)
+    seen = compare(side, case)
+    assert not [name for name, answer in seen.items() if side.secret.encode() in answer.body]
+    assert {name: answer.status for name, answer in seen.items()} == {
+        "draft.json": 200, "review/serve.json": 404, "serve-python.json": 404}
+
+
+def test_a_page_in_the_compass_home_does_not_read_the_secret_of_the_machine(  # noqa: F811
+        open_side, reviews, request, tmp_path, monkeypatch):
+    """Adversarial where: the vault of a project is the Compass home, as for one in
+    the user's own folder, and a page at its root reads `review-service.json`, whose
+    secret opens the page of every project."""
+    rid = Reviews.name(1)
+    if request.node.callspec.params["open_side"] == "rust":
+        home = request.getfixturevalue("rust_service").world.home
+    else:
+        home = tmp_path / "home"
+        home.mkdir()
+        (home / "review-service.json").write_text(json.dumps({"secret": "s" * 43}), encoding="utf-8")
+    page = home / "vision.html"
+    reviews.request(1, [page.as_posix()], revisable=True)
+    monkeypatch.setenv("COMPASS_HOME", str(home))
+    side = open_side(reviews.vault.parent)
+    page.write_text(PLAIN, encoding="utf-8")
+    (home / "beside.json").write_text("{}", encoding="utf-8")
+    secret = json.loads((home / "review-service.json").read_bytes())["secret"]
+    seen = {name: side.ask("GET", side.page(rid, 0, "/files/" + name))
+            for name in ("beside.json", "review-service.json")}
+    assert not [name for name, answer in seen.items() if secret.encode() in answer.body]
+    assert {name: answer.status for name, answer in seen.items()} == {"beside.json": 200, "review-service.json": 404}
+
+
+def try_rename(path, target):
+    try:
+        path.rename(target)
+    except PermissionError:
+        return False
+    return True
+
+
 def test_the_files_route_asks_for_a_page_of_the_review(open_side, reviews):  # noqa: F811
     """Adversarial where: a position is not looked at because the file is found by
     its folder, a review that is over loses its pictures, or a link to a place in the
@@ -695,6 +775,61 @@ def test_the_files_route_asks_for_a_page_of_the_review(open_side, reviews):  # n
     seen = compare(side, case)
     assert {name: answer.status for name, answer in seen.items()} == {name: row[4] for name, row in rows.items()}
     assert seen["a link to a place in the page"].headers["location"] == side.page(rid, 1)
+
+
+def test_the_files_of_a_page_are_those_of_the_folder_it_lies_in(open_side, reviews):  # noqa: F811
+    """Adversarial where: the folder of a page that is a link is taken to be the
+    link's, a page whose file is gone loses its pictures, or a page is placed by
+    the letters of its request and not by those of the disk."""
+    vault = reviews.vault
+    for folder in ("specs", "away"):
+        (vault / folder / "deep").mkdir(parents=True)
+        (vault / folder / "p.html").write_text(PLAIN, encoding="utf-8")
+    try:
+        os.symlink(os.path.join("..", "away", "p.html"), vault / "specs" / "link.html")
+    except OSError:
+        pytest.skip("this account makes no links to files")
+    rows = {"specs/p.html": "specs", "specs/link.html": "away", "specs/gone.html": "specs", "none/gone.html": None,
+            "specs/deep/../p.html": "specs", "specs/./p.html": "specs", "none/../away/p.html": "away"}
+    if sys.platform == "win32":
+        rows.update({"SPECS/P.HTML": "specs", "specs/LINK.html": "away", "specs./p.html": "specs"})
+    ids = {file: reviews.request(number, [file], revisable=True) for number, file in enumerate(rows, 1)}
+
+    def case(side):
+        for folder in ("specs", "away"):
+            side.put(f".compass/{folder}/where.json", folder)
+        return {file: side.ask("GET", side.page(rid, 0, "/files/where.json")) for file, rid in ids.items()}
+
+    seen = compare(open_side(vault.parent), case)
+    if sys.platform != "win32":
+        seen.pop("none/../away/p.html")  # the system leaves a folder that is not there in its own way
+        rows.pop("none/../away/p.html")
+    assert {file: answer.body.decode() if answer.status == 200 else None for file, answer in seen.items()} == rows
+
+
+def test_a_review_that_ends_while_its_notes_are_awaited_is_shown_as_over(open_side, reviews):  # noqa: F811
+    """Adversarial where: the wait for a notes file that is half written ends with
+    the folder as it was before, and the page of a review closed meanwhile takes
+    answers nobody reads."""
+    rid = write_review(reviews)
+    side = open_side(reviews.vault.parent)
+    folder = reviewlib.review_dir(side.vault)
+    notes = folder / f"{rid}.notes.0.json"
+    notes.write_text('{"notes": [', encoding="utf-8")
+
+    def finish():
+        (folder / f"{rid}.closed").write_text("", encoding="utf-8")
+        notes.write_text('{"notes": []}', encoding="utf-8")
+
+    writer = threading.Timer(0.4, finish)
+    writer.start()
+    try:
+        answer = side.ask("GET", side.page(rid, 0))
+    finally:
+        writer.join()
+    assert answer.status == 200
+    assert read_state(answer).get("finished") is True
+    assert not (folder / f"{rid}.seen").exists()
 
 
 # -- large files --------------------------------------------------------------

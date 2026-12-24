@@ -393,9 +393,12 @@ pub fn holds_notes(body: &Value) -> bool {
 
 #[derive(Default)]
 struct Cache {
+    /// By the folded names of their files, as `objects`.
     requests: HashMap<String, (Meta, Arc<Request>)>,
     objects: HashMap<String, (Meta, Arc<Value>)>,
     pages: HashMap<PathBuf, (Meta, Arc<Vec<String>>)>,
+    /// The last record of a turn read of each session.
+    turns: HashMap<String, Arc<Value>>,
     /// Whether a request was replaced since `pages` was held against them.
     is_replaced: bool,
 }
@@ -620,6 +623,7 @@ impl Project {
     /// time and size stay the same.
     pub fn forget<'n>(&mut self, names: impl Iterator<Item = &'n str>) {
         for name in names {
+            let name = &*fold(name);
             if let Some((meta, _)) = self.cache.objects.get_mut(name) {
                 meta.size = u64::MAX;
             }
@@ -960,17 +964,18 @@ impl<'a> Reader<'a> {
     /// it is the request as it was read before.
     pub fn request(&mut self, name: &str) -> Option<Arc<Request>> {
         let meta = self.listing.get(name)?;
-        let held = self.cache.requests.get(name);
+        let fold = fold(name);
+        let held = self.cache.requests.get(&*fold);
         if let Some((_, request)) = held.filter(|(held, _)| *held == meta) {
             return Some(Arc::clone(request));
         }
         let path = self.review.join(to_os(name));
         let Ok(body) = self.read_settled(name, false, &|| read_object(&path)) else {
             self.is_whole = false;
-            return self.cache.requests.get(name).map(|(_, request)| Arc::clone(request));
+            return self.cache.requests.get(&*fold).map(|(_, request)| Arc::clone(request));
         };
         let request = Arc::new(Request::parse(body?));
-        let former = self.cache.requests.insert(name.to_string(), (meta, Arc::clone(&request)));
+        let former = self.cache.requests.insert(fold.into_owned(), (meta, Arc::clone(&request)));
         self.cache.is_replaced |= former.is_some();
         Some(request)
     }
@@ -985,8 +990,9 @@ impl<'a> Reader<'a> {
                 opened.push((path, Some(meta)));
             }
         }
-        let is_notes = self.is_deciding && is_notes_file(name);
-        let held = self.cache.objects.get(name);
+        let fold = fold(name);
+        let is_notes = self.is_deciding && is_notes_file(&fold);
+        let held = self.cache.objects.get(&*fold);
         if let Some((_, value)) = held.filter(|(held, value)| *held == meta && (!is_notes || holds_notes(value))) {
             return Some(Arc::clone(value));
         }
@@ -994,11 +1000,28 @@ impl<'a> Reader<'a> {
         let read = || read_object(&path).map(|body| body.filter(|body| !is_notes || holds_notes(body)));
         let Ok(value) = self.read_settled(name, is_notes, &read) else {
             (self.is_whole, self.is_read) = (false, false);
-            return self.cache.objects.get(name).map(|(_, value)| Arc::clone(value));
+            return self.cache.objects.get(&*fold).map(|(_, value)| Arc::clone(value));
         };
         let value = Arc::new(value?);
-        self.cache.objects.insert(name.to_string(), (meta, Arc::clone(&value)));
+        self.cache.objects.insert(fold.into_owned(), (meta, Arc::clone(&value)));
         Some(value)
+    }
+
+    /// The record of the last turn of `session` in the file at `path`, None for one
+    /// that is not there or is not whole. One that is kept from being read counts
+    /// as it was read before.
+    pub fn turn_record(&mut self, session: &str, path: &Path) -> Option<Arc<Value>> {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let Ok(record) = self.read_settled(&name, false, &|| read_object(path)) else {
+            self.is_whole = false;
+            return self.cache.turns.get(session).cloned();
+        };
+        let record = record.map(Arc::new);
+        match &record {
+            Some(record) => self.cache.turns.insert(session.to_string(), Arc::clone(record)),
+            None => self.cache.turns.remove(session),
+        };
+        record
     }
 
     /// Drops what was read from the files that are gone, and from the pages that no
