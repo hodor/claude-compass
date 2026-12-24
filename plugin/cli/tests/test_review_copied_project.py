@@ -243,16 +243,38 @@ def test_the_stop_of_a_copy_that_waits_for_the_service_leaves_the_one_of_its_sou
     assert (code, called) == (1, ["attach"]) and "still waits for the review service" in said, said
 
 
-def test_a_reply_does_not_use_a_service_while_the_port_record_cannot_be_read(world, monkeypatch):  # noqa: F811
-    """Adversarial where: a record that is being replaced counts as none, and the
-    reply of a copy is written into a review of its source."""
+def test_a_reply_waits_for_a_port_record_that_is_being_replaced(world, monkeypatch):  # noqa: F811
+    """Adversarial where: a record that is refused for a moment counts as none,
+    and the reply of a copy is written into a review of its source."""
     _, vault = make_copy(world, {"port": 20000, "pid": os.getpid(), "secret": SECRET})
     monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(vault.parent))
-    monkeypatch.setenv("COMPASS_HOME", str(world.base / "unreadable"))
-    # A folder is refused as a file that another program holds is.
-    (world.base / "unreadable" / reviewserve.PORTS_NAME).mkdir(parents=True)
+    refused = []
 
-    assert reviewpost.read_service() is None
+    def refuse_once(path, *args, **options):
+        if os.path.basename(path) == reviewserve.PORTS_NAME and not refused:
+            refused.append(path)
+            raise PermissionError(13, "open in another program", path)
+        return open(path, *args, **options)
+
+    monkeypatch.setattr(reviewpost, "open", refuse_once, raising=False)
+
+    assert reviewpost.read_service() is None and refused
+
+
+@pytest.mark.parametrize("held", ["a folder that is gone", "a project with another secret"])
+def test_a_reply_reaches_the_service_of_a_project_that_is_no_copy(world, monkeypatch, held):  # noqa: F811
+    """Adversarial where: a reply judges the service by a rule of its own, and
+    does not use one that every other command uses."""
+    info = {"port": 20000, "pid": os.getpid(), "secret": SECRET}
+    vault, owner = world.project("alpha"), world.base / "before" / ".compass"
+    reviewserve.write_info(vault, info)
+    if held == "a project with another secret":
+        owner = world.project("before").resolve()
+        reviewserve.write_info(owner, {**info, "secret": "d" * 43})
+    record_ports(world, {owner: 20000})
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(vault.parent))
+
+    assert reviewpost.read_service() == (20000, SECRET)
 
 
 @pytest.mark.parametrize("escapes", [True, False], ids=["written by Python", "written by the machine's service"])

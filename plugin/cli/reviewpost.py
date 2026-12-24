@@ -1,7 +1,8 @@
 """`compass review --reply` and `--progress`, handed to the project's running
 review service, which holds the review library loaded, so the command costs an
 interpreter and two round trips on the loopback. The module imports only what
-the interpreter has built in.
+the interpreter has built in, and `reviewserve` where the machine's port record
+gives the service's port to another folder and not to this project's.
 
 `send(args)` returns the command's exit code, or None when no service of the
 project proves it holds the secret: the command then does the work itself.
@@ -113,17 +114,20 @@ def read_service():
         port, pid, secret = int(fields["port"]), int(fields["pid"]), fields["secret"]
     except (OSError, ValueError, KeyError, UnicodeDecodeError):
         return None
-    if not (0 < port < 65536 and secret and is_alive(pid)) or is_kept_for_others(vault, port):
+    if not (0 < port < 65536 and secret and is_alive(pid)):
         return None
+    if is_kept_for_others(vault, port):
+        import reviewserve
+
+        if reviewserve.is_kept_for_another(vault, {"port": port, "pid": pid, "secret": secret}):
+            return None
     return port, secret
 
 
 def is_kept_for_others(vault, port):
-    """Whether the machine's port record may give `port` to other projects and
-    not to `vault`, as for a copied project folder, whose `serve.json` names the
-    service of its source. A record that is there and cannot be read counts, and
-    so does the entry of a project that was moved: the commands then do their
-    work themselves. The record holds one entry on each line."""
+    """Whether the machine's port record names other folders for `port` and not
+    `vault`, or is there and cannot be read: `reviewserve.is_kept_for_another`
+    then says whose the service is. The record holds one entry on each line."""
     home = os.environ.get("COMPASS_HOME", "").strip() or os.path.join(os.path.expanduser("~"), ".compass")
     try:
         with open(os.path.join(home, "review-ports.json"), "rb") as handle:
