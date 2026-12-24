@@ -9,21 +9,11 @@ machine (`bugswitch`) after a person at a terminal types yes.
 """
 
 import os
-import re
 import sys
 
 import bugs
 import bugswitch
 import vaultlib
-
-
-def _version(vault_root):
-    path = vault_root / "meta" / "plugin.yaml"
-    if path.is_file():
-        match = re.search(r"^\s*version:\s*(\S+)", path.read_text(encoding="utf-8"), re.MULTILINE)
-        if match:
-            return match.group(1)
-    return None
 
 
 USAGE = (
@@ -92,7 +82,7 @@ def run(args):
         return 1
 
     vault_root = vaultlib.find_vault_root()
-    fp = bugs.capture(vault_root, command, message, message, _version(vault_root))
+    fp = bugs.capture(vault_root, command, message, message)
     sys.stdout.write(f"captured bug {fp}\n")
     if bugswitch.developer_vault() is None:
         sys.stdout.write(
