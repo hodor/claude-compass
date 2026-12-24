@@ -2289,9 +2289,16 @@ function keepsId(note, held, given, loaded) {
 
 // What the add-on knows of one load of a page: the ids of the notes it was loaded with
 // (`loaded`), the frame's id -> the file's id of each note made in it (`idMap`), the copy
-// of each note last saved (`base`) and its notes as last posted (`posted`).
+// of each note last saved (`base`), its notes as last posted (`posted`) and the half typed
+// texts it was loaded with or posted (`drafts`, the frame's id -> a set of texts).
 function newLoad() {
-  return { loaded: new Set(), idMap: new Map(), base: new Map(), posted: [] };
+  return { loaded: new Set(), idMap: new Map(), base: new Map(), posted: [], drafts: new Map() };
+}
+
+function keepDraft(load, note, text) {
+  if (typeof text !== "string" || text === "") return;
+  if (!load.drafts.has(note)) load.drafts.set(note, new Set());
+  load.drafts.get(note).add(text);
 }
 
 // Notes a frame sends under the file's ids. A note that does not keep its id (two
@@ -3649,6 +3656,8 @@ class CompassReview extends Plugin {
           answers: isPlain(body.answers) ? body.answers : {},
           widgets: heldWidgets(body),
         };
+        for (const [note, text] of Object.entries(saved.drafts)) keepDraft(load, note, text);
+        if (saved.draft_note) keepDraft(load, saved.draft_note, saved.draft);
         seenRound = Number.isInteger(body.tour_seen) ? body.tour_seen : 0;
         rec.lastText = text;
         rec.ownStatus = saved.status;
@@ -4057,6 +4066,8 @@ class CompassReview extends Plugin {
         if (typeof data.note !== "string" || typeof data.text !== "string") return;
         const text = data.text;
         const sent = load.posted;
+        keepDraft(load, data.note, text);
+        const own = load.drafts.get(data.note) || new Set();
         let note;
         let kept;
         this.enqueueNotes(rec, () =>
@@ -4065,6 +4076,8 @@ class CompassReview extends Plugin {
             const drafts = isPlain(body.drafts) ? { ...body.drafts } : {};
             if (typeof body.draft_note === "string" && typeof body.draft === "string" && body.draft !== "" &&
                 !(body.draft_note in drafts)) drafts[body.draft_note] = body.draft;
+            // An emptied draft clears no text that another page wrote.
+            if (text === "" && note in drafts && !own.has(drafts[note])) return false;
             if (text === "") delete drafts[note];
             else drafts[note] = text;
             body.drafts = drafts;

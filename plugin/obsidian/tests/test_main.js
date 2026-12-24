@@ -11677,6 +11677,28 @@ test("page: a page rewritten again while it loads is read after that load, once"
   assert.equal(docs.length, 2, "the load of the newest text is the last");
 });
 
+// Adversarial where: the page says or deletes its half typed words, and newer text that was typed
+// in the same note on another page is cleared with them.
+test("page: an emptied draft clears its own texts and the one the page was loaded with, no other", async () => {
+  const typed = (text) => (body) => ({ ...body, draft: text, draft_note: "n1", drafts: { n1: text }, drafts_by: { n1: "0123456789abcdef" } });
+  const { app, frame } = await pgOpen(pgSeed(typed("LOADED")(pgBody([pgNote("n1")]))));
+  const store = (text) => app.store.set(PG_NOTES, JSON.stringify(typed(text)(pgRead(app)), null, 2));
+  const empty = async () => {
+    await pgFromFrame(frame, { type: "draft", note: "n1", text: "" });
+    const { drafts, draft } = pgRead(app);
+    return [drafts, draft];
+  };
+  assert.deepEqual(await empty(), [{}, ""], "the text it was loaded with");
+  await pgFromFrame(frame, { type: "draft", note: "n1", text: "own" });
+  assert.deepEqual(await empty(), [{}, ""], "its own text");
+  store("from another page");
+  const before = app.store.get(PG_NOTES);
+  assert.deepEqual(await empty(), [{ n1: "from another page" }, "from another page"]);
+  assert.equal(app.store.get(PG_NOTES), before, "the file is left alone");
+  await pgFromFrame(frame, { type: "draft", note: "n1", text: "typed over it" });
+  assert.deepEqual(await empty(), [{}, ""]);
+});
+
 describe("page: a file that changes while a person types on its page", () => {
   const FIELD = { note: { id: "n1", anchor: {}, words: [] }, text: "half typed", start: 2, end: 4 };
   // The page with the focus of the window, its text rewritten by `rewrite(mark)`; `docs` holds each
