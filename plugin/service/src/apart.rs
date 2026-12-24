@@ -26,7 +26,8 @@ pub struct For {
 
 struct Reading {
     serial: u64,
-    port: u16,
+    /// The port of its project, None once that was released.
+    port: Option<u16>,
     /// The connection that waits for it, if one still does.
     token: Option<Token>,
     limit: Duration,
@@ -48,7 +49,7 @@ impl Apart {
         waker: &Arc<Waker>,
     ) -> bool {
         let For { port, token, limit } = whom;
-        let is_stalled = |held: &&Reading| held.port == port && held.time_left().is_zero();
+        let is_stalled = |held: &&Reading| held.port == Some(port) && held.time_left().is_zero();
         if self.0.iter().filter(is_stalled).count() >= STALLED {
             return false;
         }
@@ -65,7 +66,7 @@ impl Apart {
             }),
         );
         match spawned {
-            Ok(_) => self.0.push(Reading { serial, port, token: Some(token), limit, progress }),
+            Ok(_) => self.0.push(Reading { serial, port: Some(port), token: Some(token), limit, progress }),
             Err(error) => fault::report(&format!("apart: {error}")),
         }
         self.0.last().is_some_and(|last| last.serial == serial)
@@ -89,9 +90,15 @@ impl Apart {
         over.filter_map(|reading| reading.token.take()).collect()
     }
 
-    /// Takes the connections that wait for a read of the project on `port`.
-    pub fn take_waiting(&mut self, port: u16) -> Vec<Token> {
-        self.0.iter_mut().filter(|reading| reading.port == port).filter_map(|reading| reading.token.take()).collect()
+    /// Lets go of the reads of the project on `port`, which is released, and
+    /// takes the connections that wait for one.
+    pub fn release(&mut self, port: u16) -> Vec<Token> {
+        let own = self.0.iter_mut().filter(|reading| reading.port == Some(port));
+        own.filter_map(|reading| {
+            reading.port = None;
+            reading.token.take()
+        })
+        .collect()
     }
 }
 

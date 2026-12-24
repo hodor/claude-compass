@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use mio::{Token, Waker};
 
 use crate::assets::Assets;
-use crate::fault::{self, Context, Progress};
+use crate::fault::{self, Context, Progress, READ_LIMIT};
 use crate::http::Request;
 use crate::pypath::{Resolver, normcase, plain};
 use crate::pyvalue::{from_os, to_os};
@@ -962,6 +962,10 @@ pub struct Worker {
     running: Option<Running>,
     /// Whether a read of the job that runs is over its limit.
     pub unreachable: bool,
+    /// The pages refused since the last one that came.
+    pub refused: u32,
+    /// Whether the process is about to end, so that no page waits long.
+    pub is_ending: bool,
 }
 
 impl Worker {
@@ -1058,12 +1062,15 @@ impl Worker {
             return None;
         }
         self.unreachable = false;
+        if self.running.as_ref().is_some_and(|running| running.is_page && running.token.is_some()) {
+            self.refused = 0;
+        }
         self.running.take()
     }
 
     /// How long until a connection is to be told that the folder does not
     /// answer, zero once one is: when the running job's read is over its limit, and
-    /// from then on when a request for a page has waited `PAGE_LIMIT`. None when
+    /// from then on when a request for a page has waited its limit. None when
     /// no job runs or none waits.
     pub fn time_left(&self) -> Option<Duration> {
         let running = self.running.as_ref()?;
@@ -1075,12 +1082,12 @@ impl Worker {
             Job::Route(asked) => Some(asked.since.elapsed()),
             _ => None,
         });
-        own.into_iter().chain(behind).max().map(|waited| PAGE_LIMIT.saturating_sub(waited))
+        own.into_iter().chain(behind).max().map(|waited| self.page_limit().saturating_sub(waited))
     }
 
-    /// How long the running job's read has taken.
-    pub fn read_time(&self) -> Duration {
-        self.running.as_ref().map_or(Duration::ZERO, |running| running.progress.read_time())
+    /// How long a request for a page may wait.
+    fn page_limit(&self) -> Duration {
+        if self.is_ending { READ_LIMIT } else { PAGE_LIMIT }
     }
 
     /// Takes the connections that wait for an answer, whose requests are
@@ -1090,10 +1097,10 @@ impl Worker {
     }
 
     /// Takes those that are to be told that a folder does not answer: every one
-    /// but the requests for a page that have yet to wait `PAGE_LIMIT`.
+    /// but the requests for a page that have yet to wait their limit.
     pub fn take_refused(&mut self) -> Vec<Token> {
-        let is_slow = self.unreachable;
-        self.take_tokens(|is_page, waited| !is_page || (is_slow && waited >= PAGE_LIMIT))
+        let (is_slow, limit) = (self.unreachable, self.page_limit());
+        self.take_tokens(|is_page, waited| !is_page || (is_slow && waited >= limit))
     }
 
     /// Takes the connections that `picks` picks, given whether each waits for a
