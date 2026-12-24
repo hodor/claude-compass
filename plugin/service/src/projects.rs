@@ -8,7 +8,9 @@
 //! these changed, or whose rows changed with time alone, is read again. The time
 //! of each file is asked of the file, since its entry in a folder listing can be
 //! older. Where the checkout and the vaults are is looked up again every `PLACES`,
-//! and at a `thorough` look.
+//! and at a `thorough` look. So is the time of an answer file older than `RECENT`:
+//! Compass makes or replaces such a file, which gives the review folder a new time
+//! at once, and only another program's write into an old one waits for `PLACES`.
 //!
 //! What cannot be read while another process holds it stays as it was read
 //! before, and the next look reads it again.
@@ -41,6 +43,8 @@ const MOST: usize = 10;
 /// How long the places of a project's checkout and vaults are taken as they were
 /// found.
 const PLACES: Duration = Duration::from_secs(30);
+/// The age in seconds up to which each look asks for the time of an answer file.
+const RECENT: f64 = 60.0;
 /// How long the list is tried again while another process holds it, and the pause
 /// between two tries.
 const LIST_WAIT: Duration = Duration::from_millis(500);
@@ -252,9 +256,11 @@ struct Vault {
     folder: PathBuf,
     /// The folder with its links followed, None when it is not there.
     place: Option<PathBuf>,
-    /// The review folder and the files that hold the rows, none when the rows are
-    /// to be read again.
+    /// The review folder and the pages with the questions of the rows, none when
+    /// the rows are to be read again.
     seen: Vec<Seen>,
+    /// The files in the review folder that hold the rows.
+    answers: Vec<Seen>,
     rows: Arc<Rows>,
     /// What has been parsed of the vault, while it is kept.
     project: Option<Project>,
@@ -262,16 +268,20 @@ struct Vault {
 
 impl Vault {
     fn new(folder: PathBuf) -> Self {
-        Self { folder, place: None, seen: Vec::new(), rows: Arc::default(), project: None }
+        Self { folder, place: None, seen: Vec::new(), answers: Vec::new(), rows: Arc::default(), project: None }
     }
 
     /// Whether nothing changed since the vault was read. Its place is looked up
-    /// where `places` says so, or it had none.
+    /// where `places` says so, or it had none, and an old answer file is looked at
+    /// where `places` says so.
     fn is_current(&self, places: bool) -> bool {
+        let since = now_seconds() - RECENT;
+        let is_old = |answer: &Seen| answer.settled && answer.meta.is_some_and(|meta| meta.seconds() < since);
         !self.seen.is_empty()
             && now_seconds() < self.rows.until
             && (!places && self.place.is_some() || find_place(&self.folder).is_ok_and(|place| place == self.place))
             && self.seen.iter().all(Seen::is_same)
+            && self.answers.iter().all(|answer| !places && is_old(answer) || answer.is_same())
     }
 
     fn read(&mut self) {
@@ -291,8 +301,9 @@ impl Vault {
             self.seen.clear();
             return;
         };
-        self.seen = vec![review];
-        self.seen.extend(rows.files.drain(..).map(|(path, meta)| Seen::new(path, meta)));
+        let files = rows.files.drain(..).map(|(path, meta)| Seen::new(path, meta));
+        (self.answers, self.seen) = files.partition(|file| file.path.parent() == Some(project.review_folder()));
+        self.seen.push(review);
         if !rows.is_whole {
             rows.keep_unknown(&self.rows);
             self.seen.clear();
