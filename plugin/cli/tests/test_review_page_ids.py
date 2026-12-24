@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -21,7 +22,7 @@ import reviewserve  # noqa: E402
 from review_surfaces import web  # noqa: E402
 from tests.page_in_bar import PAGE_IN_BAR  # noqa: E402
 from tests.test_review_notes import make_message, make_note  # noqa: E402
-from tests.test_review_serve import PAGE_INDEX, EventStream, ServeProject  # noqa: E402
+from tests.test_review_serve import PAGE_INDEX, EventStream, ServeProject, http_request  # noqa: E402
 
 THEIRS, MINE = "their words", "my words"
 
@@ -412,6 +413,60 @@ class PageIds(ServeProject):
                 message = {"type": "notes", "notes": [mark], "view": "0123456789abcdef", **loaded}
                 self.assertEqual(self.post(self.service, message)[0], 200)
                 self.assertEqual([n["id"] for n in self.notes_body()["notes"]], ["n1"])
+
+
+class HeldFiles(ServeProject):
+    """What a person is told while a file of the review cannot be read or written."""
+
+    def setUp(self):
+        super().setUp()
+        self.service = self.serve(own=True)
+
+    def verdict(self):
+        return http_request(self.service.port, "POST", f"/r/{self.rid}/{self.token()}/verdict",
+                            body={"document": 0, "verdict": "changes", "note": "rework"})
+
+    def test_a_request_file_that_stays_unreadable_is_named_and_only_a_missing_one_is_no_review(self):
+        path = self.request_path(self.rid)
+        whole = path.read_bytes()
+        path.write_bytes(b"{torn")
+        for name, (status, _, told) in (("a decision", self.verdict()), ("a page", self.get_page(self.service))):
+            with self.subTest(name):
+                self.assertEqual(status, 409, told)
+                self.assertIn(f"({path.name})", str(told))
+        away = path.replace(path.with_name("away.json"))
+        self.assertEqual((self.verdict()[0], self.get_page(self.service)[0]), (404, 404))
+        away.replace(path)
+        path.write_bytes(whole)
+        self.assertEqual(self.verdict()[0], 200)
+
+    def test_a_page_whose_notes_cannot_be_read_says_so_and_loads_again_by_itself(self):
+        """Adversarial where: the page is drawn with no notes, and nothing loads it again."""
+        path = reviewlib.notes_path(self.request_path(self.rid), PAGE_INDEX)
+        path.write_text("{torn", encoding="utf-8")
+        status, _, text = self.get_page(self.service)
+        self.assertEqual(status, 503)
+        self.assertIn("Your notes cannot be read at this moment.", text)
+        self.assertIn('http-equiv="refresh"', text)
+        self.assertNotIn("compass-notes-state", text)
+        self.write_notes(self.rid, [make_note("n1")], index=PAGE_INDEX, file="specs/SPEC-001-x.html")
+        self.assertEqual([n["id"] for n in self.page_state(self.get_page(self.service)[2])["saved"]["notes"]], ["n1"])
+
+    def test_a_file_that_cannot_be_written_is_told_by_its_name_alone(self):
+        for error, told in ((PermissionError(13, "Permission denied", "/home/x/a.save", 5, "/home/x/SPEC-001.md"), "SPEC-001.md"),
+                            (FileNotFoundError(2, "No such file", "/home/x/SPEC-001.md"), "No such file: SPEC-001.md"),
+                            (OSError("its old text is kept in b.md"), "its old text is kept in b.md")):
+            with self.subTest(told):
+                self.assertTrue(reviewserve.tell_fault(error).endswith(told), reviewserve.tell_fault(error))
+                self.assertNotIn("/", reviewserve.tell_fault(error))
+        record = f"/r/{self.rid}/{self.token()}/record"
+        held = json.loads(http_request(self.service.port, "GET", record + "?document=0")[2])
+        refused = PermissionError(13, "Permission denied", "/home/x/SPEC-001.md")
+        with mock.patch.object(reviewserve, "write_whole", side_effect=refused):
+            status, _, body = http_request(self.service.port, "POST", record,
+                                           body={"document": 0, "text": "new", "base": held["hash"]})
+        self.assertEqual((status, json.loads(body)["error"]),
+                         (503, "the record could not be written (Permission denied: SPEC-001.md)"))
 
 
 HARNESS = PAGE_IN_BAR + r"""

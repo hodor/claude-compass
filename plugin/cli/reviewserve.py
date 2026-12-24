@@ -335,6 +335,8 @@ PAGE_WAIT_SECONDS = 0.5
 # How many loads of one page the service remembers; an older one that is still open is known by the
 # notes file alone.
 VIEWS_HELD = 16
+# How often a page that is served looks at a notes file it cannot read before it says so.
+SHOWN_TRIES = 5
 # The first and the longest pause before an open stream reads again what was held from it.
 HELD_READ_SECONDS = 0.02
 HELD_READ_LIMIT_SECONDS = 1.0
@@ -748,6 +750,15 @@ if (window.top === window.self) {
 """
 
 
+# Served in place of a page whose notes file is there and cannot be read: the page with no notes
+# would say that there are none. It loads the page again each second.
+UNREAD_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="1">
+<title>Notes not readable</title></head><body style="margin:0;background:#16181d;color:#d8dce4;font:15px system-ui,sans-serif">
+<p role="status" style="padding:24px">Your notes cannot be read at this moment. This page tries again by itself.</p>
+</body></html>
+"""
+
+
 def build_page(page_text, layer_source, state):
     """`page_text` with the state block, the redirect script, the layer and the
     script that boots it inserted before its last closing body tag that is real
@@ -841,6 +852,12 @@ def tour_key(body):
     """What tells one stored tour from another: its steps and its plan."""
     tour = body.get("tour") if body else None
     return json.dumps([tour if isinstance(tour, list) else [], tour_plan(body)], sort_keys=True)
+
+
+def tell_fault(error):
+    """What went wrong in an OSError, for a person: the file by its name alone."""
+    named = error.filename2 or error.filename
+    return str(error) if named is None else f"{error.strerror}: {Path(os.fsdecode(named)).name}"
 
 
 def view_of(value):
@@ -975,7 +992,7 @@ def write_whole(path, data, base):
         except OSError as error:
             if not begun:
                 raise
-            raise OSError(f"the record may be half written; its old text is kept in {backup.name} ({error})") from error
+            raise OSError(f"the record may be half written; its old text is kept in {backup.name} ({tell_fault(error)})") from error
         finally:
             if not begun:
                 with contextlib.suppress(OSError):
@@ -1249,17 +1266,17 @@ class Handler:
         self.connection.write(response_head(status, [("Content-Type", content_type),
                                                      ("Content-Length", len(data)), *headers]) + data)
 
-    def answer_html(self, html, policy=()):
+    def answer_html(self, html, policy=(), status=200):
         """Answer a bar or a page, which the service's own pages alone may
         frame. `policy` holds further Content-Security-Policy directives."""
         directives = "; ".join((*policy, "frame-ancestors 'self'"))
-        self.answer(200, html.encode("utf-8", "replace"), "text/html; charset=utf-8",
+        self.answer(status, html.encode("utf-8", "replace"), "text/html; charset=utf-8",
                     [("Content-Security-Policy", directives), ("X-Frame-Options", "SAMEORIGIN")])
 
-    def answer_page(self, html):
+    def answer_page(self, html, status=200):
         """Answer a review's page. It holds what an agent wrote and runs its
         scripts, so it gets an origin of its own however it is opened."""
-        self.answer_html(html, [f"sandbox {web.PAGE_SANDBOX}"])
+        self.answer_html(html, [f"sandbox {web.PAGE_SANDBOX}"], status)
 
     def read_body(self, limit):
         raw = self.headers.get("Content-Length")
@@ -1594,7 +1611,10 @@ class Handler:
         if reviewlib.is_read_only(request):
             reading = "\n".join(path.read_text(encoding="utf-8") for path in (MACHINE_FILE, CHARACTER_FILE))
             return self.answer_page(build_read_only_page(shown, reading))
-        state, text, body = service.state_of(request_path, index)
+        held = service.state_of(request_path, index)
+        if held is None:
+            return self.answer_page(UNREAD_PAGE, 503)
+        state, text, body = held
         state["page"] = hashlib.sha256(page_bytes).hexdigest()
         state["channel"] = make_channel_key(service.secret, review_id, index)
         shown_on = body.get("tour_seen_page") if isinstance(body, dict) else None
@@ -1732,7 +1752,7 @@ class Handler:
         except reviewlib.NotesError as error:
             raise Refusal(400, str(error))
         except OSError as error:
-            raise Refusal(503, f"the review files could not be written ({error})")
+            raise Refusal(503, f"the review files could not be written ({tell_fault(error)})")
         self.answer(200, {"type": "answered", "verdict": word, "documents": positions})
 
     def take_close(self, service, request_path, request):
@@ -1743,7 +1763,7 @@ class Handler:
         try:
             reviewlib.close(service.vault, request["id"])
         except OSError as error:
-            raise Refusal(503, f"the review files could not be written ({error})")
+            raise Refusal(503, f"the review files could not be written ({tell_fault(error)})")
         self.answer(200, {"type": "closed"})
 
     def take_done(self, service, request_path, request):
@@ -1765,7 +1785,7 @@ class Handler:
         except reviewlib.NotesError as error:
             raise Refusal(400, str(error))
         except OSError as error:
-            raise Refusal(503, f"the review files could not be written ({error})")
+            raise Refusal(503, f"the review files could not be written ({tell_fault(error)})")
         self.answer(200, {"type": "finished", "documents": positions})
 
     def find_record(self, service, request, position):
@@ -1798,7 +1818,7 @@ class Handler:
         except LaunchBlocked:
             return self.answer(503, {"type": "blocked", "error": LAUNCHES_OFF})
         except OSError as error:
-            raise Refusal(502, f"the editor could not be started ({error})")
+            raise Refusal(502, f"the editor could not be started ({tell_fault(error)})")
         self.answer(200, {"type": "opened", "editor": name_editor(kind, target)})
 
     def load_record(self, service, request):
@@ -1818,7 +1838,7 @@ class Handler:
         except UnicodeDecodeError:
             raise Refusal(422, "the record is not UTF-8 text")
         except OSError as error:
-            raise Refusal(503, f"the record could not be read ({error})")
+            raise Refusal(503, f"the record could not be read ({tell_fault(error)})")
         self.answer(200, {"type": "record", "document": position, "text": text,
                           "hash": hashlib.sha256(data).hexdigest()})
 
@@ -1848,7 +1868,7 @@ class Handler:
                 try:
                     held = hashlib.sha256(read_record_bytes(record)).hexdigest()
                 except OSError as error:
-                    raise Refusal(503, f"the record could not be read ({error})")
+                    raise Refusal(503, f"the record could not be read ({tell_fault(error)})")
                 if not hmac.compare_digest(held.encode("ascii"), base.encode("ascii")):
                     raise Refusal(409, "the record changed since this page loaded it")
                 written = write_whole(record, data, held)
@@ -1857,7 +1877,7 @@ class Handler:
         except reviewlib.LockTimeout as error:
             raise Refusal(503, str(error))
         except OSError as error:
-            raise Refusal(503, f"the record could not be written ({error})")
+            raise Refusal(503, f"the record could not be written ({tell_fault(error)})")
         self.answer(200, {"type": "saved", "document": position, "hash": written})
 
     def take_message(self, service, review_id, index, request_path):
@@ -1883,7 +1903,7 @@ class Handler:
         except (TypeError, AttributeError, KeyError, ValueError):
             raise Refusal(400, "the message holds a value of the wrong shape")
         except OSError as error:
-            raise Refusal(503, f"the review files could not be written ({error})")
+            raise Refusal(503, f"the review files could not be written ({tell_fault(error)})")
         self.answer(200, {"type": "saved", "rev": rev})
 
     def read_fields(self, service, request_path, index):
@@ -2386,17 +2406,21 @@ class Service:
 
     def open_review(self, review_id, read_only=False):
         """`(request path, request)` of the review `review_id`; a Refusal when
-        it is unknown or withdrawn, and, unless `read_only`, when it is
-        closed."""
+        it is unknown or withdrawn, when its request file is there and cannot be
+        read, and, unless `read_only`, when it is closed. Unless `read_only`, a
+        file another process holds is waited for."""
         self.prune_pages()
         if not _ID.fullmatch(review_id):
             raise Refusal(404, "no such review")
         path = reviewlib.review_dir(self.vault) / f"{review_id}.request.json"
-        request = reviewlib.read_json(path)
-        if request is None or request.get("id") != review_id:
-            raise Refusal(404, "no such review")
-        if not read_only and reviewlib.has_ended(path, request):
-            raise Refusal(410, "the review is closed")
+        with contextlib.nullcontext() if read_only else refuse_unreadable():
+            request = reviewlib.read_json(path)
+            if request is None and path.exists():
+                raise Refusal(409, f"A file of this review cannot be read now. Try again. ({path.name})")
+            if request is None or request.get("id") != review_id:
+                raise Refusal(404, "no such review")
+            if not read_only and reviewlib.has_ended(path, request):
+                raise Refusal(410, "the review is closed")
         return path, request
 
     def review_is_open(self, request_path):
@@ -2422,15 +2446,19 @@ class Service:
 
     def state_of(self, request_path, index):
         """`(state block, notes file text, notes body)` of the page at `index`:
-        what the layer boots from."""
+        what the layer boots from. None when the notes file is there and cannot
+        be read."""
         path = reviewlib.notes_path(request_path, index)
         text, body = None, None
-        for _ in range(reviewlib.READ_TRIES):
-            text = read_text(path)
-            body = parse_notes_text(text) if text is not None else None
-            if body is not None or text is None:
+        for _ in range(SHOWN_TRIES):
+            with contextlib.suppress(OSError, UnicodeDecodeError):
+                text = path.read_text(encoding="utf-8")
+                body = parse_notes_text(text)
+            if body is not None or not path.exists():
                 break
             time.sleep(0.02)
+        else:
+            return None
         saved = {"notes": [], "draft": "", "draft_note": None, "drafts": {}, "status": None, "tour": [],
                  "tour_plan": [], "answers": {}, "widgets": []}
         seen_round = 0
