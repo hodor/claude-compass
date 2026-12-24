@@ -8,6 +8,8 @@ that takes a change for itself and hides it from the next one; a name that is
 cut, folded or read as markup.
 """
 
+import contextlib
+import http.client
 import json
 import os
 import time
@@ -27,12 +29,25 @@ from tests.test_service_bar_parity import (  # noqa: F401
     read_state_line,
     read_waiting,
 )
-from tests.test_review_serve_projects import wait_until
 
 
 def look(side, own):
     """The bar of the review `own`."""
     return side.ask("GET", side.bar(own))
+
+
+@contextlib.contextmanager
+def keep_open(side, own):
+    """The bar of `own` as a browser shows it: its live request is held, for
+    which each service watches the review folder."""
+    connection = http.client.HTTPConnection("127.0.0.1", side.port, timeout=20)
+    try:
+        connection.request("GET", side.bar(own, "/live?page=abcdefgh12345678"))
+        time.sleep(SETTLE_SECONDS)
+        look(side, own)
+        yield
+    finally:
+        connection.close()
 
 
 def go(side, own, target):
@@ -45,6 +60,10 @@ def list_rest(side, own):
     return json.loads(side.ask("GET", side.bar(own, "/waiting?after=0")).body)
 
 
+# How long the notice of a written file may take to reach a service.
+SETTLE_SECONDS = 1
+
+
 # -- one change and the requests after it -------------------------------------
 
 ORDERS = {"go, then bar": "gb", "bar, then go": "bg", "list, then go, then bar": "lgb", "go twice, then list": "ggl"}
@@ -54,28 +73,29 @@ ORDERS = {"go, then bar": "gb", "bar, then go": "bg", "list, then go, then bar":
 def test_no_request_hides_a_change_from_the_next(open_side, tmp_path, order):  # noqa: F811
     """Adversarial where: the first request after a change takes the notice of it,
     and the next one shows the review as it was. The answer is written again with
-    the size and the time it had, so the notice alone tells of it."""
+    the size and the time it had, so the notice alone tells of it; the time it
+    names says whether its review is over."""
     reviews = Reviews(tmp_path / "project")
-    own, other = reviews.request(1, ["specs/a.md"]), reviews.request(2, ["specs/b.md"])
-    held = json.dumps({"id": other, "verdict": "approved"})
-    torn = "{" + " " * (len(held) - 1)
-    reviews.put(f"{other}.verdict.json", torn)
+    own = reviews.request(1, ["specs/a.md"])
+    other = reviews.request(2, [reviews.page("b.html")], revisable=True)
+    reviews.put(f"{other}.verdict.taken")
+    times = {"new": format_utc(int(time.time()) - 60), "old": "2020-01-01T00:00:00+00:00"}
+    assert len(times["new"]) == len(times["old"])
 
     def case(side):
-        seen = {}
-        for name, text, waits in (("torn", torn, True), ("answered", held, None), ("torn again", torn, True)):
-            side.put(f"{REVIEW}/{other}.verdict.json", text)
-            steps = {"g": lambda: go(side, own, other), "b": lambda: read_waiting(read_bar(look(side, own)))[0],
-                     "l": lambda: list_rest(side, own)["count"]}
-            time.sleep(0.3)
-            seen[name] = [steps[step]().replace(side.token(own), "").replace(side.token(other), "")
-                          if step == "g" else steps[step]() for step in order]
+        seen = []
+        ask = {"g": lambda: go(side, own, other) == side.bar(other), "l": lambda: list_rest(side, own)["count"] == 1,
+               "b": lambda: read_waiting(read_bar(look(side, own)))[0] == 1}
+        with keep_open(side, own):
+            for age in ("new", "old", "new"):
+                body = {"id": other, "verdict": "approved", "at": times[age]}
+                side.put(f"{REVIEW}/{other}.verdict.json", json.dumps(body))
+                time.sleep(SETTLE_SECONDS)
+                seen.append([ask[step]() for step in order])
         return seen
 
-    side = open_side(tmp_path / "project")
-    seen = compare(side, case)
-    # An answer file ends the wait of a review that is not revisable even while it is half written.
-    assert seen["torn"] == seen["torn again"]
+    seen = compare(open_side(tmp_path / "project"), case)
+    assert seen == [[waits] * len(order) for waits in (True, False, True)]
 
 
 def test_a_review_that_ends_under_its_open_bar(open_side, tmp_path):  # noqa: F811
@@ -247,10 +267,11 @@ def test_a_notes_file_in_another_letter_case_is_read_when_it_is_named(open_side,
 
     def case(side):
         seen = []
-        for text in texts:
-            side.put(name, text)
-            wait_until(lambda: read_waiting(read_bar(look(side, own)))[0] == len(seen), 3)
-            seen.append(read_waiting(read_bar(look(side, own)))[0])
+        with keep_open(side, own):
+            for text in texts:
+                side.put(name, text)
+                time.sleep(SETTLE_SECONDS)
+                seen.append(read_waiting(read_bar(look(side, own)))[0])
         return seen
 
     assert compare(open_side(tmp_path / "project"), case) == [0, 1]
