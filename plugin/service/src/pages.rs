@@ -12,7 +12,6 @@ use std::time::{Duration, UNIX_EPOCH};
 use sha2::{Digest, Sha256};
 
 use crate::assets::Folder;
-use crate::fault;
 use crate::project::FilePart;
 use crate::proof::{hex, review_token};
 use crate::pytext::is_word;
@@ -22,6 +21,7 @@ use crate::routes::{Access, Address, Body, Call, Ground, Lane, Route, Run, Serve
 use crate::server::{Answer, decode_query};
 use crate::session::{Page, is_true, tour_plan};
 use crate::waiting::{Reader, Request, beside, is_space, strip};
+use crate::{fault, order};
 
 const fn get(shape: Shape, access: Access, run: Run) -> Route {
     Route { method: "GET", shape, access, lane: Lane::Read, body: Body::None, run }
@@ -263,7 +263,7 @@ fn take_widgets(body: &mut Value) -> Vec<Value> {
     let has_record = |entry: &Value| matches!(entry.get("record"), Some(Value::Dict(_)));
     let entries = widgets.iter().filter(|(_, entry)| has_record(entry));
     let mut order: Vec<(String, String)> = entries.map(|(key, entry)| (read_time(entry), key.clone())).collect();
-    order.sort_by(|(a, _), (b, _)| codes(a).cmp(codes(b)));
+    order::sort_by(&mut order, |(a, _), (b, _)| codes(a).cmp(codes(b)));
     order.iter().filter_map(|(_, key)| widgets.get_mut(key)?.take("record")).collect()
 }
 
