@@ -306,36 +306,32 @@ def test_a_project_that_answers_again_shows_its_reviews(machine, block):
 @WINDOWS_ONLY
 def test_a_request_is_not_answered_from_a_look_that_began_before_it(machine, block):
     """Adversarial where: a project of slow reads, each within its limit, is
-    still being read when its list is asked for, and the review sent since that
-    reading began is left out."""
+    still being read for a client that has left when its list is asked for, and
+    the review sent since that reading began is left out."""
     alpha, beta = machine.project("alpha"), machine.project("beta")
     machine.start(alpha)
-    page = machine.open_stream()
-    assert page.wait_for(lambda got: len(got["projects"]) == 2, 3)
     names = [beta.name(5), beta.name(7)]
-    drafts = []
-    for name in names:
-        body = {"id": name, "surface": "web", "file": f"specs/{name}.md"}
-        drafts.append(block(beta.vault / f"{name}.draft", json.dumps(body).encode()))
+    slow = [block(beta.review / f"{name}.request.json",
+                  json.dumps({"id": name, "surface": "web", "file": f"specs/{name}.md"}).encode()) for name in names]
     pending = 0x103
-    for name, held in zip(names, drafts):
-        os.rename(held.path, beta.review / f"{name}.request.json")
 
     def is_opened(held):
         # The end of the oplock's wait says that the service opens the file.
         return wait_until(lambda: held.overlapped.internal != pending, 4)
 
-    assert is_opened(drafts[0])
+    left = HeldRequest(machine.port, f"/home/{machine.token}/list")
+    assert is_opened(slow[0])
+    left.leave()
     added = beta.request(6, ["specs/y.md"])
     time.sleep(0.7)
-    drafts[0].release()
-    assert is_opened(drafts[1])
+    slow[0].release()
+    assert is_opened(slow[1])
     time.sleep(0.5)
     given = []
-    asking = threading.Thread(target=lambda: given.append(machine.get_list()))
+    asking = threading.Thread(target=lambda: given.append(machine.get_list()), daemon=True)
     asking.start()
     time.sleep(0.2)
-    drafts[1].release()
+    slow[1].release()
     asking.join(15)
     assert given and waiting_ids(given[0], beta.vault.parent) == {*names, added}
 
