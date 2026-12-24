@@ -5,17 +5,28 @@ r"""Builds the review service binary `compass-review-service`.
     python plugin/service/build.py --all    the five systems' binaries, on Windows
     python plugin/service/build.py --all --ship
                                             and writes them into `bin/`
+    python plugin/service/build.py --tests linux
+                                            the Linux x64 test binary of
+                                            `tests/watch.rs`, for a run under WSL
 
 Each binary's whole path is printed with its size and SHA-256, and the target
-triple is a folder of that path. The commit and commit time of this checkout,
-and for uncommitted sources the time of their newest edit, are compiled in.
+triple is a folder of that path. `--tests linux` prints the whole path of the
+test binary alone; the service binary it drives is in the folder above its own.
+The commit and commit time of this checkout, and for uncommitted sources the
+time of their newest edit, are compiled in.
 
 `bin/` holds the builds the plugin carries: `<target>/<binary>` for each system
 and `manifest.json`, which gives each target's file, size, SHA-256, protocol
 number and code stamp. The Linux and macOS binaries have the executable mode in
 git's index.
 
-A binary names no folder of the machine that built it: the compiler writes the
+A macOS binary links the CoreServices and CoreFoundation frameworks. A build on
+a Mac uses the system's own; a build elsewhere links the stubs under
+`macos-stubs/`, which name each framework's install path and the symbols the
+binary imports. A macOS binary runs on macOS 11.0 and later.
+
+A service binary of `--host` or `--all` names no folder of the machine that
+built it: the compiler writes the
 checkout, the cargo home, the target folder and the toolchain under short names,
 and a build whose binary still holds one of them, the home folder, the user's
 name or a `Users` path fails.
@@ -49,7 +60,11 @@ MACOS_ARM = "aarch64-apple-darwin"
 TARGETS = (WINDOWS, LINUX_X64, LINUX_ARM, MACOS_X64, MACOS_ARM)
 
 CROSS_TOOLS = {"cargo-zigbuild": "0.25.0", "ziglang": "0.17.1"}
-SOURCES = ("src", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo")
+MACOS = (MACOS_X64, MACOS_ARM)
+# The oldest macOS a macOS binary runs on, the first that runs on arm64.
+MACOS_MINIMUM = "11.0"
+STUBS = SERVICE / "macos-stubs"
+SOURCES = ("src", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo", STUBS.name)
 
 
 def fail(reason):
@@ -111,6 +126,8 @@ def make_env(home):
     env.pop("RUSTFLAGS", None)
     env.pop("CARGO_ENCODED_RUSTFLAGS", None)
     env.update(read_code_stamp())
+    # The linker reads it for the macOS targets alone.
+    env["MACOSX_DEPLOYMENT_TARGET"] = MACOS_MINIMUM
     if home is not None:
         env["CARGO_HOME"] = str(home / "cargo")
     return env
@@ -128,11 +145,14 @@ def find_toolchain(env):
     return Path(done.stdout.strip())
 
 
-def make_remap_args(target, renames):
-    """Cargo arguments that make the compiler write each folder of `renames` as
-    its short name; of two that hold one file, the later wins. The flags join
-    those of `.cargo/config.toml`."""
+def make_flag_args(target, renames):
+    """Cargo arguments that give the compiler the flags of `target`, which join
+    those of `.cargo/config.toml`. The compiler writes each folder of `renames`
+    as its short name; of two that hold one file, the later wins. A macOS target
+    built away from a Mac finds its frameworks in `STUBS`."""
     flags = [f"--remap-path-prefix={folder}={name}" for folder, name in renames]
+    if target in MACOS and sys.platform != "darwin":
+        flags += [f"-Lframework={STUBS}", f"-Clink-arg=-F{STUBS}"]
     return ["--config", f"target.{target}.rustflags={json.dumps(flags, ensure_ascii=False)}"]
 
 
@@ -198,11 +218,27 @@ def run(command, env):
 def build(command, target, target_dir, env, renames):
     """Builds `target` with `command` and returns the binary's path."""
     run([*command, "--release", "--locked", "--target", target, "--target-dir", str(target_dir),
-         *make_remap_args(target, renames)], env)
+         *make_flag_args(target, renames)], env)
     binary = target_dir / target / "release" / (NAME + (".exe" if target == WINDOWS else ""))
     if not binary.is_file():
         fail(f"the build of {target} left no {binary}")
     return binary
+
+
+def build_tests(command, target, target_dir, env, renames):
+    """Builds `tests/watch.rs` for `target` with `command`, and the service
+    binary with it, and returns the test binary's path."""
+    command = [*command, "--bins", "--test", "watch", "--locked", "--target", target, "--target-dir", str(target_dir),
+               "--message-format=json-render-diagnostics", *make_flag_args(target, renames)]
+    done = subprocess.run(command, cwd=str(SERVICE), env=env, stdout=subprocess.PIPE, text=True, encoding="utf-8")
+    if done.returncode:
+        fail(f"{Path(command[0]).name} exited {done.returncode}")
+    messages = [json.loads(line) for line in done.stdout.splitlines() if line.startswith("{")]
+    built = [message["executable"] for message in messages
+             if message.get("executable") and message["target"]["kind"] == ["test"]]
+    if len(built) != 1:
+        fail(f"the build of {target} names {len(built)} test binaries")
+    return Path(built[0])
 
 
 def read_version(binary):
@@ -248,6 +284,7 @@ def main():
     which = parser.add_mutually_exclusive_group(required=True)
     which.add_argument("--host", action="store_true", help="the binary for this system")
     which.add_argument("--all", action="store_true", help="the binaries for the five systems")
+    which.add_argument("--tests", choices=["linux"], help="the test binary of the folder watch for Linux x64")
     parser.add_argument("--ship", action="store_true", help="with --all, write the binaries the plugin carries")
     args = parser.parse_args()
     if args.ship and not args.all:
@@ -267,13 +304,24 @@ def main():
     toolchain = find_toolchain(env)
     renames = [(REPO, "compass"), (target_dir, "target"), (cargo_home, "cargo"), (toolchain, "rust")]
     private = list_private_strings([folder for folder, _ in renames] + [rustup_home] + ([home] if home else []))
+
+    def prepare_build(target):
+        """`(command, environment)` that builds `target`."""
+        if target == host:
+            return [cargo, "build"], env
+        zigbuild, cross_env = prepare_cross_env(home, env)
+        return [zigbuild, "zigbuild"], cross_env
+
+    if args.tests:
+        command, build_env = prepare_build(LINUX_X64)
+        tests = build_tests(command, LINUX_X64, target_dir, build_env, renames)
+        sys.stderr.flush()
+        print(tests)
+        return
     built = []
     for target in TARGETS if args.all else (host,):
-        if target == host:
-            binary = build([cargo, "build"], target, target_dir, env, renames)
-        else:
-            zigbuild, cross_env = prepare_cross_env(home, env)
-            binary = build([zigbuild, "zigbuild"], target, target_dir, cross_env, renames)
+        command, build_env = prepare_build(target)
+        binary = build(command, target, target_dir, build_env, renames)
         check_private(binary, private)
         built.append((target, binary))
     if args.ship:

@@ -966,7 +966,7 @@ impl Server {
                 project.clock.read(now, self.times, None);
             }
         }
-        self.folders.retry(now);
+        self.folders.retry(now, |_, _| {});
         let stalled: Vec<u16> = self
             .projects
             .iter()
@@ -1085,7 +1085,7 @@ fn serve_until_end(home: &Path, options: Options) -> io::Result<()> {
         for event in events.iter() {
             match event.token() {
                 // Outcomes and replies are taken as the loop comes round.
-                WAKE => server.folders.take_changes(),
+                WAKE => server.folders.take_changes(|_, _| {}),
                 token if server.listeners.contains_key(&token) => server.accept(token),
                 token => server.drive(token),
             }

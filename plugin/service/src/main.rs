@@ -7,8 +7,10 @@
 //! `parity waiting <vault>` prints the reviews of one `.compass` folder that
 //! wait on the human, as `[{"id", "title"}]`. `parity open <vault>` prints the
 //! reviews of it that are not over, with the time age ends each, as
-//! `[{"id", "ends"}]`. `--version` prints the protocol number and the code
-//! stamp of the build.
+//! `[{"id", "ends"}]`. `selftest watch <folder>` runs the cases of the folder
+//! watch inside `<folder>`, and `selftest follow <folder>...` writes what the
+//! watches of the folders report. `--version` prints the protocol number and
+//! the code stamp of the build.
 
 mod alnum;
 mod entities;
@@ -20,6 +22,7 @@ mod pypath;
 mod pytext;
 mod pyvalue;
 mod records;
+mod selftest;
 mod server;
 mod timers;
 mod waiting;
@@ -41,6 +44,8 @@ const USAGE: &str = "usage: compass-review-service serve --home <folder> --port 
                               [--watch-release-seconds <s>] [--idle-release-seconds <s>]
        compass-review-service parity waiting <vault>
        compass-review-service parity open <vault>
+       compass-review-service selftest watch <folder>
+       compass-review-service selftest follow <folder>...
        compass-review-service --version";
 
 /// The code stamp that `build.py` compiles in: the commit, its time in seconds
@@ -116,6 +121,10 @@ fn run(args: &[OsString]) -> Option<io::Result<()>> {
         }
         ("parity", [what, vault]) if what == "open" => {
             Some(print(&waiting::Project::open(Path::new(vault)).format_open()))
+        }
+        ("selftest", [what, folder]) if what == "watch" => Some(selftest::watch(Path::new(folder))),
+        ("selftest", [what, folders @ ..]) if what == "follow" && !folders.is_empty() => {
+            Some(selftest::follow(folders))
         }
         ("--version", []) => Some(print(&version_text())),
         _ => None,
