@@ -57,38 +57,60 @@ LOCK_NAME = "records.lock"
 # one is still read as one path.
 _EMAIL_MARK = "\ue000"
 _SECRET_MARK = "\ue001"
-# Set after a line break that is spelled out as `\n`, so that its letter is not
-# read as the start of the word after it.
-_BREAK_MARK = "\ue002"
-_SPELLED_BREAK = re.compile(r"(\\[nrt])")
 
-# The last name of a path runs until white space, a quote or a bracket. A
-# folder name may hold spaces, since the separator after it shows its end. A
-# word with one of these file extensions ends a path: what follows is text.
-_PATH_BODY = r"""[^\s"'`<>|*?()\[\]{},;]"""
-_PATH_NAME = r"""[^\s\\/:"'`<>|*?()\[\]{},;]+"""
+# A word with one of these file extensions ends a path: what follows is text.
 _FILE_END = (
     r"\.(?i:cfg|cmd|css|csv|exe|html?|ini|jsonl?|lock|log|md|png|ps1|pyc?|rs|sh|svg|tmp|toml|ts|txt|ya?ml)"
     r"(?:[ ,;)]|\.\s)")
+# A folder name may hold spaces, since the separator after it shows its end.
 _FOLDER_BODY = rf"""(?:(?!{_FILE_END})[^\\/:"'`<>|*?\x00-\x1f]|(?<=\w)')"""
-_PATH_TAIL = rf"(?:{_FOLDER_BODY}*[\\/])*{_PATH_BODY}*"
+# The last name of a path runs until white space, a quote or a bracket. A
+# bracketed word belongs to it when it touches a name with no file extension;
+# a number in brackets is a line number.
+_PATH_BODY = r"""[^\s"'`<>|*?()\[\]{},;]"""
+_LAST_NAME = (
+    rf"{_PATH_BODY}*(?:(?<=\w)(?<!\.\w)(?<!\.\w\w)(?<!\.\w\w\w)(?<!\.\w\w\w\w)"
+    rf"(?:\((?!\d+\)){_PATH_BODY}+\)|\[(?!\d+\]){_PATH_BODY}+\]){_PATH_BODY}*)*")
+_PATH_TAIL = rf"(?:{_FOLDER_BODY}*[\\/])*{_LAST_NAME}"
+# The folder below the root, whose name may be up to four words. Text such as
+# `/tmp is full, see a/b` has the same form, so a common small word ends it.
+_ROOT_WORD = rf"""(?:(?!{_FILE_END})[^\s\\/:"'`<>|*?()\[\]{{}},;])+"""
+_SMALL_WORD = (
+    r"(?:a|after|an|and|are|as|at|because|before|but|by|can|did|do|does|file|for|from|gave|gives|had|has|if|in|into"
+    r"|is|it|no|not|of|on|or|see|so|that|the|then|this|to|under|using|was|were|when|while|with)")
+_ROOT_FOLDER = rf"{_ROOT_WORD}(?: (?!{_SMALL_WORD}[ /])(?:{_ROOT_WORD}|\(\d+\))){{0,3}}/"
+_SHARE = r"\\{2,}(?:[?.]\\+(?:UNC\\+)?)?[A-Za-z0-9_.$-]+[\\/]"
+_HOME_MARK = r"~(?:[A-Za-z_][\w.-]*)?[\\/]"
 # No letter or digit before, save that of a line break spelled out as `\n`.
-_EDGE = r"(?:(?<![A-Za-z0-9])|(?<=\\[nrt]))"
+_BREAK = r"(?<=\\[nrt])"
+_EDGE = rf"(?:(?<![A-Za-z0-9])|{_BREAK})"
 # How an absolute path starts: a drive, a share, a home mark, or a root folder
 # with a separator after it.
 _PATH_START = (
     rf"(?:{_EDGE}[A-Za-z]:[\\/]"
-    r"|(?<![A-Za-z0-9\\])\\{2,}(?:[?.]\\+(?:UNC\\+)?)?[A-Za-z0-9_.$-]+[\\/]"
-    r"|(?:(?<![A-Za-z0-9_.])|(?<=\\[nrt]))~(?:[A-Za-z_][\w.-]*)?[\\/]"
-    rf"|(?:(?<![A-Za-z0-9_.:/<>~\\-])/{{1,2}}|(?:(?<=:)|(?<=file://)|(?<=\\[nrt]))/){_PATH_NAME}/)"
+    rf"|(?<![A-Za-z0-9\\]){_SHARE}"
+    rf"|(?:(?<![A-Za-z0-9_.])|{_BREAK}){_HOME_MARK}"
+    rf"|(?:(?<![A-Za-z0-9_.:/<>~\\-])/{{1,2}}|(?<=(?i:file):)/{{2,}}|(?:(?<=:)|{_BREAK})/){_ROOT_FOLDER})"
 )
-_UNQUOTED_PATH = re.compile(_PATH_START + _PATH_TAIL)
-# An apostrophe with a letter after it belongs to a name. The length limit keeps
-# a line of many quotes that never close cheap to search.
+# An option with its path attached, as in `-I/home/...` or `/ID:\...`. A longer
+# option is told from a relative path, as in `-Iplugin/cli`, by a drive in
+# capitals or a usual root folder.
+_DRIVE = r":(?:\\|/(?!/))"
+_OPTION_PATH = (
+    r"(?P<option>(?<![\w.\\/:-])(?:"
+    rf"-[A-Za-z](?=~|\\\\|/|[A-Za-z]{_DRIVE})|/[A-Za-z](?=[A-Z]:\\)"
+    rf"|--?[A-Za-z][\w-]*?(?=~[\\/]|\\\\|[A-Z]{_DRIVE}"
+    r"|/(?:[a-z]|etc|home|mnt|opt|private|root|srv|tmp|Users|usr|var|Volumes)/)))"
+    rf"(?:[A-Za-z]:[\\/]|{_SHARE}|{_HOME_MARK}|/{_ROOT_FOLDER})"
+)
+_UNQUOTED_PATH = re.compile(rf"(?:{_PATH_START}|{_OPTION_PATH}){_PATH_TAIL}")
+# A quoted path, with the option, `name=` or `file:` before it in the quotes. An
+# apostrophe with a letter after it belongs to a name. The length limit keeps a
+# line of many quotes that never close cheap to search.
 _QUOTED_PATH = re.compile(
-    rf"""(?P<quote>["'`])(?:(?<="){_PATH_START}[^"\r\n]{{0,1000}}(?=")"""
-    rf"""|(?<='){_PATH_START}(?:[^'\r\n]|'(?=\w)){{0,1000}}(?='(?!\w))"""
-    rf"""|(?<=`){_PATH_START}[^`\r\n]{{0,1000}}(?=`))(?P=quote)""")
+    rf"""(?P<quote>["'`])(?P<name>(?:[\w.-]+=)?(?i:file:/*)?)"""
+    rf"""(?:{_PATH_START}|{_OPTION_PATH}|/(?:(?!(?P=quote)){_FOLDER_BODY})+/)"""
+    r"""(?:(?!(?P=quote))[^\r\n]|'(?=\w)){0,1000}(?P=quote)(?:(?<!')|(?!\w))""")
 _QUOTED_FILE = re.compile(r'(File ")([^"]+)(")')
 _ABSOLUTE_START = re.compile(r"[A-Za-z]:[\\/]|[\\/]|~")
 
@@ -152,12 +174,14 @@ def scrub(text, plugin_root=None, home=None):
         return match.group(1) + PATH_PLACEHOLDER + match.group(3)
 
     text = _QUOTED_FILE.sub(quoted, text)
-    text = _QUOTED_PATH.sub(rf"\g<quote>{PATH_PLACEHOLDER}\g<quote>", text)
+    text = _QUOTED_PATH.sub(
+        lambda match: match["quote"] + match["name"] + (match["option"] or "") + PATH_PLACEHOLDER + match["quote"],
+        text)
     for source in _root_forms(base):
         text = re.sub(
-            rf"{_EDGE}{source}(?:(?:{_FOLDER_BODY}*[\\/])+{_PATH_BODY}*|(?![\w-]|\.\w))",
+            rf"{_EDGE}{source}(?:(?:{_FOLDER_BODY}*[\\/])+{_LAST_NAME}|(?![\w-]|\.\w))",
             PATH_PLACEHOLDER, text, flags=re.IGNORECASE)
-    return _UNQUOTED_PATH.sub(PATH_PLACEHOLDER, text)
+    return _UNQUOTED_PATH.sub(lambda match: (match["option"] or "") + PATH_PLACEHOLDER, text)
 
 
 def _clean(text):
@@ -172,14 +196,13 @@ def _clean(text):
         allowed = privacy._is_email_allowed(match.group(0), match.group("domain"), frozenset())
         return match.group(0) if allowed else _EMAIL_MARK
 
-    text = _SPELLED_BREAK.sub(rf"\1{_BREAK_MARK}", text)
     # The last patterns match a whole assignment or header, which may hold a
     # credential of an earlier kind.
     for name, pattern in reversed(privacy._TOKEN_PATTERNS):
         if name == "private-key":
             pattern = re.compile(pattern.pattern + _KEY_REST, re.DOTALL)
         text = pattern.sub(_SECRET_MARK, text)
-    text = scrub(privacy._EMAIL.sub(hide_address, text).replace(_BREAK_MARK, ""))
+    text = scrub(privacy._EMAIL.sub(hide_address, text))
     return text.replace(_EMAIL_MARK, EMAIL_PLACEHOLDER).replace(_SECRET_MARK, SECRET_PLACEHOLDER)
 
 
