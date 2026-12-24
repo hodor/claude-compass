@@ -392,6 +392,17 @@ class PageIds(ServeProject):
                 status = self.post(self.service, {"type": "draft", "note": "n1", "text": "t", "view": view, "of": of})[0]
                 self.assertEqual((status, self.notes_body()["drafts"]), (200, {"n1": "t"}))
 
+    def test_a_named_page_that_does_not_say_what_it_was_loaded_with_keeps_its_notes(self):
+        """Adversarial where: no list, or one of the wrong shape, reads as a page
+        loaded with nothing, so each mark it was served is stored once more."""
+        mark = make_note("n1", messages=[])
+        self.write_notes(self.rid, [mark], index=PAGE_INDEX, file="specs/SPEC-001-x.html")
+        for loaded in ({}, {"loaded": "n1"}, {"loaded": {"n1": True}}):
+            with self.subTest(loaded):
+                message = {"type": "notes", "notes": [mark], "view": "0123456789abcdef", **loaded}
+                self.assertEqual(self.post(self.service, message)[0], 200)
+                self.assertEqual([n["id"] for n in self.notes_body()["notes"]], ["n1"])
+
 
 HARNESS = PAGE_IN_BAR + r"""
 const posted = [];

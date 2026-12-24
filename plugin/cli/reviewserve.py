@@ -1902,9 +1902,10 @@ class Handler:
         kind = message.get("type") if isinstance(message, dict) else None
         sent, loaded = (), None
         if view:
-            listed = {key: message[key] if isinstance(message.get(key), list) else [] for key in ("of", "loaded")}
-            sent = [n for n in listed["of"] if isinstance(n, dict) and isinstance(n.get("id"), str)]
-            loaded = {i for i in listed["loaded"] if isinstance(i, str)}
+            if isinstance(message.get("of"), list):
+                sent = [n for n in message["of"] if isinstance(n, dict) and isinstance(n.get("id"), str)]
+            if isinstance(message.get("loaded"), list):
+                loaded = {i for i in message["loaded"] if isinstance(i, str)}
         rev = message.get("rev") if isinstance(message, dict) else None
         if kind in ("notes", "draft", "answer", "widget") and rev is not None and (type(rev) is not int or rev < 0):
             raise Refusal(400, "a rev is a whole number")
