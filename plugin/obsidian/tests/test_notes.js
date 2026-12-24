@@ -2988,6 +2988,30 @@ describe("layer adversarial: nothing the human wrote is lost", () => {
     }
   });
 
+  it("takes nothing Compass wrote on another page's mark that has no words either", () => {
+    /** Adversarial where: only the human's words tell another page's note, so on a mark with none an
+     *  answer of Compass and a move it proposed join this page's mark, whose save writes them. */
+    const ctx = startLayer();
+    const id = ctx.layer.draw({ cardId: "c1", area: AREA.first, kind: "note" });
+    ctx.layer.receive({ type: "replies", notes: [replyTo(id, [msg("compass", "about the other mark", 3600)],
+      { anchor: { card_id: "c3", quote: "their quote" }, proposal: { card_id: "c3", at: isoMicro(T0) } })] });
+    ctx.layer.say(id, "my words");
+    assert.deepEqual(savedNote(ctx, id).messages.map((m) => m.text), ["my words"]);
+    assert.equal(savedNote(ctx, id).proposal, undefined);
+  });
+
+  it("shows what he wrote in another tab on a mark of this one that he moved there", () => {
+    /** Adversarial where: a saved mark with no words here is told by its place alone, so once it is
+     *  moved in another tab, the words he gave it there and the answers to them never show here. */
+    const ctx = startLayer();
+    const id = ctx.layer.draw({ cardId: "c1", area: AREA.first, kind: "note" });
+    ctx.layer.receive({ type: "saved", rev: ctx.host.last("notes").rev });
+    ctx.layer.receive({ type: "replies", notes: [replyTo(id, [msg("human", "from the other tab", 3600), msg("compass", "an answer", 3601)],
+      { anchor: { card_id: "c3", quote: "elsewhere" } })] });
+    ctx.layer.say(id, "from here");
+    assert.deepEqual(savedNote(ctx, id).messages.map((m) => m.text).sort(), ["an answer", "from here", "from the other tab"]);
+  });
+
   it("does not take a move proposed for another page's note under the id of its own", () => {
     /** Adversarial where: the note told first is left out as another page's, and the move proposed for
      *  it comes in a message that names only the id. */
