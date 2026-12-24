@@ -12,15 +12,14 @@ use sha2::{Digest, Sha256};
 use crate::fault;
 use crate::locks::{Draft, Fault, LOCK_TIME, REST, name_of, persist, refusal, unique_end, write_bytes};
 use crate::proof::hex;
-use crate::pyvalue::{codes, hold, write_string};
+use crate::pyvalue::{Form, Value, codes, dumps, hold};
 use crate::routes::Call;
 use crate::server::decode_query;
 use crate::waiting::{Reader, Request, strip};
 use crate::writes::{
-    answer_review, find_open, find_review, read_digits, read_named, read_object, read_position, refuse, refuse_reading,
+    POSITION, answer_review, find_open, find_review, read_digits, read_named, read_object, read_position, refuse,
+    refuse_reading,
 };
-
-const POSITION: &str = "document is the position of a listed document, a whole number";
 
 /// The files that a save of this process has the turn for, each by its volume
 /// and number.
@@ -94,9 +93,8 @@ pub fn load(call: &mut Call<'_>) -> Result<String, Fault> {
     let data = fs::read(record).map_err(cannot_read)?;
     let hash = digest(&data);
     let text = String::from_utf8(data).map_err(|_| refusal(422, "the record is not UTF-8 text"))?;
-    let mut body = format!("{{\"type\": \"record\", \"document\": {position}, \"text\": ");
-    write_string(&mut body, &hold(text));
-    Ok(format!("{body}, \"hash\": \"{hash}\"}}"))
+    let text = dumps(&Value::Str(hold(text)), Form::Line).unwrap_or_default();
+    Ok(format!("{{\"type\": \"record\", \"document\": {position}, \"text\": {text}, \"hash\": \"{hash}\"}}"))
 }
 
 /// `POST /r/<id>/<token>/record`: replaces the record by a text, when it still
@@ -204,12 +202,12 @@ fn replace(path: &Path, data: &[u8], base: &str) -> Result<String, Fault> {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         unique_end(end).map(|end| path.with_file_name(format!(".{name}{end}")))
     };
+    let old = read_whole(path).map_err(cannot_read)?;
+    if digest(&old) != base {
+        return Err(is_changed());
+    }
     let mut is_stale = false;
     if names > 1 {
-        let old = read_whole(path).map_err(cannot_read)?;
-        if digest(&old) != base {
-            return Err(is_changed());
-        }
         let backup = beside(".compass-backup").and_then(|backup| Draft::write(backup, &old, true));
         // It stays when this process ends or fails before the disk has the new text.
         let backup = backup.map_err(cannot_write)?.keep();

@@ -1,9 +1,9 @@
 //! What a page and the bar send, saved: the messages of a page, a verdict, a
 //! Finish and a Close. The rules are those of `save_message` in `reviewserve.py`
-//! and of the writers in `reviewlib.py`. A post holds the review's answer lock
-//! from the look at whether the review is over to its last write, so none meets a
-//! Finish; the lock of a notes file is taken after it, and that of the sends
-//! last.
+//! and of the writers in `reviewlib.py`. Each but a Close holds the
+//! review's answer lock from the look at whether the review is over to its last
+//! write, so none meets a Finish; the lock of a notes file is taken after it, and
+//! that of the sends last.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -124,6 +124,9 @@ pub fn answer_review(
     act(&mut reader)
 }
 
+/// What a request that names no position is told.
+pub const POSITION: &str = "document is the position of a listed document, a whole number";
+
 /// The position that 1 to 6 digits write.
 pub fn read_digits(text: &[u8]) -> Option<usize> {
     let is_position = (1..=6).contains(&text.len()) && text.iter().all(u8::is_ascii_digit);
@@ -133,7 +136,7 @@ pub fn read_digits(text: &[u8]) -> Option<usize> {
 /// The position of the listed document that `body` names.
 pub fn read_position(body: &Value, request: &Request) -> Result<usize, Fault> {
     match body.get("document").filter(|position| position.is_int()) {
-        None => refuse(400, "document is the position of a listed document, a whole number"),
+        None => refuse(400, POSITION),
         Some(position) => match position.as_position().filter(|&position| position < request.files.len()) {
             None => refuse(404, "the review has no such document"),
             Some(position) => Ok(position),
@@ -208,7 +211,7 @@ fn is_not_whole(path: &Path) -> Fault {
 
 /// The object of the notes file `path`, None for one that is not there. A file
 /// that another writer has not finished, or holds, is read again for a second.
-pub fn read_notes(path: &Path) -> Result<Option<Value>, Fault> {
+fn read_notes(path: &Path) -> Result<Option<Value>, Fault> {
     fault::tick();
     if !path.try_exists()? {
         return Ok(None);
@@ -297,15 +300,15 @@ fn take_object(members: &mut Members, key: &str) -> Members {
     }
 }
 
-/// The time now, as Python's `isoformat` writes it in UTC.
+/// The time now, by `format_time`.
 fn format_now() -> String {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     format_time(now.as_micros() as i64)
 }
 
-/// The time `micros`, in microseconds since the epoch, as Python's `isoformat`
-/// writes it in UTC.
-pub fn format_time(micros: i64) -> String {
+/// The time `micros`, in microseconds since the epoch, as Python's
+/// `isoformat(timespec="microseconds")` writes it in UTC.
+fn format_time(micros: i64) -> String {
     let (seconds, micros) = (micros.div_euclid(1_000_000), micros.rem_euclid(1_000_000));
     let (days, second) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
     // Counted from 0000-03-01, so that a leap day ends its year.
@@ -346,7 +349,7 @@ fn copy(value: &Value) -> Value {
 
 /// Adds to `messages` those of `others` that it does not hold, and puts all in
 /// the order of their times.
-pub fn merge_messages(messages: &mut Vec<Value>, others: &[Value]) {
+fn merge_messages(messages: &mut Vec<Value>, others: &[Value]) {
     let mut seen: HashSet<Mark> = messages.iter().map(message_key).collect();
     for message in others {
         if matches!(message, Value::Dict(_)) && seen.insert(message_key(message)) {
@@ -628,12 +631,17 @@ fn save_widget(document: &Document<'_>, record: Value, fields: Option<&Value>) -
         given = Some(check_answer(record.get("id"), choice, record.get("text"), fields)?);
     }
     let refused = if given.is_some() { 409 } else { 400 };
+    // An answer is stored even when the rest of the record cannot be.
+    let unstorable = write_json(&record).err();
+    if let (Some(fault), None) = (&unstorable, &given) {
+        return refuse(400, &fault.words);
+    }
     let mut key = String::from("[");
     write_string(&mut key, &kind);
     key.push(',');
     write_string(&mut key, &id);
     key.push(']');
-    // An older release named a record by its type and id with a colon between.
+    // A file can also hold the record under its type and id with a colon between.
     let old = format!("{kind}:{id}");
     let mut held = Members::default();
     set(&mut held, "record", record);
@@ -642,6 +650,9 @@ fn save_widget(document: &Document<'_>, record: Value, fields: Option<&Value>) -
     let saved = change_notes(document, &mut |body| {
         if let Some(given) = given.take() {
             put_in(body, "answers", &id, given);
+        }
+        if unstorable.is_some() {
+            return Ok(());
         }
         if let Some(Value::Dict(widgets)) = body.get_mut("widgets") {
             let is_part = |held: &Value, key, part: &str| read_named(held, key) == Some(part);
@@ -653,12 +664,14 @@ fn save_widget(document: &Document<'_>, record: Value, fields: Option<&Value>) -
         put_in(body, "widgets", &key, mem::take(&mut held));
         Ok(())
     });
-    saved.map_err(|fault| refusal(if fault.status == 409 { refused } else { fault.status }, &fault.words))
+    saved.map_err(|fault| refusal(if fault.status == 409 { refused } else { fault.status }, &fault.words))?;
+    unstorable.map_or(Ok(()), |fault| refuse(400, &fault.words))
 }
 
 // -- a send, a tour and a move ------------------------------------------------
 
-/// `text` as Python's `repr` writes it.
+/// `text` in the quotes that Python's `repr` gives it, its control characters and
+/// lone surrogates escaped.
 fn quote(text: &str) -> String {
     let mark = if text.contains('\'') && !text.contains('"') { '"' } else { '\'' };
     let mut out = String::from(mark);
@@ -881,9 +894,10 @@ fn save_message(
 
 // -- the answers of the bar ---------------------------------------------------
 
-/// Refuses when a page among `positions` holds a question with no answer. A notes
-/// file that cannot be read whole does not say which are answered: it is waited
-/// for, and the refusal then says that.
+/// Refuses when a page among `positions` holds a question with no answer; none
+/// does in a review whose documents have no place. A notes file that cannot be
+/// read whole does not say which are answered: it is waited for, and the refusal
+/// then says that.
 fn refuse_open_questions(
     reader: &mut Reader<'_>,
     name: &str,
@@ -891,6 +905,9 @@ fn refuse_open_questions(
     assets: &Assets,
     positions: &[usize],
 ) -> Result<(), Fault> {
+    if !reader.is_located(request) {
+        return Ok(());
+    }
     let mut count = 0;
     for &position in positions {
         let mut open = reader.find_open_answers(name, request, position).len();
@@ -1130,7 +1147,7 @@ mod tests {
     }
 
     #[test]
-    fn a_time_is_written_as_isoformat_writes_it() {
+    fn a_time_is_written_in_utc_with_six_digits_after_the_second() {
         for (micros, wanted) in [
             (0, "1970-01-01T00:00:00.000000+00:00"),
             (951_782_399_999_999, "2000-02-28T23:59:59.999999+00:00"),
