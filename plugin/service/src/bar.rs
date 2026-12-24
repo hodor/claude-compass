@@ -3,14 +3,12 @@
 //! the icons and the names of the styles and scripts come from the asset
 //! folder, whose own markup is written as it stands.
 
-use std::borrow::Cow;
-use std::fmt::{self, Write as _};
+use std::fmt::Write;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, Read};
 use std::mem;
 use std::path::Path;
 
-use crate::assets::BarFiles;
 use crate::fault;
 use crate::project::Memory;
 use crate::proof::review_token;
@@ -30,12 +28,14 @@ const fn row(tail: &'static str, run: Run) -> Route {
 }
 
 const FRAMES: &str = "Content-Security-Policy: frame-ancestors 'self'\r\nX-Frame-Options: SAMEORIGIN\r\n";
-/// The first part read of a page to find its title; each further part doubles
-/// what is read.
-const FIRST_PART: u64 = 4096;
+/// The first part read of a document to find its title; each further part
+/// doubles what is read.
+const FIRST_PART: usize = 4096;
 /// About the size of a bar with no document, and what each document adds.
 const BAR_SIZE: usize = 10 * 1024;
 const PANEL_SIZE: usize = 5 * 1024;
+/// What marks the button of the answer that a document has.
+const HELD: &str = r#" data-sent="true" aria-disabled="true""#;
 
 /// The value of the first field `name` of `query` that has one, as the query
 /// writes it.
@@ -55,10 +55,10 @@ fn catch_up(memory: &mut Memory) {
 /// first `n`, as `{"items": [[id, title]], "count": n}`.
 fn list_waiting(call: &mut Call<'_>) -> Result<Served, Answer> {
     let after = decode_query(read_field(&call.request.query, "after").unwrap_or_default());
-    let after = String::from_utf8(after)
-        .ok()
-        .filter(|after| (1..=15).contains(&after.len()) && after.bytes().all(|byte| byte.is_ascii_digit()));
-    let after = after.and_then(|after| after.parse().ok()).ok_or_else(|| Answer::refusal(400))?;
+    if !(1..=15).contains(&after.len()) || !after.iter().all(u8::is_ascii_digit) {
+        return Err(Answer::refusal_with(400, "after is how many reviews the list holds"));
+    }
+    let after = after.iter().fold(0, |number, digit| number * 10 + usize::from(digit - b'0'));
     let memory = &mut *call.ground.memory;
     catch_up(memory);
     let own = Some(&*call.address.id);
@@ -131,28 +131,67 @@ struct Line {
     url: Option<String>,
 }
 
-struct Bar<'a> {
-    id: &'a str,
-    secret: &'a str,
-    /// `/r/<id>/<token>`
-    address: String,
+/// The page of a bar as it is written. A template names a value as `{name}`, a
+/// text of the asset folder as `{name}` or `{group.name}`, and with an `&` before
+/// the name such a text that is written as markup.
+struct Sheet<'a> {
+    out: String,
     /// The object of `words.json`.
     words: &'a Value,
-    files: &'a BarFiles,
-    /// The title of the review and the name of the project, as markup.
-    ask: String,
-    project: String,
-    tabs: Vec<Tab>,
-    line: Line,
-    is_reading: bool,
-    is_finished: bool,
-    /// Whether Compass has a send to answer.
-    is_working: bool,
-    /// Whether the review waits on the human.
-    waits: bool,
-    list: &'a WaitingList,
-    /// The mark of what the bar shows of its review.
-    mark: String,
+    /// Each value as markup, by its name.
+    values: Vec<(&'static str, String)>,
+}
+
+impl Sheet<'_> {
+    /// The value `name`, emptied.
+    fn renew(&mut self, name: &'static str) -> &mut String {
+        let held = self.values.iter().position(|(held, _)| *held == name).unwrap_or_else(|| {
+            self.values.push((name, String::new()));
+            self.values.len() - 1
+        });
+        let value = &mut self.values[held].1;
+        value.clear();
+        value
+    }
+
+    /// Sets `name` to `markup`.
+    fn set(&mut self, name: &'static str, markup: &str) {
+        self.renew(name).push_str(markup);
+    }
+
+    /// Sets `name` to the markup of the held string `text`.
+    fn set_text(&mut self, name: &'static str, text: &str) {
+        escape_into(self.renew(name), text, usize::MAX);
+    }
+
+    fn set_number(&mut self, name: &'static str, number: u64) {
+        // Writing into a `String` cannot fail.
+        let _ = write!(self.renew(name), "{number}");
+    }
+
+    /// Writes `template` when `is_on`.
+    fn put_if(&mut self, is_on: bool, template: &str) {
+        if is_on {
+            self.put(template);
+        }
+    }
+
+    /// Writes `template` with the value of each name in it.
+    fn put(&mut self, template: &str) {
+        let mut parts = template.split('{');
+        self.out.push_str(parts.next().unwrap_or_default());
+        for part in parts {
+            let (name, rest) = part.split_once('}').unwrap_or((part, ""));
+            if let Some((_, value)) = self.values.iter().find(|(held, _)| *held == name) {
+                self.out.push_str(value);
+            } else if let Some(name) = name.strip_prefix('&') {
+                escape_into(&mut self.out, word(self.words, name), usize::MAX);
+            } else {
+                self.out.push_str(word(self.words, name));
+            }
+            self.out.push_str(rest);
+        }
+    }
 }
 
 fn make_bar(call: &mut Call<'_>) -> Result<String, Answer> {
@@ -163,8 +202,7 @@ fn make_bar(call: &mut Call<'_>) -> Result<String, Answer> {
     catch_up(memory);
     let listing = memory.files.list_folder();
     let mut reader = memory.files.read(&listing);
-    let not_found = || Answer::refusal_with(404, "no such review");
-    let (name, request) = reader.find(id).ok_or_else(not_found)?;
+    let (name, request) = reader.find(id).ok_or_else(|| Answer::refusal_with(404, "no such review"))?;
     if !reader.is_located(&request) {
         return Err(Answer::refusal_with(404, "the review's documents cannot be placed"));
     }
@@ -176,34 +214,77 @@ fn make_bar(call: &mut Call<'_>) -> Result<String, Answer> {
     let mark = reader.mark_bar(&name);
     let is_finished = reader.has_ended(&name);
     let is_reading = request.read_only;
-    let address = format!("/r/{id}/{}", review_token(&project.secret, id));
-    let is_working = !is_reading && !is_finished && reader.compass_works(&name);
     if !is_reading && !is_finished {
         mark_seen(&reader, &name);
     }
+    let is_working = !is_reading && !is_finished && reader.compass_works(&name);
+    let token = review_token(&project.secret, id);
+    let line = read_line(&mut reader, &name, &request, is_working, &words, &format!("/r/{id}/{token}"));
+    let tabs = read_tabs(&mut reader, &name, &request, is_finished, &words);
     let title = request.title.as_deref().filter(|title| !strip(title).is_empty()).map(join_words);
     let untitled = if is_reading { "untitled_reading" } else { "untitled_question" };
     let folder = project.vault.parent().and_then(Path::file_name).map(from_os).unwrap_or_default();
-    let bar = Bar {
-        id,
-        secret: &project.secret,
-        words: &words,
-        files: &files,
-        ask: escape(title.as_deref().unwrap_or_else(|| word(&words, untitled))),
-        project: escape(strip(&folder)),
-        tabs: read_tabs(&mut reader, &name, &request, is_finished, &words),
-        line: read_line(&mut reader, &name, &request, is_working, &words, &address),
-        address,
-        is_reading,
-        is_finished,
-        is_working,
-        waits: reader.waits_on_human(&name, &request),
-        list: &memory.list,
-        mark,
-    };
-    let mut out = String::with_capacity(BAR_SIZE + bar.tabs.len() * PANEL_SIZE);
-    bar.draw(&mut out).map_err(|_| Answer::refusal(500))?;
-    Ok(out)
+    let folder = strip(&folder);
+    let waits = reader.waits_on_human(&name, &request);
+    let others = memory.list.count(Some(id));
+
+    let out = String::with_capacity(BAR_SIZE + tabs.len() * PANEL_SIZE);
+    let mut sheet = Sheet { out, words: &words, values: Vec::new() };
+    sheet.set("id", id);
+    sheet.set("token", &token);
+    sheet.set_text("ask", title.as_deref().unwrap_or_else(|| word(&words, untitled)));
+    sheet.set_text("project", folder);
+    sheet.set("finished", if is_finished { " data-finished" } else { "" });
+    sheet.set("reading", if is_reading { " data-read-only" } else { "" });
+    sheet.set("of", if is_reading { "page" } else { "review" });
+    let has_band = matches!(line.state, "working" | "preparing");
+    sheet.set("style", if has_band { &files.band_style } else { &files.style });
+    sheet.set("script", if is_reading { &files.reading_script } else { &files.script });
+    sheet.set_number("waits", others as u64 + u64::from(waits));
+    sheet.set_number("seen", memory.list.version());
+    sheet.set("mark", &mark);
+    sheet.set("own", if waits { r#" data-own="1""# } else { "" });
+    let types = words.get("widget_types").and_then(Value::as_list).unwrap_or_default();
+    let types: Vec<&str> = types.iter().filter_map(Value::as_str).collect();
+    sheet.set_text("types", &types.join(" "));
+
+    sheet.put(concat!(
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" "#,
+        r#"content="width=device-width, initial-scale=1"><title>"#,
+    ));
+    sheet.put_if(others > 0 || waits, "({waits} waiting) ");
+    sheet.put_if(!folder.is_empty(), "{project} - ");
+    sheet.put(r#"{ask}</title><link rel="stylesheet" href="/static/{style}"></head><body{finished}{reading}>"#);
+    sheet.put_if(has_band, r#"<div class="review-band" role="status"><span>Compass is working</span></div>"#);
+    sheet.put(r#"<header class="top">"#);
+    let has_title = is_reading || tabs.iter().any(|tab| tab.is_pair);
+    sheet.put_if(has_title, r#"<h1 class="review-title" title="{ask}">{ask}</h1>"#);
+    let project_line = r#"<p class="project" title="Project folder: {project}">{project}</p>"#;
+    sheet.put_if(!folder.is_empty(), project_line);
+    draw_line(&mut sheet, &line);
+    sheet.put(r#"<div role="tablist" aria-label="Documents of this {of}">"#);
+    for (at, tab) in tabs.iter().enumerate() {
+        sheet.set_number("position", tab.position as u64);
+        sheet.set("title", &tab.title);
+        sheet.set("selected", if at == 0 { "true" } else { "false" });
+        sheet.put(concat!(
+            r#"<button type="button" role="tab" id="tab-{position}" aria-controls="panel-{position}" "#,
+            r#"aria-selected="{selected}" data-document="{position}">{title}</button>"#,
+        ));
+    }
+    sheet.put(r#"</div><span class="spacer"></span>{deck_nav}"#);
+    draw_end_button(&mut sheet, &tabs, is_reading, is_finished, is_working);
+    sheet.put("</header>");
+    draw_waiting(&mut sheet, &memory.list, id, others);
+    for (at, tab) in tabs.iter().enumerate() {
+        if let Some(page) = tab.page.filter(|_| !is_reading) {
+            sheet.set("key", &make_channel_key(&project.secret, id, page));
+        }
+        draw_panel(&mut sheet, tab, at == 0, is_reading, is_finished);
+    }
+    sheet.put_if(!is_reading, r#"<div hidden data-widget-types="{types}"></div>"#);
+    sheet.put(r#"<script src="/static/{script}"></script></body></html>"#);
+    Ok(sheet.out)
 }
 
 /// Marks the review as shown to the human, once.
@@ -247,7 +328,7 @@ fn read_line(
 }
 
 fn say_state(words: &Value, state: &'static str) -> Line {
-    Line { state, words: escape(member(words, "states", state)), url: None }
+    Line { state, words: escape(word(words, &format!("states.{state}"))), url: None }
 }
 
 /// The address by which the bar at `address` leads to that of the review `id`,
@@ -289,15 +370,15 @@ fn tell_finished(words: &Value, following: &Next, activity: &str, address: &str)
 
 /// The line of a review that is not over.
 fn tell_open(words: &Value, is_working: bool, activity: Option<String>, answer: AnswerState) -> Line {
-    match (activity, answer) {
-        (Some(activity), _) if !activity.is_empty() => {
-            Line { state: "working", words: format!("Compass is working: {activity}"), url: None }
-        }
-        (Some(_), _) => say_state(words, "working"),
-        _ if is_working => say_state(words, "working"),
-        (None, AnswerState::SavedWaiting) => say_state(words, "saved"),
-        (None, AnswerState::Taken) => say_state(words, "acting"),
-        (None, AnswerState::Idle) => say_state(words, "open"),
+    let state = match answer {
+        _ if is_working || activity.is_some() => "working",
+        AnswerState::SavedWaiting => "saved",
+        AnswerState::Taken => "acting",
+        AnswerState::Idle => "open",
+    };
+    match activity.filter(|activity| !activity.is_empty()) {
+        Some(activity) => Line { state, words: format!("Compass is working: {activity}"), url: None },
+        None => say_state(words, state),
     }
 }
 
@@ -385,103 +466,98 @@ fn find_stem(file: &str) -> &str {
 
 /// The title that the document `file` at `path` gives itself, on one line: the
 /// `title` of a record or the `<title>` of a page. Empty for one that has none
-/// in its first `most` bytes.
+/// in its first `most` bytes, and read no further than where it ends.
 fn read_document_title(path: &Path, file: &str, most: usize) -> io::Result<String> {
     let file = file.to_lowercase();
-    let read: fn(io::Take<File>) -> io::Result<String> = match () {
-        () if file.ends_with(".md") => read_record_title,
-        () if file.ends_with(".html") => read_page_title,
+    let find: fn(&str, bool) -> Option<String> = match () {
+        () if file.ends_with(".md") => find_record_title,
+        () if file.ends_with(".html") => find_page_title,
         () => return Ok(String::new()),
     };
     fault::tick();
-    read(File::open(path)?.take(most as u64)).map(|title| join_words(&hold(title)))
-}
-
-/// The text of the `<title>` of the page `head`, read no further than its end.
-fn read_page_title(mut head: io::Take<File>) -> io::Result<String> {
+    let mut document = File::open(path)?;
     let mut held = Vec::new();
     loop {
         fault::tick();
-        let part = FIRST_PART.max(held.len() as u64);
-        let read = head.by_ref().take(part).read_to_end(&mut held)?;
-        let title = find_page_title(&String::from_utf8_lossy(&held)).map(unescape);
-        if title.is_some() || read == 0 {
-            return Ok(title.unwrap_or_default());
+        let part = held.len().max(FIRST_PART).min(most - held.len());
+        held.reserve_exact(part);
+        let is_whole = document.by_ref().take(part as u64).read_to_end(&mut held)? < part || held.len() == most;
+        let title = find(&String::from_utf8_lossy(&held), is_whole);
+        if title.is_some() || is_whole {
+            return Ok(join_words(&hold(title.unwrap_or_default())));
         }
     }
 }
 
-/// What the pattern `<title[^>]*>(.*?)</title>` of `web.py` finds in `page`.
-fn find_page_title(page: &str) -> Option<&str> {
+/// What the pattern `<title[^>]*>(.*?)</title>` of `web.py` finds in `page`, a
+/// page or its start.
+fn find_page_title(page: &str, _: bool) -> Option<String> {
     let find = |text: &str, tag: &str| {
         text.match_indices('<').find_map(|(at, _)| Some((at, at + match_start(&text[at..], tag)?)))
     };
     let rest = &page[find(page, "<title")?.1..];
     let text = &rest[rest.find('>')? + 1..];
-    Some(&text[..find(text, "</title>")?.0])
+    Some(unescape(&text[..find(text, "</title>")?.0]))
 }
 
-/// The member `title` of the frontmatter of the record `head`, as
-/// `parse_frontmatter_text` of `vaultlib.py` reads it. Line breaks in it may
-/// read as other spaces. Empty when it is no text or the frontmatter has no end.
-fn read_record_title(head: io::Take<File>) -> io::Result<String> {
-    let mut head = BufReader::new(head);
-    let mut line = Vec::new();
+/// The member `title` of the frontmatter that opens `record`, as
+/// `parse_frontmatter_text` of `vaultlib.py` reads it; line breaks in it may
+/// read as other spaces. Empty when the record opens with no frontmatter or the
+/// member is no text; None when the frontmatter has no end here. `record` is the
+/// start of one unless it `is_whole`.
+fn find_record_title(record: &str, is_whole: bool) -> Option<String> {
+    let mut lines = record.split(ends_line).peekable();
     let mut title = String::new();
     // Whether the lines are those of a block, and whether the last member is
     // `title`; None before the first one.
     let (mut in_block, mut in_title) = (false, None);
     let mut is_first = true;
-    loop {
-        line.clear();
-        fault::tick();
-        if head.read_until(b'\n', &mut line)? == 0 {
-            return Ok(String::new());
+    while let Some(raw) = lines.next() {
+        if lines.peek().is_none() && !is_whole {
+            return None;
         }
-        // `\r\n` reads as two ends with an empty line between them, and only as the
-        // first does an empty line say anything.
-        for raw in String::from_utf8_lossy(&line).split(ends_line) {
-            let words = strip(raw);
-            if mem::take(&mut is_first) {
-                if words != "---" {
-                    return Ok(String::new());
-                }
-                continue;
+        let words = strip(raw);
+        if mem::take(&mut is_first) {
+            if words != "---" {
+                return Some(title);
             }
-            if words == "---" && raw.starts_with('-') {
-                return Ok(title);
-            }
-            in_block &= words.is_empty() || raw.starts_with([' ', '\t']);
-            if in_block {
-                if in_title == Some(true) {
-                    title.push(' ');
-                    title.push_str(words);
-                }
-                continue;
-            }
-            if words.is_empty() || words.starts_with('#') {
-                continue;
-            }
-            if words.starts_with("- ") && in_title.is_some() {
-                if in_title == Some(true) {
-                    title.clear();
-                }
-                continue;
-            }
-            let is_key =
-                |key: &str| !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
-            let Some((key, value)) = raw.split_once(':').filter(|(key, _)| is_key(key)) else {
-                continue;
-            };
-            let value = strip(value);
-            in_block = matches!(value, ">" | "|" | ">+" | "|+" | ">-" | "|-");
-            in_title = Some(key == "title");
+            continue;
+        }
+        if words == "---" && raw.starts_with('-') {
+            return Some(title);
+        }
+        // The empty line that `\r\n` reads as is blank, which ends nothing.
+        in_block &= words.is_empty() || raw.starts_with([' ', '\t']);
+        if in_block {
             if in_title == Some(true) {
-                let is_list = value.starts_with('[') && value.ends_with(']');
-                title = if in_block || is_list { String::new() } else { read_scalar(value).into_owned() };
+                title.push(' ');
+                title.push_str(words);
             }
+            continue;
+        }
+        if words.is_empty() || words.starts_with('#') {
+            continue;
+        }
+        if words.starts_with("- ") && in_title.is_some() {
+            if in_title == Some(true) {
+                title.clear();
+            }
+            continue;
+        }
+        let is_key =
+            |key: &str| !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+        let Some((key, value)) = raw.split_once(':').filter(|(key, _)| is_key(key)) else {
+            continue;
+        };
+        let value = strip(value);
+        in_block = matches!(value, ">" | "|" | ">+" | "|+" | ">-" | "|-");
+        in_title = Some(key == "title");
+        if in_title == Some(true) {
+            let is_list = value.starts_with('[') && value.ends_with(']');
+            title = if in_block || is_list { String::new() } else { read_scalar(value) };
         }
     }
+    None
 }
 
 /// Whether Python's `str.splitlines` ends a line at `c`.
@@ -490,44 +566,39 @@ fn ends_line(c: char) -> bool {
 }
 
 /// `value` without the quotes around it and their escapes.
-fn read_scalar(value: &str) -> Cow<'_, str> {
+fn read_scalar(value: &str) -> String {
     let inside = |quote: char| value.strip_prefix(quote)?.strip_suffix(quote);
     if let Some(inner) = inside('\'') {
-        return inner.replace("''", "'").into();
+        return inner.replace("''", "'");
     }
     let Some(inner) = inside('"') else {
-        return value.into();
+        return value.to_string();
     };
     let mut out = String::with_capacity(inner.len());
     let mut chars = inner.chars().peekable();
     while let Some(c) = chars.next() {
         out.push(if c == '\\' { chars.next_if(|next| matches!(next, '"' | '\\')).unwrap_or(c) } else { c });
     }
-    out.into()
+    out
 }
 
 // The markup.
 
-/// The text `key` of the object `words`.
-fn word<'a>(words: &'a Value, key: &str) -> &'a str {
-    words.get(key).and_then(Value::as_str).unwrap_or_default()
+/// The text that `name` names in the object `words`: a member, or a member of a
+/// group as `group.member`.
+fn word<'a>(words: &'a Value, name: &str) -> &'a str {
+    name.split('.').try_fold(words, |held, key| held.get(key)).and_then(Value::as_str).unwrap_or_default()
 }
 
-/// The text `key` of the object `group` of `words`.
-fn member<'a>(words: &'a Value, group: &str, key: &str) -> &'a str {
-    words.get(group).map_or("", |group| word(group, key))
-}
-
-/// The number `key` of the limits of `words`.
+/// The number `key` of the limits in `words`.
 fn limit(words: &Value, key: &str) -> usize {
     words.get("limits").and_then(|limits| limits.get(key)?.as_position()).unwrap_or_default()
 }
 
-/// The first `most` characters of the held string `text` as markup, as
+/// Appends the first `most` characters of the held string `text` as markup, as
 /// `html.escape` writes them. Half of a surrogate pair is the replacement
 /// character.
-fn escape_start(text: &str, most: usize) -> String {
-    let mut out = String::with_capacity(text.len());
+fn escape_into(out: &mut String, text: &str, most: usize) {
     for code in codes(text).take(most) {
         match char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER) {
             '&' => out.push_str("&amp;"),
@@ -538,6 +609,11 @@ fn escape_start(text: &str, most: usize) -> String {
             c => out.push(c),
         }
     }
+}
+
+fn escape_start(text: &str, most: usize) -> String {
+    let mut out = String::new();
+    escape_into(&mut out, text, most);
     out
 }
 
@@ -545,275 +621,163 @@ fn escape(text: &str) -> String {
     escape_start(text, usize::MAX)
 }
 
-/// `text` when `is_on`, else nothing.
-fn only(is_on: bool, text: &str) -> &str {
-    if is_on { text } else { "" }
+fn draw_line(sheet: &mut Sheet<'_>, line: &Line) {
+    sheet.set("state", line.state);
+    sheet.set("said", &line.words);
+    sheet.put(r#"<p class="review-state" role="status" title="{said}" data-state="{state}""#);
+    if let Some(url) = &line.url {
+        sheet.set("url", url);
+        sheet.put(r#" data-next="{url}">{said} <a href="{url}">"#);
+        sheet.put(if line.state == "handed_off" { "{&waiting_link}</a></p>" } else { "{&next_link}</a></p>" });
+    } else {
+        sheet.put(">{said}</p>");
+    }
 }
 
-impl Bar<'_> {
-    fn word(&self, key: &str) -> &str {
-        word(self.words, key)
+/// The button that ends the review, or that closes a page to read.
+fn draw_end_button(sheet: &mut Sheet<'_>, tabs: &[Tab], is_reading: bool, is_finished: bool, is_working: bool) {
+    let ids: Vec<&Value> = tabs.iter().flat_map(|tab| &tab.open).collect();
+    sheet.set("off", if is_finished || is_working || !ids.is_empty() { " disabled" } else { "" });
+    if is_reading {
+        sheet.put(concat!(
+            r#"<div class="finish"><button type="button" data-action="close" aria-label="{close_label}" "#,
+            r#"title="{close_label}. {close_hint}"{off}>{icons.circle-x}{close_label}</button>"#,
+        ));
+    } else {
+        sheet.put(concat!(
+            r#"<div class="finish" data-open-words="{&open_questions}"><button type="button" class="icon-only" "#,
+            r#"data-action="done" aria-label="{finish_label}" title="{finish_label}"#,
+        ));
+        sheet.put_if(!is_finished, ". {finish_hint}");
+        sheet.put(r#""{off}>{icons.square-check}</button>"#);
+        let first = tabs.iter().find(|tab| !tab.open.is_empty());
+        sheet.set_number("position", first.map_or(0, |tab| tab.position as u64));
+        draw_open_line(sheet, "open-questions-all", &ids);
     }
-
-    fn icon(&self, name: &str) -> &str {
-        member(self.words, "icons", name)
+    if is_finished {
+        sheet.put(r#"<p class="finished" role="status">{&states.closed}</p></div>"#);
+    } else {
+        sheet.put(r#"<p class="done-note" role="status">"#);
+        sheet.put_if(is_working, "Compass is working on your send.");
+        sheet.put("</p></div>");
     }
+}
 
-    fn draw(&self, out: &mut String) -> fmt::Result {
-        let Self { ask, project, files, is_reading, is_finished, .. } = self;
-        let others = self.list.count(Some(self.id));
-        let waits = others + usize::from(self.waits);
-        let has_band = matches!(self.line.state, "working" | "preparing");
-        out.push_str(
-            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" \
-         content=\"width=device-width, initial-scale=1\"><title>",
+/// How many questions are open, the ones of the names `ids`, with a link to the
+/// first, in the document at `position`; hidden with none.
+fn draw_open_line(sheet: &mut Sheet<'_>, class: &str, ids: &[&Value]) {
+    let count = ids.len();
+    let words = if count > 0 { word_open_questions(count, sheet.words) } else { None };
+    sheet.set("class", class);
+    sheet.set_number("count", count as u64);
+    let ids: Vec<String> = ids.iter().filter_map(|id| dumps(id, Form::Line)).collect();
+    sheet.set_text("ids", &ids.join(", "));
+    sheet.set_text("asked", &words.unwrap_or_default());
+    sheet.set("hidden", if count == 0 { " hidden" } else { "" });
+    sheet.put(concat!(
+        r#"<p class="{class}" role="status" data-count="{count}" data-ids="[{ids}]"{hidden}>"#,
+        r##"<span class="open-words">{asked}</span> <a href="#" data-go="first-question" "##,
+        r#"data-document="{position}">{open_go_words}</a></p>"#,
+    ));
+}
+
+/// The list of the `count` reviews but `own` that wait on the human, the newest
+/// of them as links.
+fn draw_waiting(sheet: &mut Sheet<'_>, list: &WaitingList, own: &str, count: usize) {
+    sheet.set_number("count", count as u64);
+    sheet.put(concat!(
+        r#"<nav class="waiting-on-you" data-count="{count}"{own} data-seen="{seen}" data-at="{mark}" "#,
+        r#"aria-label="Reviews waiting on you""#,
+    ));
+    if count == 0 {
+        return sheet.put(" hidden></nav>");
+    }
+    sheet.put("><p>{&waiting_head} ({count})</p><ul>");
+    let mut shown = 0;
+    for Waiting { id, title, .. } in list.list(Some(own), 0) {
+        if is_listed(id) {
+            shown += 1;
+            sheet.set("other", id);
+            sheet.set_text("title", title);
+            sheet.put(r#"<li><a href="/r/{id}/{token}?go={other}{&landing}">{title}</a></li>"#);
+        }
+    }
+    sheet.put("</ul>");
+    sheet.put_if(count > shown, r#"<button type="button">{waiting_more}</button>"#);
+    sheet.put("</nav>");
+}
+
+/// The document of `tab`, with the controls that answer it.
+fn draw_panel(sheet: &mut Sheet<'_>, tab: &Tab, is_selected: bool, is_reading: bool, is_finished: bool) {
+    sheet.set_number("position", tab.position as u64);
+    sheet.set("title", &tab.title);
+    sheet.set("hidden", if is_selected { "" } else { " hidden" });
+    sheet.put(concat!(
+        r#"<section role="tabpanel" id="panel-{position}" aria-labelledby="tab-{position}" "#,
+        r#"data-document="{position}"{hidden}><div class="stage">"#,
+    ));
+    if let Some(page) = tab.page {
+        sheet.set_number("page", page as u64);
+        sheet.put(
+            r#"<iframe src="/r/{id}/{page}/{token}" title="{title}" sandbox="{&page_sandbox}" allow="{&page_allow}""#,
         );
-        if waits > 0 {
-            write!(out, "({waits} waiting) ")?;
-        }
-        if !project.is_empty() {
-            write!(out, "{project} - ")?;
-        }
-        write!(
-            out,
-            r#"{ask}</title><link rel="stylesheet" href="/static/{}"></head><body{}{}>{}<header class="top">"#,
-            if has_band { &files.band_style } else { &files.style },
-            only(*is_finished, " data-finished"),
-            only(*is_reading, " data-read-only"),
-            only(has_band, r#"<div class="review-band" role="status"><span>Compass is working</span></div>"#),
-        )?;
-        if *is_reading || self.tabs.iter().any(|tab| tab.is_pair) {
-            write!(out, r#"<h1 class="review-title" title="{ask}">{ask}</h1>"#)?;
-        }
-        if !project.is_empty() {
-            write!(out, r#"<p class="project" title="Project folder: {project}">{project}</p>"#)?;
-        }
-        self.draw_line(out)?;
-        let of = if *is_reading { "page" } else { "review" };
-        write!(out, r#"<div role="tablist" aria-label="Documents of this {of}">"#)?;
-        for (at, Tab { position, title, .. }) in self.tabs.iter().enumerate() {
-            write!(
-                out,
-                "<button type=\"button\" role=\"tab\" id=\"tab-{position}\" aria-controls=\"panel-{position}\" \
-                 aria-selected=\"{}\" data-document=\"{position}\">{title}</button>",
-                at == 0,
-            )?;
-        }
-        write!(out, r#"</div><span class="spacer"></span>{}"#, self.word("deck_nav"))?;
-        self.draw_end_button(out)?;
-        out.push_str("</header>");
-        self.draw_waiting(out, others)?;
-        for (at, tab) in self.tabs.iter().enumerate() {
-            self.draw_panel(out, tab, at == 0)?;
-        }
-        if !is_reading {
-            out.push_str(r#"<div hidden data-widget-types=""#);
-            let types = self.words.get("widget_types").and_then(Value::as_list).unwrap_or_default();
-            for (at, name) in types.iter().filter_map(Value::as_str).enumerate() {
-                write!(out, "{}{}", only(at > 0, " "), escape(name))?;
-            }
-            out.push_str(r#""></div>"#);
-        }
-        let script = if *is_reading { &files.reading_script } else { &files.script };
-        write!(out, r#"<script src="/static/{script}"></script></body></html>"#)
+        sheet.put_if(!is_reading, r#" data-channel="{key}""#);
+        sheet.put("></iframe></div>");
+    } else {
+        sheet.put(r#"<div class="decision">"#);
+        let ask = r#"<span class="callout">You decide</span><p class="question">{ask}</p>"#;
+        sheet.put_if(!is_reading, ask);
+        sheet.put(r#"<p class="record">{title}</p></div></div>"#);
+    }
+    if is_reading {
+        return sheet.put("</section>");
     }
 
-    fn draw_line(&self, out: &mut String) -> fmt::Result {
-        let Line { state, words, url } = &self.line;
-        write!(out, r#"<p class="review-state" role="status" title="{words}" data-state="{state}""#)?;
-        let Some(url) = url else {
-            return write!(out, ">{words}</p>");
-        };
-        let link = escape(self.word(if *state == "handed_off" { "waiting_link" } else { "next_link" }));
-        write!(out, r#" data-next="{url}">{words} <a href="{url}">{link}</a></p>"#)
-    }
-
-    /// The button that ends the review, or that closes a page to read.
-    fn draw_end_button(&self, out: &mut String) -> fmt::Result {
-        let is_finished = self.is_finished;
-        if self.is_reading {
-            let label = self.word("close_label");
-            write!(
-                out,
-                "<div class=\"finish\"><button type=\"button\" data-action=\"close\" aria-label=\"{label}\" \
-                 title=\"{label}. {}\"{}>{}{label}</button>",
-                self.word("close_hint"),
-                only(is_finished, " disabled"),
-                self.icon("circle-x"),
-            )?;
-        } else {
-            let first = self.tabs.iter().find(|tab| !tab.open.is_empty());
-            let label = self.word("finish_label");
-            write!(
-                out,
-                "<div class=\"finish\" data-open-words=\"{}\"><button type=\"button\" class=\"icon-only\" \
-                 data-action=\"done\" aria-label=\"{label}\" title=\"{label}{}{}\"{}>{}</button>",
-                escape(self.word("open_questions")),
-                only(!is_finished, ". "),
-                only(!is_finished, self.word("finish_hint")),
-                only(is_finished || self.is_working || first.is_some(), " disabled"),
-                self.icon("square-check"),
-            )?;
-            let ids = self.tabs.iter().flat_map(|tab| &tab.open);
-            self.draw_open_line(out, "open-questions-all", first.map_or(0, |tab| tab.position), ids)?;
-        }
-        if is_finished {
-            let closed = escape(member(self.words, "states", "closed"));
-            write!(out, r#"<p class="finished" role="status">{closed}</p></div>"#)
-        } else {
-            let note = only(self.is_working, "Compass is working on your send.");
-            write!(out, r#"<p class="done-note" role="status">{note}</p></div>"#)
-        }
-    }
-
-    /// How many questions are open, with a link to the first, in the document at
-    /// `position`; hidden with none.
-    fn draw_open_line<'v>(
-        &self,
-        out: &mut String,
-        class: &str,
-        position: usize,
-        ids: impl Iterator<Item = &'v Value> + Clone,
-    ) -> fmt::Result {
-        let count = ids.clone().count();
-        write!(out, r#"<p class="{class}" role="status" data-count="{count}" data-ids="["#)?;
-        for (at, id) in ids.enumerate() {
-            write!(out, "{}{}", only(at > 0, ", "), escape(&dumps(id, Form::Line).unwrap_or_default()))?;
-        }
-        let words = if count > 0 { word_open_questions(count, self.words) } else { None };
-        write!(
-            out,
-            "]\"{}><span class=\"open-words\">{}</span> <a href=\"#\" data-go=\"first-question\" \
-             data-document=\"{position}\">{}</a></p>",
-            only(count == 0, " hidden"),
-            escape(&words.unwrap_or_default()),
-            self.word("open_go_words"),
-        )
-    }
-
-    /// The list of the `count` other reviews that wait on the human, the newest
-    /// of them as links.
-    fn draw_waiting(&self, out: &mut String, count: usize) -> fmt::Result {
-        write!(
-            out,
-            "<nav class=\"waiting-on-you\" data-count=\"{count}\"{} data-seen=\"{}\" data-at=\"{}\" \
-             aria-label=\"Reviews waiting on you\"",
-            only(self.waits, r#" data-own="1""#),
-            self.list.version(),
-            self.mark,
-        )?;
-        if count == 0 {
-            out.push_str(" hidden></nav>");
-            return Ok(());
-        }
-        write!(out, "><p>{} ({count})</p><ul>", escape(self.word("waiting_head")))?;
-        let landing = escape(self.word("landing"));
-        let mut shown = 0;
-        for Waiting { id, title, .. } in self.list.list(Some(self.id), 0) {
-            if is_listed(id) {
-                shown += 1;
-                write!(out, r#"<li><a href="{}?go={id}{landing}">{}</a></li>"#, self.address, escape(title))?;
-            }
-        }
-        out.push_str("</ul>");
-        if count > shown {
-            write!(out, r#"<button type="button">{}</button>"#, self.word("waiting_more"))?;
-        }
-        out.push_str("</nav>");
-        Ok(())
-    }
-
-    /// The document of `tab`, with the controls that answer it.
-    fn draw_panel(&self, out: &mut String, tab: &Tab, is_selected: bool) -> fmt::Result {
-        let Tab { position, title, .. } = tab;
-        write!(
-            out,
-            "<section role=\"tabpanel\" id=\"panel-{position}\" aria-labelledby=\"tab-{position}\" \
-             data-document=\"{position}\"{}><div class=\"stage\">",
-            only(!is_selected, " hidden"),
-        )?;
-        if let Some(page) = tab.page {
-            let (id, token) = (self.id, self.address.rsplit('/').next().unwrap_or_default());
-            write!(
-                out,
-                r#"<iframe src="/r/{id}/{page}/{token}" title="{title}" sandbox="{}" allow="{}""#,
-                self.word("page_sandbox"),
-                self.word("page_allow"),
-            )?;
-            if !self.is_reading {
-                write!(out, r#" data-channel="{}""#, make_channel_key(self.secret, id, page))?;
-            }
-            out.push_str("></iframe></div>");
-        } else {
-            out.push_str(r#"<div class="decision">"#);
-            if !self.is_reading {
-                write!(out, r#"<span class="callout">You decide</span><p class="question">{}</p>"#, self.ask)?;
-            }
-            write!(out, r#"<p class="record">{title}</p></div></div>"#)?;
-        }
-        if !self.is_reading {
-            self.draw_controls(out, tab)?;
-        }
-        out.push_str("</section>");
-        Ok(())
-    }
-
-    fn draw_controls(&self, out: &mut String, tab: &Tab) -> fmt::Result {
-        let Tab { position, verdict, is_settled, open, .. } = tab;
-        let off = only(self.is_finished, " disabled");
-        let pencil = self.icon("pencil-line");
-        write!(
-            out,
-            "<div class=\"controls\"><label><span class=\"sr\">What should change?</span><textarea rows=\"1\" \
-             placeholder=\"What should change\" data-document=\"{position}\"{off}></textarea></label>\
-             <div class=\"answer\">",
-        )?;
-        let is_approve_off = self.is_finished || !open.is_empty();
-        for (word, label, icon, off) in [
-            (Verdict::Approved, "approve_label", self.icon("thumbs-up"), only(is_approve_off, " disabled")),
-            (Verdict::Changes, "changes_label", pencil, off),
-        ] {
-            write!(
-                out,
-                "<button type=\"button\" class=\"icon-only\" data-action=\"{}\" data-document=\"{position}\" \
-                 aria-label=\"{label}\" title=\"{label}. {}\"{off}{}>{icon}</button>",
-                if word == Verdict::Approved { "approve" } else { "changes" },
-                self.word("answer_hint"),
-                only(*is_settled && *verdict == Some(word), r#" data-sent="true" aria-disabled="true""#),
-                label = self.word(label),
-            )?;
-        }
-        write!(
-            out,
-            "</div><button type=\"button\" class=\"icon-only\" data-action=\"open\" data-document=\"{position}\" \
-             aria-label=\"Open in your Markdown editor\" title=\"Open in your Markdown editor\">{}</button>\
-             <button type=\"button\" class=\"edit-here\" data-action=\"edit\" data-document=\"{position}\" \
-             title=\"Show the record's Markdown here and edit it\"{off}>{pencil}{}</button><p class=\"state\" \
-             role=\"status\" aria-live=\"polite\"",
-            self.icon("file-pen-line"),
-            self.word("edit_label"),
-        )?;
-        if let Some(verdict) = verdict {
-            let settled = only(!is_settled, r#" data-settled="false""#);
-            write!(out, r#" data-phase="sent" data-verdict="{}"{settled}"#, verdict.as_str())?;
-        }
-        let sent = verdict.map_or("", |verdict| member(self.words, "verdicts", verdict.as_str()));
-        write!(out, ">{}</p>", escape(sent))?;
-        self.draw_open_line(out, "open-questions", *position, open.iter())?;
-        write!(
-            out,
-            "<p class=\"aside\" role=\"status\"></p></div><div class=\"editor\" hidden data-document=\"{position}\">\
-             <div class=\"editor-panes\"><label><span class=\"sr\">Markdown of this record</span>\
-             <textarea spellcheck=\"false\" data-document=\"{position}\"></textarea></label>\
-             <div class=\"editor-preview\" role=\"region\" aria-label=\"Preview of this Markdown as it will read\" \
-             tabindex=\"0\" data-document=\"{position}\"></div></div><div class=\"editor-bar\">\
-             <button type=\"button\" data-action=\"save-record\" data-document=\"{position}\">Save</button>\
-             <button type=\"button\" data-action=\"reload-record\" data-document=\"{position}\" \
-             title=\"Replace the text here with the record as it is now\">Discard my text and reload</button>\
-             <button type=\"button\" data-action=\"close-record\" data-document=\"{position}\">Close</button>\
-             <p class=\"editor-state\" role=\"status\" aria-live=\"polite\"></p></div></div>",
-        )
-    }
+    let held_by = |word| if tab.is_settled && tab.verdict == Some(word) { HELD } else { "" };
+    sheet.set("off", if is_finished { " disabled" } else { "" });
+    sheet.set("approve_off", if is_finished || !tab.open.is_empty() { " disabled" } else { "" });
+    sheet.set("approved", held_by(Verdict::Approved));
+    sheet.set("changed", held_by(Verdict::Changes));
+    sheet.put(concat!(
+        r#"<div class="controls"><label><span class="sr">What should change?</span><textarea rows="1" "#,
+        r#"placeholder="What should change" data-document="{position}"{off}></textarea></label>"#,
+        r#"<div class="answer"><button type="button" class="icon-only" data-action="approve" "#,
+        r#"data-document="{position}" aria-label="{approve_label}" "#,
+        r#"title="{approve_label}. {answer_hint}"{approve_off}{approved}>{icons.thumbs-up}</button>"#,
+        r#"<button type="button" class="icon-only" data-action="changes" data-document="{position}" "#,
+        r#"aria-label="{changes_label}" "#,
+        r#"title="{changes_label}. {answer_hint}"{off}{changed}>{icons.pencil-line}</button></div>"#,
+        r#"<button type="button" class="icon-only" data-action="open" data-document="{position}" "#,
+        r#"aria-label="Open in your Markdown editor" "#,
+        r#"title="Open in your Markdown editor">{icons.file-pen-line}</button><button type="button" "#,
+        r#"class="edit-here" data-action="edit" data-document="{position}" "#,
+        r#"title="Show the record's Markdown here and edit it"{off}>{icons.pencil-line}{edit_label}</button>"#,
+        r#"<p class="state" role="status" aria-live="polite""#,
+    ));
+    sheet.put(match tab.verdict {
+        Some(Verdict::Approved) => r#" data-phase="sent" data-verdict="approved""#,
+        Some(Verdict::Changes) => r#" data-phase="sent" data-verdict="changes""#,
+        None => "",
+    });
+    sheet.put_if(tab.verdict.is_some() && !tab.is_settled, r#" data-settled="false""#);
+    sheet.put(match tab.verdict {
+        Some(Verdict::Approved) => ">{&verdicts.approved}</p>",
+        Some(Verdict::Changes) => ">{&verdicts.changes}</p>",
+        None => "></p>",
+    });
+    draw_open_line(sheet, "open-questions", &tab.open.iter().collect::<Vec<_>>());
+    sheet.put(concat!(
+        r#"<p class="aside" role="status"></p></div><div class="editor" hidden data-document="{position}">"#,
+        r#"<div class="editor-panes"><label><span class="sr">Markdown of this record</span>"#,
+        r#"<textarea spellcheck="false" data-document="{position}"></textarea></label><div class="editor-preview" "#,
+        r#"role="region" aria-label="Preview of this Markdown as it will read" tabindex="0" "#,
+        r#"data-document="{position}"></div></div><div class="editor-bar"><button type="button" "#,
+        r#"data-action="save-record" data-document="{position}">Save</button><button type="button" "#,
+        r#"data-action="reload-record" data-document="{position}" "#,
+        r#"title="Replace the text here with the record as it is now">Discard my text and reload</button>"#,
+        r#"<button type="button" data-action="close-record" data-document="{position}">Close</button>"#,
+        r#"<p class="editor-state" role="status" aria-live="polite"></p></div></div></section>"#,
+    ));
 }
 
 /// The key that the bar's frame of the page at `position` and the page in it
