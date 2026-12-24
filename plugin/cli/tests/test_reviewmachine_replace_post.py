@@ -187,8 +187,6 @@ def test_a_handover_loses_no_note_and_answers_the_wait_once(world, copies):
     assert len(lines) == len(set(lines)) == len(notes), (len(notes), lines)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="the review service has no route for what a page sends")
 def test_what_a_page_sends_after_a_handover_is_stored_and_answers_the_wait(world, copies):
     """Adversarial where: the service that takes over serves the page and
     refuses, or loses, the notes and the send the page posts to it."""

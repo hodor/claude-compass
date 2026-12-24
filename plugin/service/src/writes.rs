@@ -1,5 +1,1210 @@
-//! What a page and the bar send, saved.
+//! What a page and the bar send, saved: the messages of a page, a verdict, a
+//! Finish and a Close. The rules are those of `save_message` in `reviewserve.py`
+//! and of the writers in `reviewlib.py`. A post holds the review's answer lock
+//! from the look at whether the review is over to its last write, so none meets a
+//! Finish; the lock of a notes file is taken after it, and that of the sends
+//! last.
 
-use crate::routes::Route;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+use std::{fs, mem};
 
-pub const ROUTES: &[Route] = &[];
+use crate::assets::Assets;
+use crate::locks::{Fault, LOCK_TIME, REST, TRIES, name_of, refusal, take_turn, write_new, write_whole};
+use crate::pytext::read_number;
+use crate::pyvalue::{self, Form, Members, Value, codes, dumps, loads_strict, write_string};
+use crate::review::{page_fields, word_open_questions};
+use crate::routes::{Access, Body, Call, Lane, Route, Run, Served, Shape};
+use crate::server::Answer;
+use crate::session::{Mark, Page, hold_within, is_true, message_key};
+use crate::status::read_moment;
+use crate::waiting::{Project, Reader, Request, Verdict, beside, join_words, read_object as read_file, strip};
+use crate::{fault, order, record};
+
+/// The most bytes of a body that holds notes or a record, and of the others.
+const TEXT_BODY: u64 = 4 * 1024 * 1024;
+const BAR_BODY: u64 = 1024 * 1024;
+/// The most lists and objects of a body inside one another: Python writes a file
+/// of fewer than a thousand.
+const MAX_DEPTH: usize = 500;
+
+const fn row(method: &'static str, shape: Shape, lane: Lane, body: Body, run: Run) -> Route {
+    Route { method, shape, access: Access::Token, lane, body, run }
+}
+
+pub const ROUTES: &[Route] = &[
+    row("POST", Shape::Page("message"), Lane::Write, Body::Open(TEXT_BODY), |call| answer(take_message(call))),
+    row("POST", Shape::Bar("verdict"), Lane::Write, Body::Open(BAR_BODY), |call| answer(take_verdict(call))),
+    row("POST", Shape::Bar("done"), Lane::Write, Body::Open(BAR_BODY), |call| answer(take_done(call))),
+    row("POST", Shape::Bar("close"), Lane::Write, Body::Open(BAR_BODY), |call| answer(take_close(call))),
+    row("POST", Shape::Bar("record"), Lane::Write, Body::Open(TEXT_BODY), |call| answer(record::save(call))),
+    row("GET", Shape::Bar("record"), Lane::Read, Body::None, |call| answer(record::load(call))),
+];
+
+/// The answer of a route, from the JSON of its body or from why there is none.
+#[inline(never)]
+fn answer(made: Result<String, Fault>) -> Result<Served, Answer> {
+    match made {
+        Ok(body) => Ok(Served::Answer(Answer::json(body))),
+        Err(fault) => Err(Answer::refusal_with(fault.status, &fault.words)),
+    }
+}
+
+pub fn refuse<T>(status: u16, words: &str) -> Result<T, Fault> {
+    Err(refusal(status, words))
+}
+
+fn as_text(text: &str) -> Value {
+    Value::Str(text.to_string())
+}
+
+fn as_number(number: u64) -> Value {
+    Value::Int(number.to_string().into())
+}
+
+/// Sets the member `key`: one that is held keeps its place.
+#[inline(never)]
+fn set(members: &mut Members, key: &str, value: Value) {
+    members.insert(key.to_string(), value);
+}
+
+/// The members of the object that `json`, a text of this module, writes.
+fn make_members(json: &str) -> Members {
+    match pyvalue::loads(json) {
+        Some(Value::Dict(ref mut members)) => mem::take(members),
+        _ => Members::default(),
+    }
+}
+
+/// The text of the member `key` of `value`.
+#[inline(never)]
+pub fn read_named<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str)
+}
+
+// -- what a request is for ----------------------------------------------------
+
+/// The name of the request file of the review `id`, and its request.
+pub fn find_review(reader: &mut Reader<'_>, id: &str) -> Result<(String, Arc<Request>), Fault> {
+    reader.find(id).ok_or_else(|| refusal(404, "no such review"))
+}
+
+/// `find_review` of a review that is not over, as a reading of its own finds it.
+pub fn find_open(files: &mut Project, id: &str) -> Result<(String, Arc<Request>), Fault> {
+    let listing = files.list_folder();
+    let mut reader = files.read(&listing);
+    let found = find_review(&mut reader, id)?;
+    refuse_ended(&mut reader, &found.0)?;
+    Ok(found)
+}
+
+fn refuse_ended(reader: &mut Reader<'_>, name: &str) -> Result<(), Fault> {
+    if reader.has_ended(name) { refuse(410, "the review is closed") } else { Ok(()) }
+}
+
+/// Refuses a write to a page to read.
+pub fn refuse_reading(request: &Request) -> Result<(), Fault> {
+    if request.read_only { refuse(409, "This page is for reading; there is nothing to answer.") } else { Ok(()) }
+}
+
+/// Runs `act`, which gives the body of the answer, on a reading of the review
+/// folder made under the answer lock of the review of the request file `name`,
+/// once it is seen that the review is not over.
+pub fn answer_review(
+    files: &mut Project,
+    name: &str,
+    act: &mut dyn FnMut(&mut Reader<'_>) -> Result<String, Fault>,
+) -> Result<String, Fault> {
+    let _turn = take_turn(&files.review_folder().join(beside(name, ".answer")))?;
+    let listing = files.list_folder();
+    let mut reader = files.read(&listing);
+    refuse_ended(&mut reader, name)?;
+    act(&mut reader)
+}
+
+/// The position that 1 to 6 digits write.
+pub fn read_digits(text: &[u8]) -> Option<usize> {
+    let is_position = (1..=6).contains(&text.len()) && text.iter().all(u8::is_ascii_digit);
+    std::str::from_utf8(text).ok().filter(|_| is_position)?.parse().ok()
+}
+
+/// The position of the listed document that `body` names.
+pub fn read_position(body: &Value, request: &Request) -> Result<usize, Fault> {
+    match body.get("document").filter(|position| position.is_int()) {
+        None => refuse(400, "document is the position of a listed document, a whole number"),
+        Some(position) => match position.as_position().filter(|&position| position < request.files.len()) {
+            None => refuse(404, "the review has no such document"),
+            Some(position) => Ok(position),
+        },
+    }
+}
+
+/// Whether more than `MAX_DEPTH` lists and objects of `text` are open at once.
+fn is_too_deep(text: &str) -> bool {
+    let (mut depth, mut in_string, mut is_escaped) = (0_usize, false, false);
+    text.bytes().any(|byte| {
+        match byte {
+            _ if is_escaped => is_escaped = false,
+            b'\\' => is_escaped = in_string,
+            b'"' => in_string = !in_string,
+            _ if in_string => {}
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth > MAX_DEPTH
+    })
+}
+
+/// The value that the bytes of a body hold.
+fn read_body(body: Vec<u8>) -> Result<Value, Fault> {
+    let text = std::str::from_utf8(&body).ok().filter(|text| !is_too_deep(text));
+    text.and_then(loads_strict).ok_or_else(|| refusal(400, "the body is not JSON"))
+}
+
+/// The object in `body`, which holds no member outside `keys` and, with
+/// `is_exact`, each of them.
+pub fn read_object(body: Vec<u8>, keys: &[&str], is_exact: bool) -> Result<Value, Fault> {
+    let body = read_body(body)?;
+    match &body {
+        Value::Dict(members)
+            if members.iter().all(|(key, _)| keys.contains(&key.as_str()))
+                && (!is_exact || members.len() == keys.len()) =>
+        {
+            Ok(body)
+        }
+        _ => refuse(400, &format!("the body is an object holding {} only", keys.join(", "))),
+    }
+}
+
+// -- the notes file -----------------------------------------------------------
+
+/// The document whose page sends a message.
+struct Document<'a> {
+    review: &'a Path,
+    id: &'a str,
+    position: usize,
+    file: &'a str,
+}
+
+impl Document<'_> {
+    fn notes_path(&self) -> PathBuf {
+        self.review.join(format!("{}.notes.{}.json", self.id, self.position))
+    }
+
+    /// Names this document in a file about it.
+    fn mark(&self, body: &mut Members) {
+        set(body, "id", as_text(self.id));
+        set(body, "index", as_number(self.position as u64));
+        set(body, "file", as_text(self.file));
+    }
+}
+
+fn is_not_whole(path: &Path) -> Fault {
+    Fault::refused(format!("{} is absent or not yet whole", name_of(path)))
+}
+
+/// The object of the notes file `path`, None for one that is not there. A file
+/// that another writer has not finished, or holds, is read again for a second.
+pub fn read_notes(path: &Path) -> Result<Option<Value>, Fault> {
+    fault::tick();
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    for left in (0..TRIES).rev() {
+        if let Ok(Some(body)) = read_file(path)
+            && matches!(body.get("notes"), Some(Value::List(_)))
+        {
+            return Ok(Some(body));
+        }
+        if left > 0 {
+            fault::rest(REST);
+        }
+    }
+    Err(is_not_whole(path))
+}
+
+/// Reads the notes file of `document` in its turn, lets `change` change what it
+/// holds, writes it, and looks that it is there whole.
+fn change_notes(
+    document: &Document<'_>,
+    change: &mut dyn FnMut(&mut Members) -> Result<(), Fault>,
+) -> Result<(), Fault> {
+    let path = document.notes_path();
+    let _turn = take_turn(&path)?;
+    let mut body = make_members(
+        r#"{"id": null, "index": null, "file": null, "notes": [], "draft": "", "status": null, "tour": []}"#,
+    );
+    if let Some(Value::Dict(held)) = &mut read_notes(&path)? {
+        move_members(held, &mut body);
+    }
+    document.mark(&mut body);
+    change(&mut body)?;
+    let text = write_json(&Value::Dict(body))?;
+    write_whole(&path, &text)?;
+    fault::tick();
+    if fs::read(&path).is_ok_and(|held| held == text.as_bytes()) {
+        return Ok(());
+    }
+    read_notes(&path)?.map(drop).ok_or_else(|| is_not_whole(&path))
+}
+
+/// Moves the members of `from` to `to`.
+fn move_members(from: &mut Members, to: &mut Members) {
+    let keys: Vec<String> = from.iter().map(|(key, _)| key.clone()).collect();
+    for key in keys {
+        let value = take_out(from, &key);
+        to.insert(key, value);
+    }
+}
+
+/// `value` as a review file holds it.
+fn write_json(value: &Value) -> Result<String, Fault> {
+    let words = "the text holds a character that cannot be stored (surrogates not allowed)";
+    dumps(value, Form::Indented).ok_or_else(|| Fault::refused(words.into()))
+}
+
+/// `write_json` of the object of `members`, which stays with its owner.
+fn write_members(members: &mut Members) -> Result<String, Fault> {
+    let mut object = Value::Dict(mem::take(members));
+    let text = write_json(&object);
+    if let Value::Dict(held) = &mut object {
+        *members = mem::take(held);
+    }
+    text
+}
+
+/// The member `key` of an object, which is `null` from then on.
+fn take_out(members: &mut Members, key: &str) -> Value {
+    members.get_mut(key).map_or(Value::Null, |value| mem::replace(value, Value::Null))
+}
+
+/// The list that the member `key` is, empty when it is none.
+fn take_list(members: &mut Members, key: &str) -> Vec<Value> {
+    match members.get_mut(key) {
+        Some(Value::List(items)) => mem::take(items),
+        _ => Vec::new(),
+    }
+}
+
+/// The object that the member `key` is, empty when it is none.
+fn take_object(members: &mut Members, key: &str) -> Members {
+    match members.get_mut(key) {
+        Some(Value::Dict(held)) => mem::take(held),
+        _ => Members::default(),
+    }
+}
+
+/// The time now, as Python's `isoformat` writes it in UTC.
+fn format_now() -> String {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    format_time(now.as_micros() as i64)
+}
+
+/// The time `micros`, in microseconds since the epoch, as Python's `isoformat`
+/// writes it in UTC.
+pub fn format_time(micros: i64) -> String {
+    let (seconds, micros) = (micros.div_euclid(1_000_000), micros.rem_euclid(1_000_000));
+    let (days, second) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
+    // Counted from 0000-03-01, so that a leap day ends its year.
+    let days = days + 719_468;
+    let (era, of_era) = (days.div_euclid(146_097), days.rem_euclid(146_097));
+    let year = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let of_year = of_era - (365 * year + year / 4 - year / 100);
+    let month = (5 * of_year + 2) / 153;
+    let day = of_year - (153 * month + 2) / 5 + 1;
+    let month = if month < 10 { month + 3 } else { month - 9 };
+    let year = year + era * 400 + i64::from(month <= 2);
+    let (hour, minute, second) = (second / 3600, second / 60 % 60, second % 60);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{micros:06}+00:00")
+}
+
+// -- the notes of a page ------------------------------------------------------
+
+fn id_of(note: &Value) -> Option<&str> {
+    read_named(note, "id")
+}
+
+/// When a message was written, in microseconds since the epoch; None and the text
+/// of its time for one whose time cannot be read, which comes before the others.
+fn read_time(message: &Value) -> (Option<i64>, String) {
+    let at = message.get("at");
+    match (read_moment(at), at) {
+        (Some(seconds), _) => (Some((seconds * 1e6).round() as i64), String::new()),
+        (None, Some(Value::Str(text))) => (None, text.clone()),
+        (None, Some(at)) if is_true(at) => (None, dumps(at, Form::Line).unwrap_or_default()),
+        _ => (None, String::new()),
+    }
+}
+
+/// A copy of `value`.
+fn copy(value: &Value) -> Value {
+    dumps(value, Form::Line).and_then(|text| pyvalue::loads(&text)).unwrap_or(Value::Null)
+}
+
+/// Adds to `messages` those of `others` that it does not hold, and puts all in
+/// the order of their times.
+pub fn merge_messages(messages: &mut Vec<Value>, others: &[Value]) {
+    let mut seen: HashSet<Mark> = messages.iter().map(message_key).collect();
+    for message in others {
+        if matches!(message, Value::Dict(_)) && seen.insert(message_key(message)) {
+            messages.push(copy(message));
+        }
+    }
+    let mut timed: Vec<_> = messages.drain(..).map(|message| (read_time(&message), message)).collect();
+    order::sort_by(&mut timed, |(a, _), (b, _)| a.cmp(b));
+    messages.extend(timed.into_iter().map(|(_, message)| message));
+}
+
+/// The messages that the notes name as removed, each once as its author and its
+/// time, with their keys.
+fn read_removed(notes: [&Value; 2]) -> (Vec<Value>, HashSet<Mark>) {
+    let (mut found, mut keys) = (Vec::new(), HashSet::new());
+    for entry in notes.iter().filter_map(|note| note.get("removed")?.as_list()).flatten() {
+        let part = |key| read_named(entry, key).filter(|part| !part.is_empty());
+        if let (Some(author), Some(at)) = (part("author"), part("at"))
+            && keys.insert(message_key(entry))
+        {
+            let mut one = Members::default();
+            set(&mut one, "author", as_text(author));
+            set(&mut one, "at", as_text(at));
+            found.push(Value::Dict(one));
+        }
+    }
+    (found, keys)
+}
+
+/// Whether `message` has an author and a time that `removed` names.
+fn is_removed(message: &Value, removed: &HashSet<Mark>) -> bool {
+    let has = |key| message.get(key).is_some_and(is_true);
+    has("author") && has("at") && removed.contains(&message_key(message))
+}
+
+/// Whether a note of the file and one of a page are one note: they have the same
+/// first message that neither removed or, when one has none, the same card and
+/// quote.
+fn is_same_note(have: &Value, note: &Value) -> bool {
+    let (_, removed) = read_removed([have, note]);
+    let find_first = |note: &Value| {
+        let messages = note.get("messages").and_then(Value::as_list).unwrap_or_default().iter();
+        let left = messages.filter(|message| matches!(message, Value::Dict(_)) && !is_removed(message, &removed));
+        left.min_by_key(|message| read_time(message)).map(message_key)
+    };
+    if let (Some(one), Some(other)) = (find_first(have), find_first(note)) {
+        return one == other;
+    }
+    ["card_id", "quote"].iter().all(|key| {
+        let read = |note: &Value| note.get("anchor").and_then(|anchor| dumps(anchor.get(key)?, Form::Sorted));
+        read(have).unwrap_or_else(|| "null".into()) == read(note).unwrap_or_else(|| "null".into())
+    })
+}
+
+/// The place of each note by its id.
+#[inline(never)]
+fn index(notes: &[Value]) -> HashMap<String, usize> {
+    notes.iter().enumerate().filter_map(|(at, note)| Some((id_of(note)?.to_string(), at))).collect()
+}
+
+/// The ids that the notes of a page have in the file where another note holds
+/// their own: those of `page.id_map`, and those that `added` gives.
+struct Names<'a> {
+    page: &'a Page,
+    added: Vec<(String, String)>,
+}
+
+impl Names<'_> {
+    fn get(&self, id: &str) -> Option<&str> {
+        let added = || self.added.iter().find(|(held, _)| held == id).map(|(_, file_id)| file_id);
+        self.page.id_map.get(id).or_else(added).map(String::as_str)
+    }
+
+    fn taken(&self) -> impl Iterator<Item = &String> {
+        self.page.id_map.values().chain(self.added.iter().map(|(_, file_id)| file_id))
+    }
+
+    /// Names each note of `sent` whose id the file holds for another note. Its id
+    /// is that of a note of the file that is the same and that no other note of
+    /// the page is, as after a new service took the page over; else a new one.
+    fn claim(&mut self, notes: &[Value], sent: &[Value]) {
+        let (held, given) = (index(notes), index(sent));
+        for note in sent {
+            let Some(id) = id_of(note) else {
+                continue;
+            };
+            if self.get(id).is_some() || held.get(id).is_none_or(|&at| is_same_note(&notes[at], note)) {
+                continue;
+            }
+            // Whether the note `have` of the file is one that the page has under the same id.
+            let is_anothers = |other: &str, have: &Value| {
+                if self.get(other).is_some() {
+                    return false;
+                }
+                match (given.get(other), self.page.base.get(other)) {
+                    (Some(&at), _) => is_same_note(have, &sent[at]),
+                    (None, Some(base)) => pyvalue::loads(base).is_some_and(|base| is_same_note(have, &base)),
+                    (None, None) => false,
+                }
+            };
+            let same = notes.iter().filter_map(|have| Some((id_of(have)?, have))).find(|&(other, have)| {
+                other != id
+                    && is_same_note(have, note)
+                    && !self.taken().any(|taken| taken == other)
+                    && !is_anothers(other, have)
+            });
+            let file_id = same.map(|(other, _)| other.to_string()).unwrap_or_else(|| {
+                let ids = held.keys().chain(given.keys()).chain(self.taken());
+                let numbers = ids.filter_map(|id| read_number(id.strip_prefix('n')?)?.1.parse::<u64>().ok());
+                format!("n{}", numbers.max().unwrap_or(0).saturating_add(1))
+            });
+            self.added.push((id.to_string(), file_id));
+        }
+    }
+}
+
+/// Puts what a page changed in `note` since `base`, its copy of it before, into
+/// `have`, the note of the file. Without a base every member counts as changed.
+/// The messages of both stay, less those that either says are removed, and a
+/// deleted note stays deleted.
+fn merge_note(have: &mut Value, note: &Value, base: Option<&Value>) {
+    let (removed, keys) = read_removed([have, note]);
+    let is_deleted = |note: &Value| matches!(note.get("deleted"), Some(Value::Bool(true)));
+    let deleted = is_deleted(have) || is_deleted(note);
+    let (Value::Dict(have), Value::Dict(members)) = (have, note) else {
+        return;
+    };
+    let mut messages = take_list(have, "messages");
+    merge_messages(&mut messages, note.get("messages").and_then(Value::as_list).unwrap_or_default());
+    messages.retain(|message| !is_removed(message, &keys));
+    for (key, value) in members.iter() {
+        let is_kept = base.and_then(|base| base.get(key)).is_some_and(|base| base.equals(value));
+        if !is_kept {
+            // The messages are set below.
+            set(have, key, if key == "messages" { Value::Null } else { copy(value) });
+        }
+    }
+    set(have, "deleted", Value::Bool(deleted));
+    set(have, "messages", Value::List(messages));
+    if !removed.is_empty() {
+        set(have, "removed", Value::List(removed));
+    }
+}
+
+/// Merges the notes that a page sends into those of the file.
+fn merge_notes(notes: &mut Vec<Value>, sent: &[Value], names: &Names<'_>) {
+    let mut places = index(notes);
+    for note in sent {
+        let id = id_of(note).unwrap_or_default();
+        let file_id = names.get(id).unwrap_or(id);
+        let at = places.get(file_id).copied().unwrap_or(notes.len());
+        if at < notes.len() {
+            let base = names.page.base.get(id).and_then(|base| pyvalue::loads(base));
+            merge_note(&mut notes[at], note, base.as_ref());
+        } else {
+            places.insert(file_id.to_string(), at);
+            notes.push(copy(note));
+        }
+        if let (Value::Dict(members), true) = (&mut notes[at], file_id != id) {
+            set(members, "id", as_text(file_id));
+        }
+    }
+}
+
+/// Saves the notes that a page sends, and takes them as the page's last copies.
+#[inline(never)]
+fn save_notes(document: &Document<'_>, page: &mut Page, mut sent: Vec<Value>) -> Result<(), Fault> {
+    sent.retain(|note| id_of(note).is_some_and(|id| !id.is_empty()));
+    let mut names = Names { page, added: Vec::new() };
+    change_notes(document, &mut |body| {
+        let mut notes = take_list(body, "notes");
+        names.claim(&notes, &sent);
+        merge_notes(&mut notes, &sent, &names);
+        set(body, "notes", Value::List(notes));
+        Ok(())
+    })?;
+    let added = names.added;
+    page.id_map.extend(added);
+    page.keep(&sent);
+    Ok(())
+}
+
+/// Stores in `body` the words typed on the note `id` and not sent, beside those
+/// of the other notes; an empty text clears them.
+fn put_draft(body: &mut Members, id: &str, text: &str) {
+    let mut drafts = take_object(body, "drafts");
+    let is_blank = |value: &Value| value.as_str().is_none_or(str::is_empty);
+    let blank: Vec<String> = drafts.iter().filter(|(_, value)| is_blank(value)).map(|(key, _)| key.clone()).collect();
+    for key in blank {
+        drafts.remove(&key);
+    }
+    let last = |key: &str| body.get(key).and_then(Value::as_str);
+    if let (Some(note), Some(text)) = (last("draft_note"), last("draft"))
+        && !text.is_empty()
+        && drafts.get(note).is_none()
+    {
+        set(&mut drafts, note, as_text(text));
+    }
+    if text.is_empty() {
+        drafts.remove(id);
+    } else {
+        set(&mut drafts, id, as_text(text));
+    }
+    set(body, "drafts", Value::Dict(drafts));
+    if !text.is_empty() {
+        set(body, "draft", as_text(text));
+        set(body, "draft_note", as_text(id));
+    } else if body.get("draft_note").is_none_or(|note| !is_true(note) || note.as_str() == Some(id)) {
+        set(body, "draft", as_text(""));
+        body.remove("draft_note");
+    }
+}
+
+// -- the answers and widgets of a page ----------------------------------------
+
+/// The answer that a message gives, held against `fields`, the answers of the
+/// page with their choices, as the notes file keeps it.
+fn check_answer(
+    id: Option<&Value>,
+    choice: Option<&Value>,
+    text: Option<&Value>,
+    fields: Option<&Value>,
+) -> Result<Members, Fault> {
+    let Some(id) = id.and_then(Value::as_str).filter(|id| !strip(id).is_empty()) else {
+        return refuse(400, "an answer names its id");
+    };
+    let Some(text) = text.and_then(Value::as_str) else {
+        return refuse(400, "an answer's text is a string");
+    };
+    let one_word = "an answer's choice is one word or null";
+    let choice = match choice {
+        None | Some(Value::Null) => "",
+        Some(Value::Str(choice)) => choice,
+        Some(_) => return refuse(400, one_word),
+    };
+    let Some(field) = fields.and_then(|fields| fields.get(id)) else {
+        return refuse(400, "the page holds no answer with that id");
+    };
+    let offers = |field: &Value| {
+        let choices = field.get("choices").and_then(Value::as_list).unwrap_or_default();
+        choices.iter().any(|offered| offered.as_str() == Some(choice))
+    };
+    let is_offered = matches!(fields, Some(Value::Dict(fields)) if fields.iter().any(|(_, field)| offers(field)));
+    if !choice.is_empty() && !is_offered {
+        return refuse(400, "the page does not offer that choice");
+    }
+    let choice = strip(choice);
+    if join_words(choice).contains(' ') {
+        return refuse(409, one_word);
+    }
+    let mut given = Members::default();
+    set(&mut given, "choice", if choice.is_empty() { Value::Null } else { as_text(choice) });
+    set(&mut given, "text", as_text(text));
+    set(&mut given, "about", as_text(read_named(field, "about").unwrap_or_default()));
+    set(&mut given, "at", Value::Str(format_now()));
+    Ok(given)
+}
+
+/// Puts `value` under `id` in the object that the member `key` of `body` is.
+fn put_in(body: &mut Members, key: &str, id: &str, value: Members) {
+    let mut held = take_object(body, key);
+    set(&mut held, id, Value::Dict(value));
+    set(body, key, Value::Dict(held));
+}
+
+/// Stores the record of a widget, and what it picked as the answer of the page's
+/// question of the same id.
+#[inline(never)]
+fn save_widget(document: &Document<'_>, record: Value, fields: Option<&Value>) -> Result<(), Fault> {
+    let part = |key| read_named(&record, key).filter(|part| !strip(part).is_empty());
+    let (Some(kind), Some(id)) = (part("type"), part("id")) else {
+        return refuse(400, "a widget message holds a record with a type and an id");
+    };
+    let (kind, id) = (kind.to_string(), id.to_string());
+    let picked = record.get("choice").or_else(|| record.get("picked"));
+    let mut given = None;
+    if picked.is_some() && record.get("text").is_some() && fields.is_some_and(|fields| fields.get(&id).is_some()) {
+        let choice = picked.filter(|picked| picked.as_str() != Some("-"));
+        given = Some(check_answer(record.get("id"), choice, record.get("text"), fields)?);
+    }
+    let refused = if given.is_some() { 409 } else { 400 };
+    let mut key = String::from("[");
+    write_string(&mut key, &kind);
+    key.push(',');
+    write_string(&mut key, &id);
+    key.push(']');
+    // An older release named a record by its type and id with a colon between.
+    let old = format!("{kind}:{id}");
+    let mut held = Members::default();
+    set(&mut held, "record", record);
+    set(&mut held, "at", Value::Str(format_now()));
+
+    let saved = change_notes(document, &mut |body| {
+        if let Some(given) = given.take() {
+            put_in(body, "answers", &id, given);
+        }
+        if let Some(Value::Dict(widgets)) = body.get_mut("widgets") {
+            let is_part = |held: &Value, key, part: &str| read_named(held, key) == Some(part);
+            let is_same = |held: &Value| is_part(held, "type", &kind) && is_part(held, "id", &id);
+            if widgets.get(&old).and_then(|held| held.get("record")).is_some_and(is_same) {
+                widgets.remove(&old);
+            }
+        }
+        put_in(body, "widgets", &key, mem::take(&mut held));
+        Ok(())
+    });
+    saved.map_err(|fault| refusal(if fault.status == 409 { refused } else { fault.status }, &fault.words))
+}
+
+// -- a send, a tour and a move ------------------------------------------------
+
+/// `text` as Python's `repr` writes it.
+fn quote(text: &str) -> String {
+    let mark = if text.contains('\'') && !text.contains('"') { '"' } else { '\'' };
+    let mut out = String::from(mark);
+    for code in codes(text) {
+        match char::from_u32(code) {
+            Some('\n') => out.push_str("\\n"),
+            Some('\r') => out.push_str("\\r"),
+            Some('\t') => out.push_str("\\t"),
+            Some(c) if c == '\\' || c == mark => out.extend(['\\', c]),
+            Some(c) if c.is_control() => out.push_str(&format!("\\x{code:02x}")),
+            Some(c) => out.push(c),
+            None => out.push_str(&format!("\\u{code:04x}")),
+        }
+    }
+    out.push(mark);
+    out
+}
+
+/// Writes `body` as the file that follows those of `reader` named
+/// `<prefix><n>.json`, with its number as the member `key`.
+fn write_next(reader: &Reader<'_>, prefix: &str, body: &mut Members, key: &str) -> Result<(), Fault> {
+    let last = reader.listing.numbered(prefix).pop();
+    let mut number = last.and_then(|((_, digits), _)| digits.parse().ok()).unwrap_or(0_u64);
+    loop {
+        number += 1;
+        set(body, key, as_number(number));
+        let text = write_members(body)?;
+        match write_new(&reader.review.join(format!("{prefix}{number}.json")), &text) {
+            Err(fault) if fault.is_taken => {}
+            done => return done,
+        }
+    }
+}
+
+/// Writes the next send of the review, once the notes file holds each note of
+/// `ids`. `at` is its time when it is one.
+#[inline(never)]
+fn write_send(document: &Document<'_>, reader: &Reader<'_>, ids: &[String], at: Option<&Value>) -> Result<(), Fault> {
+    let path = document.notes_path();
+    let _turn = take_turn(&path)?;
+    let held = read_notes(&path)?;
+    let notes = held.as_ref().and_then(|body| body.get("notes")?.as_list()).unwrap_or_default();
+    let is_held = |id: &str| notes.iter().any(|note| id_of(note) == Some(id));
+    let unsaved: Vec<String> = ids.iter().filter(|id| !is_held(id)).map(|id| quote(id)).collect();
+    if !unsaved.is_empty() {
+        return Err(Fault::refused(format!("not sent, the notes file does not hold {}", unsaved.join(", "))));
+    }
+    let prefix = format!("{}.send", document.id);
+    let _sends = take_turn(&document.review.join(&prefix))?;
+    let at = at.filter(|at| read_moment(Some(at)).is_some()).and_then(Value::as_str);
+    let mut body = make_members(r#"{"id": null, "n": null}"#);
+    document.mark(&mut body);
+    set(&mut body, "at", at.map_or_else(|| Value::Str(format_now()), as_text));
+    write_next(reader, &format!("{prefix}."), &mut body, "n")
+}
+
+/// Keeps in `body` the highest round of the tour that the page has shown, and
+/// the hash of the page file it was shown on.
+fn mark_tour(body: &mut Members, round: &str, page: Option<&str>) {
+    let read = |digits: &str| digits.parse::<i64>().unwrap_or(i64::MAX);
+    if let Some(Value::Int(seen)) = body.get("tour_seen")
+        && read(seen) > read(round)
+    {
+        return;
+    }
+    set(body, "tour_seen", Value::Int(round.into()));
+    match page {
+        Some(page) => set(body, "tour_seen_page", as_text(page)),
+        None => _ = body.remove("tour_seen_page"),
+    }
+}
+
+/// Anchors the note `id` to the card `card`, and drops a proposal for that card.
+fn accept_move(body: &mut Members, id: &str, card: &str) -> Result<(), Fault> {
+    let Some(Value::List(notes)) = body.get_mut("notes") else {
+        return Ok(());
+    };
+    let Some(Value::Dict(note)) = notes.iter_mut().find(|note| id_of(note) == Some(id)) else {
+        return Err(Fault::refused(format!("no note {} in the notes of this review", quote(id))));
+    };
+    let mut anchor = take_object(note, "anchor");
+    set(&mut anchor, "card_id", as_text(card));
+    set(note, "anchor", Value::Dict(anchor));
+    if note.get("proposal").and_then(|proposal| read_named(proposal, "card_id")) == Some(card) {
+        note.remove("proposal");
+    }
+    Ok(())
+}
+
+// -- the messages of a page ---------------------------------------------------
+
+/// `POST /r/<id>/<i>/<token>/message`.
+fn take_message(call: &mut Call<'_>) -> Result<String, Fault> {
+    let files = &mut call.ground.memory.files;
+    let id = &call.address.id;
+    let (name, request) = find_open(files, id)?;
+    let Some(position) = read_digits(call.address.position.as_bytes()) else {
+        return refuse(400, "the document index is a number");
+    };
+    if position >= request.files.len() || !request.is_page(position) {
+        return refuse(404, "the review has no such page");
+    }
+    refuse_reading(&request)?;
+    let mut message = read_body(mem::take(&mut call.request.body))?;
+    let kind = read_named(&message, "type").unwrap_or_default().to_string();
+    call.ground.wakes = true;
+    answer_review(files, &name, &mut |reader| {
+        let session = call.ground.project.sessions.get(id, position);
+        let Some(mut page) = hold_within(&session, LOCK_TIME) else {
+            return refuse(503, "another message of the page is being saved");
+        };
+        if matches!(kind.as_str(), "answer" | "widget") && page.fields.is_none() {
+            let path = reader.locate(&request, position);
+            fault::tick();
+            let text = path.and_then(|path| fs::read(path).ok());
+            page.fields = text.map(|text| page_fields(&String::from_utf8_lossy(&text)));
+        }
+        let document = Document { review: reader.review, id, position, file: &request.files[position] };
+        let rev = save_message(&document, reader, &mut page, &kind, &mut message)?;
+        Ok(format!("{{\"type\": \"saved\", \"rev\": {}}}", rev.as_deref().unwrap_or("null")))
+    })
+}
+
+/// Refuses a save older than the last one of the session, `last`.
+fn refuse_older(rev: Option<u64>, last: Option<u64>, words: &str) -> Result<(), Fault> {
+    if rev.zip(last).is_some_and(|(rev, last)| rev < last) { refuse(409, words) } else { Ok(()) }
+}
+
+/// Checks one message of a page and stores it; the digits of the revision it
+/// carries.
+fn save_message(
+    document: &Document<'_>,
+    reader: &Reader<'_>,
+    page: &mut Page,
+    kind: &str,
+    message: &mut Value,
+) -> Result<Option<String>, Fault> {
+    let has_rev = matches!(kind, "notes" | "draft" | "answer" | "widget");
+    let digits = match message.get("rev").filter(|_| has_rev) {
+        None | Some(Value::Null) => None,
+        Some(Value::Int(digits)) if !digits.starts_with('-') => Some(digits.to_string()),
+        Some(_) => return refuse(400, "a rev is a whole number"),
+    };
+    let rev = digits.as_ref().map(|digits| digits.parse().unwrap_or(u64::MAX));
+    let file_id = |page: &Page, id: &str| page.id_map.get(id).map_or(id, String::as_str).to_string();
+    match kind {
+        "notes" => {
+            let sent = match message {
+                Value::Dict(members) if matches!(members.get("notes"), Some(Value::List(_))) => {
+                    take_list(members, "notes")
+                }
+                _ => return refuse(400, "notes is a list"),
+            };
+            refuse_older(rev, page.notes_rev, "a newer save of the notes is already written")?;
+            save_notes(document, page, sent)?;
+            page.notes_rev = page.notes_rev.max(rev);
+        }
+        "draft" => {
+            let (Some(note), Some(text)) = (read_named(message, "note"), read_named(message, "text")) else {
+                return refuse(400, "a draft is a note id and a text");
+            };
+            refuse_older(rev, page.draft_rev, "a newer draft is already written")?;
+            let note = file_id(page, note);
+            change_notes(document, &mut |body| {
+                put_draft(body, &note, text);
+                Ok(())
+            })?;
+            page.draft_rev = page.draft_rev.max(rev);
+        }
+        "answer" => {
+            let part = |key| message.get(key);
+            let mut given = check_answer(part("id"), part("choice"), part("text"), page.fields.as_ref())?;
+            let id = read_named(message, "id").unwrap_or_default();
+            change_notes(document, &mut |body| {
+                put_in(body, "answers", id, mem::take(&mut given));
+                Ok(())
+            })?;
+        }
+        "widget" => save_widget(document, message.take("record").unwrap_or(Value::Null), page.fields.as_ref())?,
+        "send" => {
+            let names = message.get("notes").and_then(Value::as_list);
+            let names: Option<Vec<String>> =
+                names.and_then(|names| names.iter().map(|id| Some(file_id(page, id.as_str()?))).collect());
+            let Some(names) = names else {
+                return refuse(400, "a send names a list of note ids");
+            };
+            if !matches!(message.get("at"), None | Some(Value::Null | Value::Str(_))) {
+                return refuse(400, "a send's time is text");
+            }
+            write_send(document, reader, &names, message.get("at"))?;
+        }
+        "tour" => {
+            let round = match message.get("round") {
+                Some(Value::Int(digits)) if !digits.starts_with('-') && &**digits != "0" => Some(digits),
+                _ => None,
+            };
+            let (Some(Value::Bool(true)), Some(round)) = (message.get("seen"), round) else {
+                return refuse(400, "a tour mark is seen and a round from 1");
+            };
+            let is_hash =
+                |page: &&str| page.len() == 64 && page.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+            let page = read_named(message, "page").filter(is_hash);
+            change_notes(document, &mut |body| {
+                mark_tour(body, round, page);
+                Ok(())
+            })?;
+        }
+        "move-accepted" => {
+            let part = |key| read_named(message, key).filter(|part| !part.is_empty());
+            let (Some(note), Some(card)) = (part("note"), part("card_id")) else {
+                return refuse(400, "a move names a note and a card");
+            };
+            let note = file_id(page, note);
+            change_notes(document, &mut |body| accept_move(body, &note, card))?;
+        }
+        _ => return refuse(400, "an unknown message"),
+    }
+    Ok(digits)
+}
+
+// -- the answers of the bar ---------------------------------------------------
+
+/// Refuses when a page among `positions` holds a question with no answer. A notes
+/// file that cannot be read whole does not say which are answered: it is waited
+/// for, and the refusal then says that.
+fn refuse_open_questions(
+    reader: &mut Reader<'_>,
+    name: &str,
+    request: &Request,
+    assets: &Assets,
+    positions: &[usize],
+) -> Result<(), Fault> {
+    let mut count = 0;
+    for &position in positions {
+        let mut open = reader.find_open_answers(name, request, position).len();
+        let notes = beside(name, &format!(".notes.{position}.json"));
+        if open > 0 && reader.listing.has(&notes) && reader.object(&notes).is_none() {
+            let is_whole = (1..TRIES).any(|_| {
+                fault::rest(REST);
+                reader.object(&notes).is_some()
+            });
+            if !is_whole {
+                return Err(is_not_whole(Path::new(&notes)));
+            }
+            open = reader.find_open_answers(name, request, position).len();
+        }
+        count += open;
+    }
+    if count == 0 {
+        return Ok(());
+    }
+    let words = assets.open().and_then(|folder| folder.read("words.json"));
+    let words = words.ok().and_then(|words| pyvalue::loads(std::str::from_utf8(&words).ok()?));
+    let words = words.and_then(|words| word_open_questions(count, &words));
+    refuse(409, &words.unwrap_or_else(|| format!("open questions: {count}")))
+}
+
+/// What the human answers a review with.
+struct Reply<'a> {
+    word: Verdict,
+    note: &'a str,
+    /// The positions with no answer yet, and those that hold the other word.
+    fresh: Vec<usize>,
+    changed: Vec<usize>,
+    /// Whether the review holds no answer at all.
+    is_first: bool,
+}
+
+impl Reply<'_> {
+    /// The answer to the documents at `positions` as its file holds it: a whole
+    /// answer, or one that says where each of its documents is listed.
+    fn build(&self, request: &Request, positions: &[usize], is_whole: bool) -> Members {
+        let word = || as_text(self.word.as_str());
+        let (note, is_alone) = (strip(self.note), request.files.len() == 1);
+        let mut body =
+            make_members(r#"{"id": null, "file": null, "verdict": null, "notes": null, "comments": [], "edited": []}"#);
+        set(&mut body, "id", as_text(request.id.as_ref().and_then(Value::as_str).unwrap_or_default()));
+        set(&mut body, "file", as_text(&request.files[positions[0]]));
+        set(&mut body, "verdict", word());
+        let mut lines = String::new();
+        if is_whole && is_alone {
+            lines.push_str(self.note);
+        } else {
+            let mut entries = Vec::new();
+            for &position in positions {
+                let file = &request.files[position];
+                let mut entry = make_members(r#"{"file": null, "read": true}"#);
+                set(&mut entry, "file", as_text(file));
+                set(&mut entry, "verdict", word());
+                if !is_whole {
+                    set(&mut entry, "index", as_number(position as u64));
+                }
+                if !note.is_empty() {
+                    set(&mut entry, "note", as_text(note));
+                    if !lines.is_empty() {
+                        lines.push('\n');
+                    }
+                    if !is_alone {
+                        lines.push_str(file.rsplit('/').next().unwrap_or_default());
+                        lines.push_str(": ");
+                    }
+                    lines.push_str(note);
+                }
+                entries.push(Value::Dict(entry));
+            }
+            set(&mut body, "files", Value::List(entries));
+        }
+        set(&mut body, "notes", Value::Str(lines));
+        set(&mut body, "at", Value::Str(format_now()));
+        body
+    }
+
+    /// Writes one answer for the documents with none, and a revision for each
+    /// that holds the other word; the positions written, as a JSON list. A fault
+    /// that `is_taken` when the answer file is there already.
+    fn write(mut self, reader: &Reader<'_>, name: &str, request: &Request) -> Result<String, Fault> {
+        if let Some(first) = self.fresh.first() {
+            let is_whole = self.is_first && self.fresh.len() == request.files.len();
+            let end = if is_whole { ".verdict.json".to_string() } else { format!(".verdict.{first}.json") };
+            let text = write_members(&mut self.build(request, &self.fresh, is_whole))?;
+            write_new(&reader.review.join(beside(name, &end)), &text)?;
+        }
+        for &position in &self.changed {
+            let prefix = beside(name, &format!(".revision.{position}."));
+            write_next(reader, &prefix, &mut self.build(request, &[position], false), "revision")?;
+        }
+        self.fresh.append(&mut self.changed);
+        order::sort(&mut self.fresh);
+        Ok(format!("{:?}", self.fresh))
+    }
+}
+
+/// The answer to a fault of `Reply::write`; `status` and `words` when the review
+/// was answered meanwhile.
+#[cold]
+fn refuse_reply<T>(fault: Fault, status: u16, words: &str) -> Result<T, Fault> {
+    match fault.status {
+        _ if fault.is_taken => refuse(status, words),
+        409 => refuse(400, &fault.words),
+        other => refuse(other, &fault.words),
+    }
+}
+
+/// `POST /r/<id>/<token>/verdict`: the human's answer to one document, and to
+/// the page or record paired with it.
+fn take_verdict(call: &mut Call<'_>) -> Result<String, Fault> {
+    let files = &mut call.ground.memory.files;
+    let (name, request) = find_open(files, &call.address.id)?;
+    refuse_reading(&request)?;
+    let body = read_object(mem::take(&mut call.request.body), &["document", "note", "verdict"], false)?;
+    let position = read_position(&body, &request)?;
+    let word = match read_named(&body, "verdict") {
+        Some("approved") => Verdict::Approved,
+        Some("changes") => Verdict::Changes,
+        _ => return refuse(400, "the verdict is approved or changes"),
+    };
+    let note = match body.get("note") {
+        None | Some(Value::Null) => "",
+        Some(Value::Str(note)) => note,
+        Some(_) => return refuse(400, "the note is text"),
+    };
+    if word == Verdict::Changes && strip(note).is_empty() {
+        return refuse(400, "a request for changes carries a note");
+    }
+    call.ground.wakes = true;
+    answer_review(files, &name, &mut |reader| {
+        let wanted = request.unit_positions(position);
+        if word == Verdict::Approved {
+            refuse_open_questions(reader, &name, &request, &call.ground.project.assets, &wanted)?;
+        }
+        let moved = reader.moved(&name, &request);
+        if wanted.iter().any(|&at| moved[at]) {
+            return refuse(409, "a newer review holds this document");
+        }
+        let held = reader.read_answers(&name, &request).verdicts;
+        let (mut fresh, mut changed) = (wanted.clone(), wanted);
+        fresh.retain(|&at| held[at].is_none());
+        changed.retain(|&at| held[at].is_some_and(|held| held != word));
+        if fresh.is_empty() && changed.is_empty() {
+            return refuse(409, &format!("the document already holds the verdict {}", word.as_str()));
+        }
+        if reader.listed_later(&name, &request, &changed) {
+            return refuse(409, "a newer review lists this document");
+        }
+        let is_first = held.iter().all(Option::is_none);
+        match (Reply { word, note, fresh, changed, is_first }).write(reader, &name, &request) {
+            Err(fault) => refuse_reply(fault, 409, "the document was answered while this answer was written"),
+            Ok(written) => {
+                Ok(format!("{{\"type\": \"answered\", \"verdict\": \"{}\", \"documents\": {written}}}", word.as_str()))
+            }
+        }
+    })
+}
+
+/// `POST /r/<id>/<token>/done`: approves what is not approved and closes the
+/// review. A document that a newer review took over is left as it is.
+fn take_done(call: &mut Call<'_>) -> Result<String, Fault> {
+    let files = &mut call.ground.memory.files;
+    let (name, request) = find_open(files, &call.address.id)?;
+    refuse_reading(&request)?;
+    read_object(mem::take(&mut call.request.body), &[], false)?;
+    call.ground.wakes = true;
+    answer_review(files, &name, &mut |reader| {
+        let held = reader.read_answers(&name, &request).verdicts;
+        let mut open: Vec<usize> = (0..held.len()).filter(|&at| held[at] != Some(Verdict::Approved)).collect();
+        let taken_over = reader.taken_over(&name, &request);
+        let judged: Vec<usize> = open.iter().copied().filter(|&at| !taken_over[at]).collect();
+        refuse_open_questions(reader, &name, &request, &call.ground.project.assets, &judged)?;
+        if reader.compass_works(&name) {
+            return refuse(409, "Compass is still answering a send");
+        }
+        let moved = reader.moved(&name, &request);
+        let mut fresh = open.clone();
+        fresh.retain(|&at| held[at].is_none() && !moved[at]);
+        open.retain(|&at| held[at].is_some() && !reader.listed_later(&name, &request, &[at]));
+        let is_first = held.iter().all(Option::is_none);
+        let reply = Reply { word: Verdict::Approved, note: "", fresh, changed: open, is_first };
+        match reply.write(reader, &name, &request) {
+            Err(fault) => refuse_reply(fault, 410, "the review was answered while it was finished"),
+            Ok(written) => {
+                close(reader.review, &name)?;
+                Ok(format!("{{\"type\": \"finished\", \"documents\": {written}}}"))
+            }
+        }
+    })
+}
+
+/// Writes the mark of a review that is closed.
+fn close(review: &Path, name: &str) -> Result<(), Fault> {
+    fault::tick();
+    Ok(fs::write(review.join(beside(name, ".closed")), b"")?)
+}
+
+/// `POST /r/<id>/<token>/close`: closes a page to read.
+fn take_close(call: &mut Call<'_>) -> Result<String, Fault> {
+    let files = &mut call.ground.memory.files;
+    let (name, request) = find_open(files, &call.address.id)?;
+    read_object(mem::take(&mut call.request.body), &[], false)?;
+    if !request.read_only {
+        return refuse(409, "only a page to read closes this way");
+    }
+    call.ground.wakes = true;
+    close(files.review_folder(), &name)?;
+    Ok("{\"type\": \"closed\"}".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(json: &str) -> Value {
+        loads_strict(json).unwrap()
+    }
+
+    fn make_note(id: &str, second: u32) -> Value {
+        read(&format!(
+            r#"{{"id": "{id}", "anchor": {{"card_id": "c"}}, "messages": [{{"author": "human", "at": "2026-01-02T10:00:{second:02}+00:00", "text": "words {second}"}}]}}"#
+        ))
+    }
+
+    fn list_added(page: &Page, held: &[Value], sent: &[Value]) -> Vec<(String, String)> {
+        let mut names = Names { page, added: Vec::new() };
+        names.claim(held, sent);
+        names.added
+    }
+
+    fn pair(id: &str, file_id: &str) -> (String, String) {
+        (id.to_string(), file_id.to_string())
+    }
+
+    #[test]
+    fn a_time_is_written_as_isoformat_writes_it() {
+        for (micros, wanted) in [
+            (0, "1970-01-01T00:00:00.000000+00:00"),
+            (951_782_399_999_999, "2000-02-28T23:59:59.999999+00:00"),
+            (951_782_400_000_000, "2000-02-29T00:00:00.000000+00:00"),
+            (951_868_800_000_000, "2000-03-01T00:00:00.000000+00:00"),
+            (1_798_761_599_000_001, "2026-12-31T23:59:59.000001+00:00"),
+            (4_107_542_400_000_000, "2100-03-01T00:00:00.000000+00:00"),
+        ] {
+            assert_eq!(format_time(micros), wanted);
+        }
+    }
+
+    #[test]
+    fn a_note_whose_id_another_holds_takes_a_new_one() {
+        let page = Page::new(None, None);
+        let held = [make_note("n1", 1), make_note("n4", 4)];
+        assert_eq!(list_added(&page, &held, &[make_note("n1", 7)]), [pair("n1", "n5")]);
+        assert_eq!(list_added(&page, &held, &[make_note("n1", 1)]), []);
+    }
+
+    #[test]
+    fn a_note_that_the_file_holds_under_another_id_is_not_stored_twice() {
+        let page = Page::new(None, None);
+        let held = [make_note("n1", 1), make_note("n2", 2), make_note("n3", 3)];
+        assert_eq!(list_added(&page, &held, &[make_note("n1", 3)]), [pair("n1", "n3")]);
+        // Two notes of the page are never one of the file.
+        let sent = [make_note("n1", 3), make_note("n2", 3)];
+        assert_eq!(list_added(&page, &held, &sent), [pair("n1", "n3"), pair("n2", "n4")]);
+        let sent = [make_note("n1", 3), make_note("n3", 3)];
+        assert_eq!(list_added(&page, &held, &sent), [pair("n1", "n4")]);
+    }
+
+    #[test]
+    fn a_merge_keeps_what_each_side_changed() {
+        let base = read(r#"{"id": "n1", "resolved": false, "kind": "comment", "messages": []}"#);
+        let note = read(
+            r#"{"id": "n1", "resolved": false, "kind": "idea", "messages": [{"author": "human", "at": "2026-01-02T10:00:02Z"}]}"#,
+        );
+        let mut have = read(
+            r#"{"id": "n1", "resolved": true, "kind": "comment", "deleted": true, "messages": [{"author": "compass", "at": "2026-01-02T10:00:03Z"}, {"text": "no time"}]}"#,
+        );
+        merge_note(&mut have, &note, Some(&base));
+        assert_eq!(
+            dumps(&have, Form::Line).unwrap(),
+            r#"{"id": "n1", "resolved": true, "kind": "idea", "deleted": true, "messages": [{"text": "no time"}, {"author": "human", "at": "2026-01-02T10:00:02Z"}, {"author": "compass", "at": "2026-01-02T10:00:03Z"}]}"#
+        );
+    }
+
+    #[test]
+    fn a_message_that_either_side_removed_stays_removed() {
+        let mut have = make_note("n1", 1);
+        let note = read(
+            r#"{"id": "n1", "messages": [], "removed": [{"author": "human", "at": "2026-01-02T10:00:01+00:00", "x": 1}]}"#,
+        );
+        merge_note(&mut have, &note, None);
+        assert_eq!(have.get("messages").and_then(Value::as_list).map(<[Value]>::len), Some(0));
+        let removed = dumps(have.get("removed").unwrap(), Form::Line).unwrap();
+        assert_eq!(removed, r#"[{"author": "human", "at": "2026-01-02T10:00:01+00:00"}]"#);
+    }
+
+    #[test]
+    fn brackets_inside_a_string_do_not_count_as_depth() {
+        let lists = |count| format!("{}{}", "[".repeat(count), "]".repeat(count));
+        assert!(!is_too_deep(&lists(MAX_DEPTH)));
+        assert!(is_too_deep(&lists(MAX_DEPTH + 1)));
+        assert!(!is_too_deep(&format!(r#"["\"{}", 1]"#, "[".repeat(2 * MAX_DEPTH))));
+        assert!(!is_too_deep(&"[]".repeat(2 * MAX_DEPTH)));
+    }
+
+    #[test]
+    fn a_name_is_quoted_as_repr_quotes_it() {
+        for (text, wanted) in [("n1", "'n1'"), ("it's", "\"it's\""), ("'\"\\\n", r#"'\'"\\\n'"#), ("\u{7}", r"'\x07'")]
+        {
+            assert_eq!(quote(text), wanted);
+        }
+    }
+}

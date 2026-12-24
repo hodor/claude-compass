@@ -1254,7 +1254,7 @@ def test_releasing_the_last_project_ends_the_process(world):
 
 @pytest.mark.parametrize("ends_with", [
     "a page leaving",
-    pytest.param("a Finish", marks=mark_served_by("TASK-802", "/done")),
+    "a Finish",
 ])
 def test_the_time_starts_when_the_last_reason_to_stay_ends(world, ends_with):
     """Adversarial where: the time is counted from the attach, so a project is
@@ -1399,7 +1399,7 @@ def test_no_call_starts_an_ended_watch_again(world, monkeypatch, shape):
         assert renames_within(project.folder), f"the folder is held again after {name}"
 
 
-@mark_served_by("TASK-802", "/done")
+@mark_served_by("TASK-803", "the end of an event stream after a Finish")
 @WINDOWS_ONLY
 def test_a_stream_the_service_ends_counts_as_a_page_leaving(world):
     """Adversarial where: only a client that closes its socket counts as gone,
@@ -1431,7 +1431,7 @@ def test_one_projects_watch_ends_while_another_keeps_its_page(world, count):
 
 # -- every route belongs to its project ----------------------------------------
 
-@mark_served_by("TASK-802", "the last of the page, file, bar, record, message and Finish routes")
+@mark_served_by("TASK-800", "the page and file routes, beside the bar routes of TASK-801")
 @pytest.mark.parametrize("count", COUNTS)
 def test_every_route_of_a_port_reads_and_writes_that_projects_files(world, count):
     """Adversarial where: a handler, or a helper under it, still reads the first

@@ -1,1 +1,307 @@
-//! The Markdown record beside a page, read and saved.
+//! The Markdown record beside a page, read and saved. A save says which text it
+//! was made from, and a record that holds another one by then is left as it is.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::time::Instant;
+
+use sha2::{Digest, Sha256};
+
+use crate::fault;
+use crate::locks::{Draft, Fault, LOCK_TIME, REST, name_of, persist, refusal, unique_end, write_bytes};
+use crate::proof::hex;
+use crate::pyvalue::{codes, hold, write_string};
+use crate::routes::Call;
+use crate::server::decode_query;
+use crate::waiting::{Reader, Request, strip};
+use crate::writes::{
+    answer_review, find_open, find_review, read_digits, read_named, read_object, read_position, refuse, refuse_reading,
+};
+
+const POSITION: &str = "document is the position of a listed document, a whole number";
+
+/// The files that a save of this process has the turn for, each by its volume
+/// and number.
+static SAVING: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+fn cannot_read(error: io::Error) -> Fault {
+    refusal(503, &format!("the record could not be read ({error})"))
+}
+
+fn cannot_write(error: impl std::fmt::Display) -> Fault {
+    refusal(503, &format!("the record could not be written ({error})"))
+}
+
+fn is_changed() -> Fault {
+    refusal(409, "the record changed since this page loaded it")
+}
+
+fn digest(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
+}
+
+/// The record of the listed document at `position`: the `.md` beside a page, the
+/// document itself when it is Markdown.
+fn find_record(reader: &mut Reader<'_>, request: &Request, position: usize) -> Result<PathBuf, Fault> {
+    let places = reader.locate(request, position).zip(reader.resolve(request.surface, &request.files[0]));
+    let Some((document, first)) = places else {
+        return refuse(404, "the review's documents cannot be placed");
+    };
+    let extension = document.extension().unwrap_or_default().to_ascii_lowercase();
+    if extension != "html" && extension != "md" {
+        return refuse(404, "only a Markdown record opens in an editor");
+    }
+    let record = if extension == "html" { document.with_extension("md") } else { document };
+    let record = reader.resolver.real(&record);
+    // The folder that the paths of the request start from.
+    let root = first.ancestors().nth(request.files[0].split('/').count()).unwrap_or(Path::new(""));
+    let (key, root) = (reader.resolver.key(&record), reader.resolver.key(root));
+    if !Path::new(&key).starts_with(&root) {
+        return refuse(404, "the record is outside the project");
+    }
+    fault::tick();
+    if !record.is_file() {
+        return refuse(404, "no record beside this document");
+    }
+    Ok(record)
+}
+
+/// The position that `query` names by its one field `document`.
+fn read_query(query: &str) -> Option<usize> {
+    let mut fields = query.split('&').filter(|field| !field.is_empty());
+    let (name, value) = fields.next()?.split_once('=')?;
+    if fields.next().is_some() || decode_query(name) != b"document" {
+        return None;
+    }
+    read_digits(&decode_query(value))
+}
+
+/// `GET /r/<id>/<token>/record?document=<i>`: the text of a record and the hash
+/// of its bytes.
+pub fn load(call: &mut Call<'_>) -> Result<String, Fault> {
+    let files = &mut call.ground.memory.files;
+    let listing = files.list_folder();
+    let mut reader = files.read(&listing);
+    let (_, request) = find_review(&mut reader, &call.address.id)?;
+    let position = read_query(&call.request.query).ok_or_else(|| refusal(400, POSITION))?;
+    if position >= request.files.len() {
+        return refuse(404, "the review has no such document");
+    }
+    let record = find_record(&mut reader, &request, position)?;
+    fault::tick();
+    let data = fs::read(record).map_err(cannot_read)?;
+    let hash = digest(&data);
+    let text = String::from_utf8(data).map_err(|_| refusal(422, "the record is not UTF-8 text"))?;
+    let mut body = format!("{{\"type\": \"record\", \"document\": {position}, \"text\": ");
+    write_string(&mut body, &hold(text));
+    Ok(format!("{body}, \"hash\": \"{hash}\"}}"))
+}
+
+/// `POST /r/<id>/<token>/record`: replaces the record by a text, when it still
+/// has the hash `base`.
+pub fn save(call: &mut Call<'_>) -> Result<String, Fault> {
+    let files = &mut call.ground.memory.files;
+    let (name, request) = find_open(files, &call.address.id)?;
+    refuse_reading(&request)?;
+    let body = read_object(std::mem::take(&mut call.request.body), &["base", "document", "text"], true)?;
+    let position = read_position(&body, &request)?;
+    let (Some(text), Some(base)) = (read_named(&body, "text"), read_named(&body, "base")) else {
+        return refuse(400, "text and base are strings");
+    };
+    if strip(text).is_empty() {
+        return refuse(400, "an empty text would empty the record");
+    }
+    if !base.is_ascii() {
+        return refuse(400, "base is the hash the record was loaded with");
+    }
+    let Some(text) = codes(text).map(char::from_u32).collect::<Option<String>>() else {
+        return refuse(400, "the text is not valid Unicode");
+    };
+    answer_review(files, &name, &mut |reader| {
+        let record = find_record(reader, &request, position)?;
+        let _saving = Saving::take(&record)?;
+        if reader.compass_works(&name) {
+            return refuse(409, "Compass is working on your send");
+        }
+        let hash = replace(&record, text.as_bytes(), base)?;
+        Ok(format!("{{\"type\": \"saved\", \"document\": {position}, \"hash\": \"{hash}\"}}"))
+    })
+}
+
+/// The turn of this process to save one file, whichever of its names a review
+/// gives it.
+struct Saving((u64, u64));
+
+impl Saving {
+    fn take(path: &Path) -> Result<Self, Fault> {
+        let (file, _) = identify(path).map_err(cannot_read)?;
+        let until = Instant::now() + LOCK_TIME;
+        loop {
+            let mut held = SAVING.lock().unwrap_or_else(PoisonError::into_inner);
+            if !held.contains(&file) {
+                held.push(file);
+                return Ok(Self(file));
+            }
+            drop(held);
+            if Instant::now() > until {
+                return Err(Fault::late(path));
+            }
+            fault::rest(REST);
+        }
+    }
+}
+
+impl Drop for Saving {
+    fn drop(&mut self) {
+        SAVING.lock().unwrap_or_else(PoisonError::into_inner).retain(|file| *file != self.0);
+    }
+}
+
+/// The volume and the number of the file `path`, which its names share, and how
+/// many names it has.
+fn identify(path: &Path) -> io::Result<((u64, u64), u64)> {
+    let mut found = Default::default();
+    persist(&mut || {
+        found = look_at(path)?;
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+#[cfg(windows)]
+fn look_at(path: &Path) -> io::Result<((u64, u64), u64)> {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+
+    let file = File::open(path)?;
+    let mut held = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is that of an open file, and `held` is a whole structure.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut held) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let number = u64::from(held.nFileIndexHigh) << 32 | u64::from(held.nFileIndexLow);
+    Ok(((held.dwVolumeSerialNumber.into(), number), held.nNumberOfLinks.into()))
+}
+
+#[cfg(not(windows))]
+fn look_at(path: &Path) -> io::Result<((u64, u64), u64)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let held = fs::metadata(path)?;
+    Ok(((held.dev(), held.ino()), held.nlink()))
+}
+
+/// Puts `data` in the file `path`, whose bytes have the hash `base`; the hash of
+/// what the file then holds. A file with one name is replaced by a new one; one
+/// with several is written in place, so that each name shows it, with a copy of
+/// its old bytes beside it until the disk has the new ones.
+fn replace(path: &Path, data: &[u8], base: &str) -> Result<String, Fault> {
+    let (_, names) = identify(path).map_err(cannot_read)?;
+    let beside = |end: &str| {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        unique_end(end).map(|end| path.with_file_name(format!(".{name}{end}")))
+    };
+    let mut is_stale = false;
+    if names > 1 {
+        let old = read_whole(path).map_err(cannot_read)?;
+        if digest(&old) != base {
+            return Err(is_changed());
+        }
+        let backup = beside(".compass-backup").and_then(|backup| Draft::write(backup, &old, true));
+        // It stays when this process ends or fails before the disk has the new text.
+        let backup = backup.map_err(cannot_write)?.keep();
+        if let Err(error) = write_in_place(path, data, base, &mut is_stale) {
+            let kept = name_of(&backup);
+            return Err(cannot_write(format!(
+                "the record may be half written; its old text is kept in {kept} ({error})"
+            )));
+        }
+        let _ = persist(&mut || fs::remove_file(&backup));
+    } else {
+        let staged = beside(".compass-save").and_then(|staged| Draft::write(staged, data, true));
+        let staged = staged.map_err(cannot_write)?;
+        let moved = persist(&mut || {
+            // Another program that held the file may have written to it.
+            is_stale = digest(&fs::read(path)?) != base;
+            if is_stale { Ok(()) } else { fs::rename(&staged.0, path) }
+        });
+        moved.map_err(cannot_write)?;
+    }
+    if is_stale { Err(is_changed()) } else { read_whole(path).map(|held| digest(&held)).map_err(cannot_write) }
+}
+
+fn read_whole(path: &Path) -> io::Result<Vec<u8>> {
+    let mut held = Vec::new();
+    persist(&mut || {
+        held = fs::read(path)?;
+        Ok(())
+    })?;
+    Ok(held)
+}
+
+/// Writes `data` over the bytes of the file `path`, or sets `is_stale` and leaves
+/// them when they no longer have the hash `base`.
+fn write_in_place(path: &Path, data: &[u8], base: &str, is_stale: &mut bool) -> io::Result<()> {
+    let mut opened: Option<File> = None;
+    persist(&mut || {
+        opened = Some(OpenOptions::new().read(true).write(true).open(path)?);
+        Ok(())
+    })?;
+    let mut file = opened.ok_or(io::ErrorKind::NotFound)?;
+    let mut held = Vec::new();
+    fault::tick();
+    file.read_to_end(&mut held)?;
+    *is_stale = digest(&held) != base;
+    if *is_stale {
+        return Ok(());
+    }
+    file.rewind()?;
+    fault::tick();
+    write_bytes(path, &mut file, data)?;
+    file.set_len(data.len() as u64)?;
+    fault::tick();
+    file.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_query_names_one_document() {
+        for (query, wanted) in [
+            ("document=0", Some(0)),
+            ("&document=%30012&", Some(12)),
+            ("", None),
+            ("document", None),
+            ("document=", None),
+            ("document=1234567", None),
+            ("document=0&document=0", None),
+            ("document=0&x", None),
+            ("documents=0", None),
+        ] {
+            assert_eq!(read_query(query), wanted, "{query:?}");
+        }
+    }
+
+    #[test]
+    fn a_text_written_while_a_save_waited_is_left() {
+        let folder = std::env::temp_dir().join(format!("crs-record-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let (one, two) = (folder.join("a.md"), folder.join("b.md"));
+        fs::write(&one, "new words").unwrap();
+        fs::hard_link(&one, &two).unwrap();
+        let base = digest(b"old words");
+        let mut is_stale = false;
+        assert!(write_in_place(&one, b"mine", &base, &mut is_stale).is_ok() && is_stale);
+        assert_eq!(replace(&one, b"mine", &base).err().map(|answer| answer.status), Some(409));
+        assert_eq!(fs::read(&two).unwrap(), b"new words");
+        assert_eq!(replace(&one, b"mine", &digest(b"new words")).ok(), Some(digest(b"mine")));
+        assert_eq!(fs::read(&two).unwrap(), b"mine");
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 2, "a file is left beside the record");
+        fs::remove_dir_all(&folder).unwrap();
+    }
+}
