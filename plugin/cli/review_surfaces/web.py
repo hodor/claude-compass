@@ -169,6 +169,12 @@ ANSWER_HINT = "The review stays open: you can keep adding notes or change your a
 EDIT_LABEL = "Edit here"
 FINISH_LABEL = "Finish review"
 OPEN_GO_WORDS = "Go to the first"
+# What the review service shows in place of a page whose files it cannot read in time.
+UNREACHABLE_WORDS = {
+    "title": "This folder does not answer",
+    "text": "Compass cannot read the files of this project now. The disk may be slow or asleep. "
+            "This page loads again by itself.",
+}
 FINISH_HINT = "Approves anything not yet answered and closes the review. Nothing can be changed after."
 HOST_INSET_BOTTOM_PX = 72
 # What a review's page may do, on its frame and on the page's own answer: run its scripts and open
@@ -862,6 +868,9 @@ RELAY_SCRIPT = r"""
   function close(link) {
     if (link.source) link.source.close();
     link.source = null;
+    if (link.retry) clearTimeout(link.retry);
+    link.retry = 0;
+    link.refused = 0;
   }
   // The page in the frame is gone: what its frame shows next is told nothing until it asks.
   function leave(link) {
@@ -888,12 +897,24 @@ RELAY_SCRIPT = r"""
       else if (!link.unsaved && !link.notesUnsaved) tell(link, { type: "compass-reload-now" });
     });
   }
+  // A browser connects a dropped stream again by itself, and ends one that is refused for good. A
+  // refused one is opened again here, later each time, until its page leaves.
+  function listenAgain(link, served, view) {
+    var wait = Math.min(1000 * Math.pow(2, link.refused), 30000);
+    link.refused += 1;
+    link.retry = setTimeout(function () {
+      link.retry = 0;
+      listen(link, served, view);
+    }, wait);
+  }
   function listen(link, served, view) {
     var dropped = false;
     var asked = [served && "page=" + served, view && "view=" + view].filter(Boolean).join("&");
     var source = new EventSource(link.frame.getAttribute("src") + "/events" + (asked ? "?" + asked : ""));
     link.source = source;
+    dropped = link.refused > 0;
     source.onopen = function () {
+      link.refused = 0;
       notice(link, false);
       if (dropped) tell(link, { type: "connection", state: "connected" });
       dropped = false;
@@ -902,6 +923,7 @@ RELAY_SCRIPT = r"""
       notice(link, true);
       if (!dropped) tell(link, { type: "connection", state: "reconnecting" });
       dropped = true;
+      if (source.readyState === 2 && link.source === source && !link.retry) listenAgain(link, served, view);
     };
     source.onmessage = function (event) {
       var message;
@@ -2568,6 +2590,7 @@ def _build_words(types):
         "finish_label": FINISH_LABEL,
         "finish_hint": FINISH_HINT,
         "open_go_words": OPEN_GO_WORDS,
+        "unreachable": UNREACHABLE_WORDS,
         "landing": LANDING,
         "limits": {"waiting_shown": WAITING_SHOWN, "title_bytes": TITLE_BYTES, "title_chars": TITLE_CHARS,
                    "activity_chars": ACTIVITY_CHARS},

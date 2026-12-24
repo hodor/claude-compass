@@ -37,6 +37,10 @@
   "finish_label": "Finish review",
   "finish_hint": "Approves anything not yet answered and closes the review. Nothing can be changed after.",
   "open_go_words": "Go to the first",
+  "unreachable": {
+    "title": "This folder does not answer",
+    "text": "Compass cannot read the files of this project now. The disk may be slow or asleep. This page loads again by itself."
+  },
   "landing": "#first-question",
   "limits": {
     "waiting_shown": 20,

@@ -468,6 +468,25 @@ def test_a_project_stopped_in_the_middle_of_its_requests_answers_each(world, sta
     assert wait_until(lambda: process.poll() is not None, 10), "the process stayed with no project"
 
 
+def test_the_stop_of_the_last_project_waits_for_its_post(world, start_faulty):  # noqa: F811
+    """Adversarial where: the process ends with its last project while a post of
+    it is being saved, so the page that sent it gets no answer and the save is
+    cut off."""
+    project = world.project()
+    process = start_faulty(project)
+    lane = Lane(project)
+    lane.close("saving")
+    sock = lane.post("saving")
+    assert lane.wait_for("saving"), "the post did not start"
+    assert world.stop(project) == 200
+    time.sleep(1.5)
+    assert process.poll() is None, "the process ended with a post at work"
+    lane.open("saving")
+    answer = receive(sock)
+    assert find_write_fault(answer, len(b"saving")) is None, answer
+    assert wait_until(lambda: process.poll() is not None, 10), "the process stayed with no project"
+
+
 def test_requests_that_fail_leave_no_handle_and_no_memory(world, start_faulty):  # noqa: F811
     """Adversarial where: a refused, panicked or abandoned request keeps its
     socket, its thread, its body or an open file."""

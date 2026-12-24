@@ -7,7 +7,6 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
-use std::thread;
 use std::time::Duration;
 
 use mio::{Token, Waker};
@@ -60,15 +59,19 @@ impl Posts {
             let of = Arc::clone(&project);
             let progress = Arc::new(Progress::default());
             let (replies, waker, held) = (replies.clone(), Arc::clone(waker), Arc::clone(&progress));
-            let spawned = thread::Builder::new().name("post".into()).stack_size(STACK).spawn(move || {
-                fault::follow(held);
-                let done = fault::guard(Context::Project(project.vault.clone()), || {
-                    run_route(*asked, &project, &mut Memory::new(&project.vault), None)
-                });
-                let (done, wakes) = done.map_or((None, false), |(done, wakes)| (Some(done), wakes));
-                let _ = replies.send(Reply { port, serial, done, memory: None, wakes });
-                let _ = waker.wake();
-            });
+            let spawned = fault::spawn(
+                "post",
+                STACK,
+                Box::new(move || {
+                    fault::follow(held);
+                    let done = fault::guard(Context::Project(project.vault.clone()), || {
+                        run_route(*asked, &project, &mut Memory::new(&project.vault), None)
+                    });
+                    let (done, wakes) = done.map_or((None, false), |(done, wakes)| (Some(done), wakes));
+                    let _ = replies.send(Reply { port, serial, done, memory: None, wakes });
+                    let _ = waker.wake();
+                }),
+            );
             match spawned {
                 Ok(_) => self.running.push(Post { serial, project: of, token: Some(token), progress, stalled: false }),
                 Err(error) => {

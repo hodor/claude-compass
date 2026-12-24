@@ -67,6 +67,10 @@ pub enum Access {
 pub enum Lane {
     /// The worker of the project, one job at a time.
     Read,
+    /// The worker too, for what a person looks at: a page, a bar, a file beside a
+    /// page, a `/static/` file. It waits longer for a folder that is slow.
+    #[cfg_attr(not(feature = "fault-injection"), allow(dead_code))]
+    Page,
     /// A thread of its own.
     #[allow(dead_code)]
     Write,

@@ -33,7 +33,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use mio::{Token, Waker};
@@ -450,7 +449,7 @@ impl Home {
         while desk.threads - slow < wanted && desk.threads - late < MOST_THREADS {
             let (of, waker) = (Arc::clone(&self.desk), Arc::clone(&self.waker));
             let work = move || work_tasks(&of, &waker);
-            if let Err(error) = thread::Builder::new().name("main page".into()).stack_size(STACK).spawn(work) {
+            if let Err(error) = fault::spawn("main page", STACK, Box::new(work)) {
                 fault::report(&format!("main page: {error}"));
                 if desk.threads == 0 {
                     // No thread is there to do the tasks, so each has failed.
@@ -796,7 +795,7 @@ impl Launch {
                 fault::report(&format!("editor: {error}"));
             }
         };
-        thread::Builder::new().name("open".into()).spawn(work).map(|_| ()).map_err(|error| error.to_string())
+        fault::spawn("open", fault::WIDE_STACK, Box::new(work)).map(|_| ()).map_err(|error| error.to_string())
     }
 
     /// What the record of refused launches says of it.

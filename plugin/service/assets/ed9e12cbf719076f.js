@@ -4245,6 +4245,9 @@
   function close(link) {
     if (link.source) link.source.close();
     link.source = null;
+    if (link.retry) clearTimeout(link.retry);
+    link.retry = 0;
+    link.refused = 0;
   }
   // The page in the frame is gone: what its frame shows next is told nothing until it asks.
   function leave(link) {
@@ -4271,12 +4274,24 @@
       else if (!link.unsaved && !link.notesUnsaved) tell(link, { type: "compass-reload-now" });
     });
   }
+  // A browser connects a dropped stream again by itself, and ends one that is refused for good. A
+  // refused one is opened again here, later each time, until its page leaves.
+  function listenAgain(link, served, view) {
+    var wait = Math.min(1000 * Math.pow(2, link.refused), 30000);
+    link.refused += 1;
+    link.retry = setTimeout(function () {
+      link.retry = 0;
+      listen(link, served, view);
+    }, wait);
+  }
   function listen(link, served, view) {
     var dropped = false;
     var asked = [served && "page=" + served, view && "view=" + view].filter(Boolean).join("&");
     var source = new EventSource(link.frame.getAttribute("src") + "/events" + (asked ? "?" + asked : ""));
     link.source = source;
+    dropped = link.refused > 0;
     source.onopen = function () {
+      link.refused = 0;
       notice(link, false);
       if (dropped) tell(link, { type: "connection", state: "connected" });
       dropped = false;
@@ -4285,6 +4300,7 @@
       notice(link, true);
       if (!dropped) tell(link, { type: "connection", state: "reconnecting" });
       dropped = true;
+      if (source.readyState === 2 && link.source === source && !link.retry) listenAgain(link, served, view);
     };
     source.onmessage = function (event) {
       var message;
