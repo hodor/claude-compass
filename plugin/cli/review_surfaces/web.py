@@ -2364,20 +2364,28 @@ def _read_only_panel(document, selected):
             f'data-document="{position}"{"" if selected else " hidden"}>{stage}</section>')
 
 
+def _mark_bar_text(name, text):
+    """`text`, a style or script of a bar, after the line by which the review
+    service finds it in the asset folder (`MARKS` in `assets.rs`)."""
+    return f"/* compass bar: {name} */\n{text}"
+
+
 def _bar_style(has_band):
     """The style of a bar, with that of its band when it shows one."""
-    return BAR_STYLE if has_band else BAR_STYLE.replace(BAND_STYLE, "")
+    if has_band:
+        return _mark_bar_text("band style", BAR_STYLE)
+    return _mark_bar_text("style", BAR_STYLE.replace(BAND_STYLE, ""))
 
 
 def _bar_script(layer_script):
     """The script of a bar, after `layer_script`, the first text of
     `widget_layer`."""
-    return "\n".join((layer_script, RELAY_SCRIPT, BAR_SCRIPT, FOLLOW_SCRIPT))
+    return _mark_bar_text("script", "\n".join((layer_script, RELAY_SCRIPT, BAR_SCRIPT, FOLLOW_SCRIPT)))
 
 
 def _read_only_bar_script():
     """The script of the bar of a page to read."""
-    return f"{READ_ONLY_BAR_SCRIPT}\n{FOLLOW_SCRIPT}"
+    return _mark_bar_text("reading script", f"{READ_ONLY_BAR_SCRIPT}\n{FOLLOW_SCRIPT}")
 
 
 def _style_tag(text, asset):
@@ -2620,10 +2628,10 @@ def write_assets(folder, stamp=None):
         page.js, reading.js        the scripts of a review's page and of a page to read
         redirect.js, host.js,
         read-only.js, base.js      the scripts beside them
-        <16 hex>.css               the two styles of a bar, named by their SHA-256; the one with
-                                   the band's style in it is the longer
+        <16 hex>.css               the style of a bar and that of a bar with a band, named by their
+                                   SHA-256; the first line of each says which it is
         <16 hex>.js                the scripts of the bar and of the bar of a page to read, named
-                                   likewise; the first, which holds the note layer, is the longer
+                                   and marked likewise
         words.json                 `_build_words`
         assets.json                `{"digest", "stamp"}`: the digest of the other files
                                    (`reviewmachine.compute_assets_digest`), and `stamp`, that of the
