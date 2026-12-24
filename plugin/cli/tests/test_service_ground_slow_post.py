@@ -118,8 +118,44 @@ def test_clients_that_leave_while_they_wait_leave_nothing_behind(world, start_fa
     blocked.release()
     page = receive(stays)
     assert (page.status, page.body) == (200, b"<p>the page</p>"), page
-    assert open_events(world, project, seconds=10) == 200
-    assert wait_until(lambda: count_resources(process.pid)[0] <= handles + 12, 15), "connections were left behind"
+    left = wait_until(lambda: count_resources(process.pid)[0] <= handles + 12, 15)
+    assert left, "the connections of clients that left stay open"
+    assert proves(project.port, project.secret)
+
+
+@WINDOWS_ONLY
+def test_a_page_that_came_starts_the_waits_over(world, start_faulty, block):  # noqa: F811
+    """Adversarial where: the waits of a folder that was slow once are kept after
+    its pages came, so the next slow moment leaves the person waiting for 30 s."""
+    project = world.project()
+    start_faulty(project)
+    waits = []
+    for _ in range(2):
+        blocked = block(project.vault / "tmp" / "fault-page.html", b"<p>the page</p>")
+        waits.append(find_wait(receive(ask_page(project))))
+        blocked.release()
+        assert wait_until(lambda: open_events(world, project, seconds=10) == 200, 10), "the project stayed marked"
+        page = receive(ask_page(project))
+        assert (page.status, page.body) == (200, b"<p>the page</p>"), page
+    assert waits[0] == waits[1], waits
+
+
+@WINDOWS_ONLY
+def test_a_hold_whose_client_left_before_it_came_leaves(world, start_faulty, block):  # noqa: F811
+    """Adversarial where: the client of a held page goes away while the route still
+    reads, and the hold it gives is kept for a connection that is closed, so what
+    the route counted for the page is counted for good."""
+    project = world.project()
+    start_faulty(project)
+    left = project.vault / "tmp" / "fault-left"
+    blocked = block(request_path(project, project.rid), make_request(project, project.rid))
+    sock = send(project.port, "GET", project.page("/fault-held"), seconds=10)
+    time.sleep(0.2)
+    sock.close()
+    time.sleep(0.2)
+    assert not left.exists()
+    blocked.release()
+    assert wait_until(left.exists, 10), "the hold of a client that left did not leave"
 
 
 @WINDOWS_ONLY
