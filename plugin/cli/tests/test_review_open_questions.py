@@ -17,6 +17,9 @@ approved and that Finish review waits for every question.
     POST /r/<id>/<token>/done  answers 409 with those words and writes nothing while
         a document Finish review would approve holds an open question.
 
+    Both wait for a notes file that another writer replaces or holds; one that stays
+    unreadable is a 409 that says so and names the file.
+
 Adversarial themes: an approval sent by a stale page; the record half of a record and
 page pair approved while the page half holds the question; a question answered with a
 text only, or with a choice and no text; an empty answer saved by clearing the field;
@@ -24,14 +27,17 @@ Needs changes refused with the approval; a document already approved holding Fin
 review shut; one question left among several; a page with no question at all.
 """
 
+import hashlib
 import json
 import os
 import sys
+import threading
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import reviewlib  # noqa: E402
 from tests import test_review_web as web_tests  # noqa: E402
+from tests.test_review_notes import each_read_refused, make_note, refuse_read  # noqa: E402
 
 QUESTION_ID = "c-question"
 
@@ -85,6 +91,122 @@ class OpenQuestions(web_tests.WebProject):
         self.answer(0, "yes")
         status, answer = self.verdict_answer(0, "approved")
         self.assertEqual(status, 200, answer)
+
+    def notes_file(self, index=0):
+        return reviewlib.notes_path(self.request_file(), index)
+
+    def assert_refused_as_unreadable(self, status, answer, name):
+        self.assertEqual(status, 409, answer)
+        self.assertIn("cannot be read", answer["error"])
+        self.assertIn(name, answer["error"])
+        self.assertNotIn("question", answer["error"])
+
+    def test_an_approval_and_a_finish_wait_for_a_notes_file_that_is_not_whole_for_a_moment(self):
+        """Adversarial where: the file that another writer replaces reads as one
+        with no answers, and a review with every question answered is refused."""
+        for tail, body in (("done", {}), ("verdict", {"document": 0, "verdict": "approved"})):
+            with self.subTest(tail):
+                self.start(self.page)
+                self.answer(0, "yes")
+                whole = self.notes_file().read_bytes()
+                self.notes_file().write_bytes(whole[:-20])
+                timer = threading.Timer(0.3, self.notes_file().write_bytes, [whole])
+                timer.start()
+                status, answer = self.route(tail, body)
+                timer.join()
+                self.assertEqual(status, 200, answer)
+
+    def test_a_finish_and_a_save_wait_for_a_held_notes_file_at_each_of_their_reads(self):
+        """Adversarial where: the questions are read with patience and the `done`
+        of Compass is not, so a finished review is refused as one Compass still
+        works on."""
+        for tail in ("done", "record"):
+            def run():
+                self.start(self.doc, self.page)
+                self.answer(1, "yes")
+                self.write_send(self.rid, 1, index=1, file="specs/SPEC-001-x.html")
+                self.send_taken_path(self.rid).write_bytes(b"")
+                reviewlib.set_progress(self.request_file(), "done", "Done")
+                names.append(self.notes_file(1).name)
+                text = self.doc.read_bytes()
+                body = {} if tail == "done" else {"document": 0, "text": text.decode("utf-8") + "more\n",
+                                                  "base": hashlib.sha256(text).hexdigest()}
+                with refuse_read(names[-1], at, self.service.thread) as reads:
+                    status, answer = self.route(tail, body)
+                reviewlib.closed_path(self.request_file()).write_bytes(b"")
+                self.assertEqual(status, 200, answer)
+                if tail == "record":
+                    self.git("commit", "-q", "-am", "the saved record")
+                return len(reads)
+
+            names = []
+            for at in range(1, 50):
+                with self.subTest(f"{tail}, read {at} refused"):
+                    if run() < at:
+                        break
+            self.assertGreater(at, 1, tail)
+
+    def test_a_notes_file_that_stays_unreadable_is_named_and_no_question_is_called_open(self):
+        """Adversarial where: the refusal sends the human to questions that are
+        answered, or the review is approved with its answers unread."""
+        self.start(self.plan, self.page)
+        self.answer(1, "yes")
+        self.notes_file(1).write_text('{"notes": [', encoding="utf-8")
+        name = self.notes_file(1).name
+        self.assert_refused_as_unreadable(*self.route("done", {}), name)
+        self.assert_refused_as_unreadable(*self.verdict_answer(1, "approved"), name)
+        self.assertEqual(self.written(), [])
+        self.assertFalse(reviewlib.closed_path(self.request_file()).exists())
+
+    def test_an_answer_file_that_is_held_for_a_moment_counts_as_an_answer(self):
+        """Adversarial where: the held file reads as no answer, so a verdict
+        changed back is refused as one the document already holds."""
+        self.start(self.page)
+        self.answer(0, "yes")
+        self.assertEqual(self.verdict_answer(0, "changes", "rework")[0], 200)
+        self.assertEqual(self.verdict_answer(0, "approved")[0], 200)
+        name = f"{self.rid}.revision.0.1.json"
+        change = {"document": 0, "verdict": "changes", "note": "again"}
+
+        def change_back():
+            status, answer = self.route("verdict", change)
+            self.assertEqual(status, 200, answer)
+            newest = reviewlib.revision_path(self.request_file(), 0, 2)
+            os.replace(newest, newest.with_suffix(".aside"))
+
+        each_read_refused(self, name, change_back, self.service.thread)
+
+    def test_a_finish_asks_nothing_of_an_approved_document_whose_answer_file_is_held_for_a_moment(self):
+        for at in range(1, 50):
+            with self.subTest(f"read {at} refused"):
+                request = self.start(self.page)
+                reviewlib.answer_document(self.request_file(), request, 0, "approved")
+                with refuse_read(f"{self.rid}.verdict.json", at, self.service.thread) as reads:
+                    status, answer = self.route("done", {})
+                reviewlib.closed_path(self.request_file()).write_bytes(b"")
+                self.assertEqual(status, 200, answer)
+                self.assertEqual([name for name in self.written() if ".revision" in name and self.rid in name], [])
+            if len(reads) < at:
+                break
+        self.assertGreater(at, 1)
+
+    def test_a_review_whose_notes_file_is_held_or_torn_keeps_its_open_note(self):
+        """Adversarial where: the next review of one document closes the older
+        one, whose other document holds a note that nobody read."""
+        request = self.start(self.plan, self.doc)
+        path = self.request_file()
+        for index in (0, 1):
+            self.assertEqual(self.verdict_answer(index, "approved")[0], 200)
+        for answer in reviewlib._answer_files(path, request):
+            reviewlib.marker_of(answer).write_bytes(b"")
+        holds = lambda: reviewlib.holds_work_beside(path, request, [self.plan])
+        self.assertFalse(holds())
+        self.write_notes(self.rid, [make_note("n1", resolved=True)], index=1)
+        each_read_refused(self, self.notes_file(1).name, lambda: self.assertFalse(holds()), self.service.thread)
+        self.write_notes(self.rid, [make_note("n1")], index=1)
+        each_read_refused(self, self.notes_file(1).name, lambda: self.assertTrue(holds()), self.service.thread)
+        self.notes_file(1).write_text("{", encoding="utf-8")
+        self.assertTrue(holds())
 
     def test_needs_changes_is_taken_while_a_question_is_open(self):
         """Adversarial where: the guard also blocks the way to say the page itself is wrong."""

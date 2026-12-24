@@ -749,13 +749,15 @@ def close(compass_vault, request_id):
     """Close the review whose id is exactly `request_id` by writing its
     `<id>.closed`. Returns None when no such request exists, else the list of
     its documents still waiting on the human: empty when the review closed;
-    otherwise the review stays open. Nothing is removed."""
+    otherwise the review stays open. Nothing is removed. `FileUnreadable` when
+    an answer file stays held."""
     found = find_request(compass_vault, request_id)
     if found is None:
         return None
     path, request = found
     names = request_files(request)
-    waiting = [names[i] for i in sorted(waiting_indexes(path, request))]
+    with deciding():
+        waiting = [names[i] for i in sorted(waiting_indexes(path, request))]
     if not waiting:
         closed_path(path).write_bytes(b"")
     return waiting
@@ -863,8 +865,7 @@ def _earlier_bodies(compass_vault, paths, before=None):
             if slot is None:
                 continue
             unplaced.discard(slot)
-            body = _read_whole(notes_path(path, position)) if notes_path(path, position).exists() else None
-            found[slot] = (earlier["id"], body)
+            found[slot] = (earlier["id"], _read_present(notes_path(path, position)))
     return found
 
 
@@ -1234,9 +1235,40 @@ def changes_record(compass_vault, root, documents):
     return record
 
 
+_DECIDING = threading.local()
+
+
+@contextlib.contextmanager
+def deciding():
+    """While the block runs, this thread reads the files of a review for a
+    decision: a file another process holds open is waited for, and so is a notes
+    file that is not yet whole. `FileUnreadable` when one stays so."""
+    held = _is_deciding()
+    _DECIDING.on = True
+    try:
+        yield
+    finally:
+        _DECIDING.on = held
+
+
+def _is_deciding():
+    return getattr(_DECIDING, "on", False)
+
+
 def read_json(path):
     """The parsed object at `path`, or None when absent or not yet a whole
-    JSON object (the surface may be mid-write)."""
+    JSON object (the surface may be mid-write). Inside `deciding()` a file held
+    open by another process is waited for."""
+    if not _is_deciding():
+        return _read_object(path)
+    try:
+        return read_released_json(path)
+    except PermissionError as error:
+        raise FileUnreadable(f"{Path(path).name} is held open by another process") from error
+
+
+def _read_object(path):
+    """`read_json` of the file as it is at this moment."""
     try:
         value = json.loads(Path(path).read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
@@ -1835,10 +1867,19 @@ def _holds_open_note(request_path, positions):
 def holds_work_beside(request_path, request, documents):
     """Whether the answered review holds a document, outside `documents` and
     those a newer review holds, that is not done with: its verdict is not
-    `approved`, a question or a note on it is open, or nobody has taken an
-    answer or a send on it. A page to read holds no work."""
+    `approved`, a question or a note on it is open, nobody has taken an
+    answer or a send on it, or a file that says so stays unreadable. A page to
+    read holds no work."""
     if is_read_only(request):
         return False
+    try:
+        with deciding():
+            return _finds_work_beside(request_path, request, documents)
+    except FileUnreadable:
+        return True
+
+
+def _finds_work_beside(request_path, request, documents):
     vault = vault_of_request(request_path)
     targets = [Path(d).resolve() for d in documents]
     everything = set(range(len(request_files(request))))
@@ -1998,6 +2039,11 @@ class NotesError(Exception):
     """A notes command that cannot be carried out; the message says why."""
 
 
+class FileUnreadable(NotesError):
+    """A file of a review that is there and could not be read whole in every
+    try; the message names it."""
+
+
 class LockTimeout(NotesError):
     """Another writer held a turn past `LOCK_SECONDS`; nothing was written."""
 
@@ -2010,9 +2056,19 @@ def notes_path(request_path, index):
 
 def read_notes(path):
     """The notes file at `path` as a dict, or None when it is absent, not yet
-    whole JSON, or has no `notes` list."""
-    body = read_json(path)
+    whole JSON, or has no `notes` list. Inside `deciding()` None means absent
+    alone."""
+    return _read_present(path) if _is_deciding() else _notes_body(read_json(path))
+
+
+def _notes_body(body):
+    """`body` when it is a notes body, one with a `notes` list, else None."""
     return body if body is not None and isinstance(body.get("notes"), list) else None
+
+
+def _read_present(path):
+    """The notes body at `path`, None when there is no such file."""
+    return _read_whole(path) if path.exists() else None
 
 
 def notes_files(request_path):
@@ -2107,14 +2163,14 @@ def _change_notes(path, change):
 
 def _read_whole(path):
     """The notes body at `path`, read again a few times while it is not yet
-    whole; NotesError when it stays absent or torn."""
+    whole; `FileUnreadable` when it stays absent or torn."""
     for attempt in range(READ_TRIES):
-        body = read_notes(path)
+        body = _notes_body(_read_object(path))
         if body is not None or attempt == READ_TRIES - 1:
             break
         time.sleep(0.02)
     if body is None:
-        raise NotesError(f"{path.name} is absent or not yet whole")
+        raise FileUnreadable(f"{path.name} is absent or not yet whole")
     return body
 
 
@@ -2195,16 +2251,16 @@ def _note_in(body, note_id):
 
 
 def _locate_note(request_path, note_id):
-    """The path of the notes file holding the note `note_id`."""
+    """The path of the notes file holding the note `note_id`. `FileUnreadable`
+    when no file that can be read holds it and one cannot be read."""
+    unread = None
     for _, path in notes_files(request_path):
-        for attempt in range(READ_TRIES):
-            body = read_notes(path)
-            if body is not None or attempt == READ_TRIES - 1:
-                break
-            time.sleep(0.02)
-        if body is not None and _note_in(body, note_id) is not None:
-            return path
-    raise NotesError(f"no note {note_id!r} in the notes of this review")
+        try:
+            if _note_in(_read_whole(path), note_id) is not None:
+                return path
+        except FileUnreadable as error:
+            unread = error
+    raise unread or NotesError(f"no note {note_id!r} in the notes of this review")
 
 
 def _append_message(note, text):
@@ -2657,9 +2713,14 @@ def settled_path(request_path):
 def settle(directory, session):
     """Mark, for each open review of `session`, what the turn that just ended
     finished: a round whose notes all have an answer, or an approval. A later
-    turn of the session reads that review as finished."""
+    turn of the session reads that review as finished. A review with a file that
+    stays unreadable is not marked."""
     for path, request in list_reviews_of(directory, session):
-        facts = gather_facts(path, request)[0]
+        try:
+            with deciding():
+                facts = gather_facts(path, request)[0]
+        except FileUnreadable:
+            continue
         if judge(facts)[0] in ("done", "rest"):
             with contextlib.suppress(OSError):
                 _write_atomic(settled_path(path), json.dumps(
@@ -2746,6 +2807,7 @@ def _has_notes(files):
     return any(_kept_notes(read_notes(path)) for _, path in files)
 
 
+@deciding()
 def set_progress(request_path, state, text, step=None, of=None):
     """Store Compass's status in every notes file of the review; a review with
     no notes file yet takes it, in `<id>.progress.json`, only once a document
@@ -2808,6 +2870,7 @@ def page_cards(request_path):
     return cards
 
 
+@deciding()
 def set_tour(request_path, steps):
     """Store the tour. A step is `{"note"?, "card"?, "text"}` and names a note
     of the review, a card of one of the review's pages, or both, the card then
@@ -3044,7 +3107,7 @@ def _write_page(request_path, index, change):
     path = notes_path(request_path, index)
     with _turn(path):
         identity = {"id": review_id, "index": index, "file": file}
-        held = _read_whole(path) if path.exists() else {}
+        held = _read_present(path) or {}
         body = {**identity, "notes": [], "draft": "", "status": None, "tour": [], **held, **identity}
         if change(body) is False:
             return body
@@ -3196,7 +3259,8 @@ def open_questions(compass_vault, request_path, request, positions):
     `.html` page holds a question (a `data-answer-id` fieldset) with no answer
     in the document's notes file, in page order; a document with none is left
     out. An answer is given once it holds a choice or a text, `other` once it
-    holds a text."""
+    holds a text. Inside `deciding()` a notes file that stays unreadable is a
+    `FileUnreadable`; elsewhere it holds no answer."""
     located = locate(compass_vault, request)
     if located is None:
         return {}
@@ -3209,7 +3273,8 @@ def open_questions(compass_vault, request_path, request, positions):
             page_text = Path(path).read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        body = read_json(notes_path(request_path, position))
+        notes = notes_path(request_path, position)
+        body = read_notes(notes) if _is_deciding() else read_json(notes)
         held = body.get("answers") if isinstance(body, dict) else None
         held = held if isinstance(held, dict) else {}
         ids = [answer_id for answer_id, _ in page_answers(page_text) if not _given(held.get(answer_id))]
@@ -3350,7 +3415,7 @@ def write_send(request_path, index, note_ids, at=None):
     prefix = Path(request_path).name.replace(".request.json", ".send")
     sends = Path(request_path).with_name(prefix)
     with _turn(notes):
-        held = _read_whole(notes)["notes"] if notes.exists() else []
+        held = (_read_present(notes) or {"notes": []})["notes"]
         saved = {n.get("id") for n in held if isinstance(n, dict)}
         unsaved = [i for i in note_ids if i not in saved]
         if unsaved:
@@ -3368,7 +3433,8 @@ def write_send(request_path, index, note_ids, at=None):
                     break
                 except FileExistsError:
                     number += 1
-            body = read_json(target)
+            with deciding():
+                body = read_json(target)
             if body is None:
                 raise NotesError(f"{target.name} is not whole")
             return body

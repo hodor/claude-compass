@@ -968,6 +968,17 @@ class Refusal(Exception):
         self.text = text
 
 
+@contextlib.contextmanager
+def refuse_unreadable():
+    """Read the review's files for a decision (`reviewlib.deciding`); one that
+    stays unreadable is a Refusal 409 that says so."""
+    try:
+        with reviewlib.deciding():
+            yield
+    except reviewlib.FileUnreadable as error:
+        raise Refusal(409, f"A file of this review cannot be read now. Try again. ({error})") from error
+
+
 class Page:
     """What the service knows of one open page: the revisions saved in its
     session, the note ids it renamed, the copies of its notes last saved, and
@@ -1649,9 +1660,10 @@ class Handler:
     def refuse_open_questions(self, service, request_path, request, positions):
         """Refuse with 409 and the words of the state list when a document among
         `positions` holds a question with no answer."""
-        if reviewlib.is_closed(request_path, request):
-            return
-        held = reviewlib.open_questions(service.vault, request_path, request, positions)
+        with refuse_unreadable():
+            if reviewlib.is_closed(request_path, request):
+                return
+            held = reviewlib.open_questions(service.vault, request_path, request, positions)
         count = sum(len(ids) for ids in held.values())
         if count:
             raise Refusal(409, reviewlib.open_questions_words(count))
@@ -1677,7 +1689,7 @@ class Handler:
         if word == "approved":
             self.refuse_open_questions(service, request_path, request, reviewlib.unit_positions(request, position))
         try:
-            with service.writing:
+            with service.writing, refuse_unreadable():
                 positions = reviewlib.answer_document(request_path, request, position, word, note)
         except reviewlib.AnswerRefused as refused:
             raise Refusal({"closed": 410, "settled": 409, "read_only": 409}.get(refused.reason, 400), str(refused))
@@ -1703,13 +1715,14 @@ class Handler:
     def take_done(self, service, request_path, request):
         self.refuse_read_only(request)
         self.read_object(set())
-        current = reviewlib.current_verdicts(request_path, request)
-        moved = reviewlib.taken_over_positions(request_path, request)
+        with refuse_unreadable():
+            current = reviewlib.current_verdicts(request_path, request)
+            moved = reviewlib.taken_over_positions(request_path, request)
         self.refuse_open_questions(service, request_path, request,
                                    [i for i in range(len(reviewlib.request_files(request)))
                                     if i not in moved and current.get(i) != "approved"])
         try:
-            with service.writing:
+            with service.writing, refuse_unreadable():
                 positions = reviewlib.finish(request_path)
         except reviewlib.AnswerRefused as refused:
             raise Refusal({"closed": 410, "working": 409, "read_only": 409}.get(refused.reason, 400), str(refused))
@@ -1795,7 +1808,7 @@ class Handler:
             raise Refusal(400, "the text is not valid Unicode")
         record = self.find_record(service, request, position)
         try:
-            with reviewlib.while_open(request_path), get_record_lock(record):
+            with reviewlib.while_open(request_path), get_record_lock(record), refuse_unreadable():
                 if reviewlib.compass_works(request_path):
                     raise Refusal(409, "Compass is working on your send")
                 try:
