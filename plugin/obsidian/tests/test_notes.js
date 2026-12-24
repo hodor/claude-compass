@@ -5085,6 +5085,24 @@ const lastAnswer = (ctx, id) => {
 };
 
 describe("layer: answers on questions and guesses", () => {
+  it("says Saved of a note or an answer only when that one is stored", () => {
+    /** Adversarial where: the notes and the answers count their saves together, so an answer stored
+     *  after a refused save of notes shows the notes as saved, or notes an answer that was refused. */
+    const ctx = startAnswerLayer();
+    const id = ctx.layer.draw({ cardId: "c1", area: AREA.first, kind: "note" });
+    const drawn = ctx.host.last("notes").rev;
+    typeInto(ctx, "q1", "an answer");
+    const said = ctx.host.of("widget").pop().rev;
+    const states = () => [threadOf(ctx, id), answerSet(ctx, "q1")].map((e) => e.getAttribute("data-save"));
+    assert.deepEqual(states(), ["unsaved", "unsaved"]);
+    ctx.layer.receive({ type: "saved", rev: said });
+    assert.deepEqual(states(), ["unsaved", "saved"]);
+    typeInto(ctx, "q1", "another");
+    ctx.layer.say(id, "words");
+    ctx.layer.receive({ type: "saved", rev: ctx.host.last("notes").rev });
+    assert.deepEqual(states(), ["saved", "unsaved"], `${drawn}`);
+  });
+
   it("posts the whole answer as the reader types and as the reader chooses, keeping the other half", () => {
     /** Adversarial where: typing posts only the text and loses the chosen word, choosing posts only
      *  the word and loses the typed text, a text with a line break or a quote is changed on the way,
