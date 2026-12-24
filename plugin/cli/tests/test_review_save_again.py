@@ -147,11 +147,13 @@ class SaveAgain(unittest.TestCase):
         *_, last = run_steps(refuse(answer("q1", "one"), answer=409), WAIT)
         self.assertEqual(last["box"], ANSWER_NOT_SAVED)
 
-    def test_a_failed_draft_is_saved_again_unless_the_page_wrote_since(self):
+    def test_a_failed_draft_is_saved_again_unless_its_note_was_typed_in_since(self):
         failed, changed, again = run_steps(refuse(DRAFT, draft=503), CHANGED, refuse(WAIT))
         self.assertEqual((failed["reloads"], changed["reloads"], len(again["posted"]), again["reloads"]), (0, 0, 1, 1))
+        *_, again = run_steps(refuse(DRAFT, draft=503), refuse({"post": {**DRAFT["post"], "text": ""}}), WAIT)
+        self.assertEqual(again["posted"], [], "the text was said, and is not half typed again")
         *_, again = run_steps(refuse(DRAFT, draft=503), refuse(notes(1)), WAIT)
-        self.assertEqual(again["posted"], [])
+        self.assertEqual([m["text"] for m in again["posted"]], ["half typed"])
 
     def test_a_send_is_not_pressed_again_by_itself_and_a_closed_review_is_not_asked_again(self):
         """Adversarial where: the send the page told as failed goes out later, beside

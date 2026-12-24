@@ -1026,7 +1026,7 @@ class Page:
         self.view = view
         self.lock = threading.RLock()
         self.notes_rev = None
-        self.draft_rev = None
+        self.draft_revs = {}
         self.base = {}
         self.known = {}
         self.text = text
@@ -1960,11 +1960,11 @@ class Handler:
             if not isinstance(message.get("note"), str) or not isinstance(message.get("text"), str):
                 raise Refusal(400, "a draft is a note id and a text")
             with page.lock:
-                if page.draft_rev is not None and rev is not None and rev < page.draft_rev:
+                if rev is not None and rev < page.draft_revs.get(message["note"], 0):
                     raise Refusal(409, "a newer draft is already written")
                 reviewlib.save_draft(request_path, index, message["note"], message["text"], view, sent, loaded)
                 if rev is not None:
-                    page.draft_rev = rev if page.draft_rev is None else max(page.draft_rev, rev)
+                    page.draft_revs[message["note"]] = rev
             return rev
         if kind == "send":
             names = message.get("notes")

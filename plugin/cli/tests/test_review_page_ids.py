@@ -140,6 +140,16 @@ class PageIds(ServeProject):
 
         self.for_each_version(run)
 
+    def test_a_draft_of_one_note_is_not_older_than_that_of_another(self):
+        """Adversarial where: the page counts the drafts of all its notes, so one that
+        is made again after another note was typed in is refused as an old one."""
+        page = self.open_beside()
+        def draft(note, text, rev):
+            return page.post({"type": "draft", "note": note, "text": text, "rev": rev}, [note])
+        page.save(write_words(MINE, 2), write_words("third", 3, note_id="n5"))
+        self.assertEqual([draft("n5", "later", 7), draft("n1", "first", 6), draft("n1", "older", 5)], [200, 200, 409])
+        self.assertEqual(self.notes_body()["drafts"], {"n5": "later", "n2": "first"})
+
     def test_a_move_accepted_after_a_restart_moves_the_pages_own_note(self):
         def run(older):
             page = self.open_beside(older)

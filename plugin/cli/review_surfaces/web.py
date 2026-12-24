@@ -901,10 +901,11 @@ RELAY_SCRIPT = r"""
   function lost(status) {
     return status >= 500 || status === 403 || status === 404 || status === 410;
   }
-  // The thing a message writes: all the notes of the page, one answer, or, for any other message, a
-  // thing that the next post of any kind takes the place of.
+  // The thing a message writes: all the notes of the page, the draft of one note, one answer, or, for
+  // any other message, a thing that the next post of any kind takes the place of.
   function placeOf(message) {
     if (message.type === "notes") return "notes";
+    if (message.type === "draft") return "draft " + message.note;
     var held = message.type === "answer" ? message : message.type === "widget" ? message.record : null;
     return held && held.id ? "answer " + held.id : "last";
   }
