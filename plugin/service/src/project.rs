@@ -473,7 +473,7 @@ fn refuse(what: &str, folder: &Path, error: &io::Error) -> Outcome {
 
 /// The folder at `path` as `str(Path(path).resolve())` of Python names it, None
 /// when there is no folder.
-fn resolve(path: &Path) -> Option<PathBuf> {
+pub fn resolve(path: &Path) -> Option<PathBuf> {
     fault::tick();
     let found = fs::canonicalize(path).ok().filter(|found| found.is_dir())?;
     Some(match found.to_str().and_then(|text| text.strip_prefix(r"\\?\UNC\")) {

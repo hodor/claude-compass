@@ -123,11 +123,14 @@ pub fn parse_request(input: &[u8]) -> Parsed {
     Parsed::Complete(request, total)
 }
 
-/// Appends one answer to `out`. Every answer forbids sending its address on,
-/// reading it as another type than it names, and storing it.
-pub fn write_response(out: &mut Vec<u8>, status: u16, kind: &str, body: &[u8], keep_alive: bool) {
+/// Appends one answer to `out`, with `headers`, whole lines that each end in
+/// CRLF, beside its own. Every answer forbids sending its address on, reading it
+/// as another type than it names, and storing it.
+pub fn write_response(out: &mut Vec<u8>, status: u16, kind: &str, headers: &str, body: &[u8], keep_alive: bool) {
     let reason = match status {
         200 => "OK",
+        204 => "No Content",
+        303 => "See Other",
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
@@ -141,22 +144,33 @@ pub fn write_response(out: &mut Vec<u8>, status: u16, kind: &str, body: &[u8], k
     };
     let connection = if keep_alive { "keep-alive" } else { "close" };
     // Writing to a `Vec` cannot fail.
+    let _ = write!(out, "HTTP/1.1 {status} {reason}\r\n");
+    // A 204 has no body and names none.
+    if status != 204 {
+        let _ = write!(out, "Content-Type: {kind}\r\nContent-Length: {}\r\n", body.len());
+    }
     let _ = write!(
         out,
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nConnection: {connection}\r\n\r\n",
-        body.len()
+        "{headers}Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nConnection: {connection}\r\n\r\n"
     );
     out.extend_from_slice(body);
 }
 
 /// Appends to `out` the head of an event stream, an answer that ends when the
-/// connection closes, and the event that opens it.
-pub fn write_stream_opening(out: &mut Vec<u8>) {
-    out.extend_from_slice(
-        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\
-          Referrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n\
-          event: hello\ndata: {}\n\n",
+/// connection closes, with `headers` as in `write_response`.
+pub fn write_stream_head(out: &mut Vec<u8>, headers: &str) {
+    let _ = write!(
+        out,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n{headers}Cache-Control: no-store\r\n\
+         Referrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
     );
+}
+
+/// Appends to `out` the head of the event stream of a review's page and the
+/// event that opens it.
+pub fn write_stream_opening(out: &mut Vec<u8>) {
+    write_stream_head(out, "");
+    out.extend_from_slice(b"event: hello\ndata: {}\n\n");
 }
 
 #[cfg(test)]

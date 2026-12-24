@@ -15,9 +15,11 @@
 mod alnum;
 mod entities;
 mod fault;
+mod home;
 mod http;
 mod pending;
 mod project;
+mod projects;
 mod proof;
 mod pypath;
 mod pytext;

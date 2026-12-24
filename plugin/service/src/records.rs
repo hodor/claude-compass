@@ -147,7 +147,7 @@ pub fn read_handover(home: &Path) -> Vec<(String, u16)> {
 
 /// The text of `path` without its byte order mark, None when there is no file.
 /// An error of kind `InvalidData` says it is not UTF-8.
-fn read_text(path: &Path) -> io::Result<Option<String>> {
+pub fn read_text(path: &Path) -> io::Result<Option<String>> {
     match retry_while_open(|| fs::read_to_string(path)) {
         Ok(text) => Ok(Some(text.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(text))),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),

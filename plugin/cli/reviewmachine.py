@@ -88,6 +88,8 @@ AFTER_ATTACH_SECONDS = 6
 LOCK_SECONDS = 60
 # The longest a service takes to answer an attach, which can wait on the port record.
 ATTACH_SECONDS = 30
+# The longest a service takes to give the list of every project's reviews.
+LIST_SECONDS = 30
 # How long an attach answered 503, as by a service that is ending, is sent again,
 # and likewise one that met a service being replaced.
 BUSY_SECONDS = 20
@@ -758,6 +760,57 @@ def _reach_service():
                           else _name_build(None) if isinstance(why, _NoBuild) else build)
             raise
     return service, challenge
+
+
+def read_home_list():
+    """`(list, None)`: the reviews of every project of `projects.json`, as the
+    machine's service gives them on `/home/<page token>/list`. The service is
+    started when none answers. `(None, reason)` when none gives the list. The list:
+
+        {"projects": [{"key", "path", "name", "state",
+                       "waiting": [{"id", "question", "sent"}],
+                       "ended": [{"id", "question", "answered_at"}],
+                       "tasks": [{"date", "text"}],
+                       "answered": <int>}]}
+
+    `sent` and `answered_at` are in seconds since the epoch, and `answered` counts
+    the answered reviews that are not over and do not wait."""
+    import http.client
+
+    why = None
+    # A service that was replaced meanwhile leaves its request to the next one.
+    for _ in range(2):
+        try:
+            service, _ = _reach_service()
+        except (_NoService, OSError, RuntimeError) as error:
+            why = str(error)
+            break
+        try:
+            return _ask_home_list(service), None
+        except (OSError, ValueError, http.client.HTTPException) as error:
+            why = f"the review service on port {service['port']} gives no list: {error or type(error).__name__}"
+    log(f"list: {why}")
+    return None, why
+
+
+def _ask_home_list(service):
+    """The list that the service `service` names gives; ValueError when it gives
+    none."""
+    import http.client
+
+    import reviewserve
+
+    token = reviewserve.token_for(service["secret"], "home\0compass-review")
+    connection = http.client.HTTPConnection(reviewserve.HOST, service["port"], timeout=LIST_SECONDS)
+    try:
+        connection.request("GET", f"/home/{token}/list")
+        response = connection.getresponse()
+        body = response.read()
+    finally:
+        connection.close()
+    if response.status != 200:
+        raise ValueError(f"it answered {response.status}")
+    return json.loads(body)
 
 
 def read_python_info(vault):

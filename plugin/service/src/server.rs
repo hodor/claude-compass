@@ -1,9 +1,10 @@
 //! The HTTP server: one loop on `mio` for every socket, which sleeps until a
 //! socket, a thread or a timer has something for it. The main port takes
-//! `/attach`, and each attached project is served on a port of its own, with a
-//! secret of its own. The loop opens no file of a project: each attach runs on
-//! a thread of its own, and each project's files are read by its worker, so
-//! that a slow or faulty project holds up no other. A project whose read is
+//! `/attach` and the routes of `home`, and each attached project is served on a
+//! port of its own, with a secret of its own. The loop opens no file of a
+//! project: each attach runs on a thread of its own, and each project's files
+//! are read by its worker or a thread of `home`, so that a slow or faulty
+//! project holds up no other. A project whose read is
 //! over its limit is not reachable until the read ends, and its requests that
 //! need its files are answered 503. An attach over its limit is given up.
 //!
@@ -11,9 +12,9 @@
 //! one, its review folder is watched, and so is the folder of each page's
 //! document. The review folder stays watched for the watch time after the last
 //! page left. A project is released by `/stop` on its port, and when its release
-//! time passes with no page and no open review. Once a proved attach has
-//! arrived, the process ends as soon as it serves no project and no attach
-//! waits.
+//! time passes with no page and no open review. Once a proved attach or a
+//! request with the page token has arrived, the process ends as soon as it
+//! serves no project, no attach waits and `home` does not hold it.
 //!
 //! A project whose `serve.json` names another live service is left to it: an
 //! attach of it is answered 409, and its release or age timer releases it.
@@ -39,12 +40,14 @@ use mio::net::{TcpListener, TcpStream};
 use mio::{Events, Interest, Poll, Token, Waker};
 
 use crate::fault::{self, Context, Progress};
-use crate::http::{Parsed, Request, parse_request, write_response, write_stream_opening};
+use crate::home::{self, Act, Home, Take};
+use crate::http::{Parsed, Request, parse_request, write_response, write_stream_head, write_stream_opening};
 use crate::pending::Pending;
 use crate::project::{
     Attached, Attacher, Attaches, Caller, Done, Job, Outcome, Reply, STACK, Start, Table, Worker, open_listener,
 };
 use crate::proof::{self, Challenges};
+use crate::pypath::normcase;
 use crate::pyvalue::{self, Value, from_os, to_os};
 use crate::records;
 use crate::timers::{Clock, Times};
@@ -73,6 +76,8 @@ const STOP_BODY: usize = 4096;
 const ATTACH_BODY: usize = 64 * 1024;
 /// The most bytes kept of what a connection sends while its answer is made.
 const AHEAD: usize = 128 * 1024;
+/// The most bytes a main page may have yet to take and still be sent more.
+const BEHIND: usize = 64 * 1024;
 
 pub struct Options {
     /// The Compass home.
@@ -103,7 +108,7 @@ struct Served {
 
 /// What an open page holds beside its connection.
 struct Page {
-    /// The watched folder of its document.
+    /// The watched folder of its document, None for a main page.
     folder: Option<PathBuf>,
 }
 
@@ -141,7 +146,7 @@ impl Connection {
     /// connection once the client has sent the rest of it.
     fn refuse(&mut self, status: u16, reason: &str) {
         let reason = if self.input.starts_with(b"HEAD ") { "" } else { reason };
-        write_response(&mut self.output, status, "text/plain", reason.as_bytes(), false);
+        write_response(&mut self.output, status, "text/plain", "", reason.as_bytes(), false);
         self.input = Vec::new();
         self.close_after = true;
         self.refused = true;
@@ -157,21 +162,24 @@ impl Connection {
     }
 }
 
-struct Answer {
-    status: u16,
-    kind: &'static str,
-    body: String,
+pub struct Answer {
+    pub status: u16,
+    pub kind: &'static str,
+    /// Header lines beside those of every answer, each with its CRLF.
+    pub headers: String,
+    pub body: String,
     /// The project of the port is released once the answer is made.
-    release: bool,
+    pub release: bool,
 }
 
 impl Answer {
-    fn refusal(status: u16) -> Self {
-        Self { status, kind: "text/plain", body: String::new(), release: false }
+    /// An answer with no body.
+    pub fn refusal(status: u16) -> Self {
+        Self { status, kind: "text/plain", headers: String::new(), body: String::new(), release: false }
     }
 
-    fn json(body: String) -> Self {
-        Self { status: 200, kind: "application/json", body, release: false }
+    pub fn json(body: String) -> Self {
+        Self { kind: "application/json", body, ..Self::refusal(200) }
     }
 
     fn attached() -> Self {
@@ -179,7 +187,7 @@ impl Answer {
     }
 
     /// The answer for a project whose files do not answer.
-    fn unreachable() -> Self {
+    pub fn unreachable() -> Self {
         Self { body: "not reachable".to_string(), ..Self::refusal(503) }
     }
 }
@@ -219,7 +227,7 @@ fn is_word_of_a_call(word: &[u8]) -> bool {
 
 /// The review id that `name`, a part of an address, spells: 1 to 80 letters,
 /// digits, `_` and `-`. None for anything else.
-fn read_review_id(name: &str) -> Option<String> {
+pub fn read_review_id(name: &str) -> Option<String> {
     let id = String::from_utf8(decode_query(name)).ok()?;
     let spelled = id.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte));
     (spelled && (1..=80).contains(&id.len())).then_some(id)
@@ -302,14 +310,16 @@ struct Server {
     reply_sender: Sender<Reply>,
     replies: Receiver<Reply>,
     waker: Arc<Waker>,
-    /// Whether a proved attach arrived, from which on a process with no project
-    /// ends.
+    /// Whether a proved attach or a request with the page token arrived, from
+    /// which on a process with no project ends.
     used: bool,
     /// When a process that inherited projects counts as used with no attach: the
     /// release time, which leaves its client's attach time to arrive.
     used_at: Option<Instant>,
     times: Times,
     folders: Folders,
+    /// The routes of the main page.
+    main_page: Home,
     /// Set once the process is ending: the time by which the loop ends.
     end_by: Option<Instant>,
 }
@@ -393,6 +403,7 @@ impl Server {
             }
             let _ = self.poll.registry().deregister(&mut connection.stream);
             self.attaches.forget(token);
+            self.main_page.forget(token);
             if let Some(page) = connection.page {
                 let port = connection.port;
                 self.guarded(port, |server| server.page_left(port, page));
@@ -551,12 +562,19 @@ impl Server {
             }
             return;
         }
+        let clicked = self.main_page.take_click(token).map(|click| {
+            let form = |vault: &Path| normcase(vault.as_os_str());
+            let served = self.projects.iter().find(|(_, project)| form(&project.vault) == form(&click.vault));
+            click.answer(answer.status, served.map(|(&port, project)| (port, project.secret.as_str())))
+        });
+        let answer = clicked.as_ref().unwrap_or(answer);
         let Some(connection) = self.connections.get_mut(&token) else {
             return;
         };
         connection.waiting = false;
         let keep = !connection.close_after;
-        write_response(&mut connection.output, answer.status, answer.kind, answer.body.as_bytes(), keep);
+        let body = answer.body.as_bytes();
+        write_response(&mut connection.output, answer.status, answer.kind, &answer.headers, body, keep);
         // A socket with room to write brings the connection back.
         self.watch_socket(token, Interest::READABLE | Interest::WRITABLE, true);
     }
@@ -576,7 +594,8 @@ impl Server {
         if let Some(connection) = self.connections.get_mut(&token) {
             let keep = request.keep_alive && !answer.release;
             connection.close_after = !keep;
-            write_response(&mut connection.output, answer.status, answer.kind, answer.body.as_bytes(), keep);
+            let body = answer.body.as_bytes();
+            write_response(&mut connection.output, answer.status, answer.kind, &answer.headers, body, keep);
         }
         if answer.release {
             self.release(port);
@@ -588,10 +607,14 @@ impl Server {
     /// The answer to `request` on `port`, None when a thread makes it or the
     /// connection is held open for a page.
     fn route(&mut self, token: Token, port: u16, request: &Request) -> Option<Answer> {
-        if !matches!(request.hosts.as_slice(), [host] if names_port(host, "", port)) {
+        let main = port == self.main_port;
+        let is_local = matches!(request.hosts.as_slice(), [host] if names_port(host, "", port));
+        if main && Home::owns(&request.path) {
+            return self.take_main_page(token, request, is_local);
+        }
+        if !is_local {
             return Some(Answer::refusal(403));
         }
-        let main = port == self.main_port;
         if main {
             fault::inject::at_main_request(&request.path);
         }
@@ -611,6 +634,51 @@ impl Server {
             (_, "/stop") if !main => Answer::refusal(405),
             _ => Answer::refusal(404),
         })
+    }
+
+    /// A request of the routes of `home`.
+    fn take_main_page(&mut self, token: Token, request: &Request, is_local: bool) -> Option<Answer> {
+        let taken = self.main_page.take(token, request, is_local, &self.secret, self.projects.is_empty());
+        let connection = self.connections.get_mut(&token)?;
+        match taken {
+            Take::Answer(answer) => {
+                self.used |= answer.status != 403;
+                return Some(answer);
+            }
+            Take::Wait => connection.waiting = true,
+            Take::Hold => {
+                connection.page = Some(Page { folder: None });
+                write_stream_head(&mut connection.output, home::HEADERS);
+            }
+        }
+        self.used = true;
+        None
+    }
+
+    /// Does what the routes of `home` have due.
+    fn run_main_page(&mut self, now: Instant) {
+        let connections = &self.connections;
+        let is_behind =
+            |token| connections.get(&token).is_some_and(|held: &Connection| held.output.len() - held.sent > BEHIND);
+        for act in self.main_page.run(now, is_behind) {
+            match act {
+                Act::Answer(tokens, answer) => {
+                    for token in tokens {
+                        self.reply(token, &answer);
+                    }
+                }
+                Act::Event(tokens, text) => {
+                    for token in tokens {
+                        if let Some(connection) = self.connections.get_mut(&token) {
+                            connection.output.extend_from_slice(text.as_bytes());
+                            self.watch_socket(token, Interest::READABLE | Interest::WRITABLE, true);
+                        }
+                    }
+                }
+                Act::Attach(token, _) if self.handover.is_some() => self.reply(token, &Answer::unreachable()),
+                Act::Attach(token, vault) => self.queue_attach(token, vault),
+            }
+        }
     }
 
     /// `GET /r/<id>/<i>/<token>/events` and `GET /r/<id>/<token>/live?page=<page
@@ -851,13 +919,20 @@ impl Server {
         let Some(vault) = body.as_ref().and_then(|body| body.get("vault")).and_then(Value::as_str) else {
             return Some(Answer::refusal(400));
         };
-        let connection = self.connections.get_mut(&token)?;
-        connection.waiting = true;
-        let caller = Caller::of(&connection.stream);
-        connection.caller = Some(Arc::clone(&caller));
-        self.attaches.push(token, vault.to_string(), Some(caller));
-        self.start_attaches();
+        self.queue_attach(token, vault.to_string());
         None
+    }
+
+    /// Queues the attach of `vault` for the connection of `token`, which waits
+    /// for its answer.
+    fn queue_attach(&mut self, token: Token, vault: String) {
+        if let Some(connection) = self.connections.get_mut(&token) {
+            connection.waiting = true;
+            let caller = Caller::of(&connection.stream);
+            connection.caller = Some(Arc::clone(&caller));
+            self.attaches.push(token, vault, Some(caller));
+            self.start_attaches();
+        }
     }
 
     /// Starts the queued attaches whose turn has come.
@@ -1108,6 +1183,7 @@ impl Server {
         self.take_outcomes();
         self.take_replies();
         let now = Instant::now();
+        self.run_main_page(now);
         if self.retry_at.is_some_and(|at| at <= now) {
             self.retry_at = None;
             for token in std::mem::take(&mut self.retry) {
@@ -1178,7 +1254,12 @@ impl Server {
                 // again to the successor.
                 self.hand_over();
                 self.end(now);
-            } else if self.used && self.projects.is_empty() && !self.attaches.is_waiting() && self.pending.is_empty() {
+            } else if self.used
+                && self.projects.is_empty()
+                && !self.attaches.is_waiting()
+                && self.pending.is_empty()
+                && !self.main_page.holds()
+            {
                 self.end(now);
             }
         }
@@ -1202,6 +1283,7 @@ impl Server {
             .chain(attach)
             .chain(fault::flush_repeats(now, false))
             .chain(self.folders.next_retry())
+            .chain(self.main_page.next_due(now))
             .chain(self.retry_at)
             .chain(self.handover.filter(|_| self.end_by.is_none()))
             .chain(self.pending.retry_at().filter(|_| self.handover.is_none()))
@@ -1275,6 +1357,7 @@ fn serve_until_end(home: &Path, options: Options) -> io::Result<()> {
         outcomes,
         reply_sender,
         replies,
+        main_page: Home::new(home, options.times, Arc::clone(&waker)),
         waker: Arc::clone(&waker),
         used: false,
         times: options.times,
