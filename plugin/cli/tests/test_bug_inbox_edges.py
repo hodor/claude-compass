@@ -454,6 +454,15 @@ class SettingsTests(test_bug_inbox.InboxFixture):
         self.assertEqual(json.loads(self.settings.read_bytes())["model"], "sonnet")
         self.assertEqual(self.is_hidden(), self.switch_file.exists())
 
+    def test_a_change_another_program_makes_during_off_is_kept(self):
+        """Adversarial where: Claude Code writes the settings file after `off`
+        has read it, and `off` puts the older text back."""
+        self.settings.write_bytes(b'{"model": "opus"}')
+        bugswitch.turn_on(self.vault)
+        changed = self.settings.read_bytes().replace(b"opus", b"sonnet")
+        self.run_beside_the_first_write(bugswitch.turn_off, lambda: self.settings.write_bytes(changed))
+        self.assertEqual(json.loads(self.settings.read_bytes())["model"], "sonnet")
+
     def test_a_settings_file_broken_since_does_not_keep_the_switch_on(self):
         """Adversarial where: the person's file has a slip in it, so `off` fails
         and the machine stays switched on, the file is written over, or nobody
