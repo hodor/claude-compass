@@ -87,7 +87,7 @@ impl Caller {
 }
 
 /// Whether the program on `port` of 127.0.0.1 proves that it holds `secret`, as
-/// the answer to `/ping` of a service does.
+/// the answer to `/ping` of a service does, with the nonce or without one.
 fn proves_secret(port: u16, secret: &str) -> bool {
     let Ok(nonce) = proof::new_secret().map(|word| word.replace(['-', '_'], "0")) else {
         return false;
@@ -101,7 +101,7 @@ fn proves_secret(port: u16, secret: &str) -> bool {
     if stream.set_read_timeout(Some(PROOF_STEP)).is_err() || stream.write_all(request.as_bytes()).is_err() {
         return false;
     }
-    let wanted = proof::ping_proof(secret, &nonce);
+    let wanted = [proof::ping_proof(secret, &nonce), proof::fixed_ping_proof(secret)];
     let deadline = Instant::now() + PROOF_WAIT;
     let (mut answer, mut chunk) = (Vec::new(), [0u8; 1024]);
     while answer.len() < PROOF_ANSWER && Instant::now() < deadline {
@@ -112,7 +112,8 @@ fn proves_secret(port: u16, secret: &str) -> bool {
             Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
             Err(_) => break,
         }
-        if String::from_utf8_lossy(&answer).contains(&wanted) {
+        let text = String::from_utf8_lossy(&answer);
+        if wanted.iter().any(|proof| text.contains(proof)) {
             return true;
         }
     }

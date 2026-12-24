@@ -719,6 +719,11 @@ def _attach_once(vault, on_silent):
         begun = begun or time.monotonic()
         answer = reviewserve.post_call(service, "attach", {"vault": os.path.abspath(vault)}, challenge,
                                        ATTACH_SECONDS)
+        if answer is not None and answer[0] == 409:
+            # Another service has the project: the send stays with that one.
+            own = _find_own_service(vault, on_silent)
+            if own is not None:
+                return own
         if answer is None or answer[0] != 200:
             refused = f"the review service on port {service['port']} " + (
                 "dropped the attach" if answer is None else f"answered the attach with {answer[0]}")
