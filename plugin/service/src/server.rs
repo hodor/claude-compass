@@ -3,15 +3,18 @@
 //! `/attach` and the routes of `home`, and each attached project is served on a
 //! port of its own, with a secret of its own. The loop opens no file of a
 //! project: each attach runs on a thread of its own, and each project's files
-//! are read by its worker, a thread of a post or a thread of `home`, so that a
+//! are read by its worker, a thread of a post, of `apart` or of `home`, so that a
 //! slow or faulty project holds up no other. A project whose read is over its
 //! limit is not reachable until the read ends, and its requests that need its
-//! files are answered 503. An attach over its limit is given up.
+//! files are answered 503. What a person looks at is on the lane `Page`: such a
+//! request waits up to `PAGE_LIMIT` in the queue of its project's worker, which
+//! takes no thread and no place of another project, and a page that is refused
+//! then loads itself again (`reload`). An attach over its limit is given up.
 //!
 //! A request is checked once its head has arrived, by `routes` on the port of a
 //! project, and its body is kept only when it is to be read. A refusal on the
 //! port of a project is `{"error": "<words>"}`. A file is sent in parts, each
-//! read by the project's worker once the client has taken the one before.
+//! read by a thread of its own (`apart`) once the client has taken the one before.
 //!
 //! A page is a connection held open, which its check gives something to send.
 //! While a project has one, its review folder is watched, and so is the folder
@@ -46,25 +49,26 @@ use std::time::{Duration, Instant};
 use mio::net::{TcpListener, TcpStream};
 use mio::{Events, Interest, Poll, Token, Waker};
 
+use crate::apart::{Apart, For};
 use crate::assets::Assets;
-use crate::fault::{self, Context, Progress};
+use crate::fault::{self, Context, Progress, READ_LIMIT};
 use crate::home::{self, Act, Home, Take};
 use crate::http::{Head, Parsed, Request, parse_head, write_head, write_stream_head};
 use crate::order;
 use crate::pending::Pending;
 use crate::posts::Posts;
 use crate::project::{
-    Asked, Attached, Attacher, Attaches, Caller, Checked, Done, FilePart, Job, Memory, Outcome, PAGES, Reply, Running,
-    Shared, Start, Table, Worker, note_change, open_listener,
+    Asked, Attached, Attacher, Attaches, Caller, Checked, Done, FilePart, Job, Memory, Outcome, PAGE_LIMIT, PAGES,
+    Reply, Running, Shared, Start, Table, Worker, note_change, open_listener,
 };
 use crate::proof::{self, Challenges};
 use crate::pypath::normcase;
 use crate::pyvalue::{self, Value, from_os, to_os};
-use crate::records;
 use crate::routes::{self, Access, Address, Check, Hold, Lane, Route};
 use crate::session::Sessions;
 use crate::timers::{Clock, Times};
 use crate::watch::{Folders, Told};
+use crate::{records, reload};
 
 /// The token of the main port's listener.
 const MAIN: Token = Token(0);
@@ -210,9 +214,11 @@ struct Connection {
     /// The request whose body is being taken into `input`.
     taking: Option<Taking>,
     /// The file being sent, once a part of it was: what is still to be read of
-    /// it, None while the worker has it or once it is read whole.
+    /// it, None while a thread has it or once it is read whole.
     file: Option<FilePart>,
     is_sending_file: bool,
+    /// Its last request is one a browser shows the answer of.
+    navigates: bool,
     /// A thread is making the answer, and no further request is read.
     waiting: bool,
     /// The client stopped sending while its answer was made.
@@ -443,6 +449,8 @@ struct Server {
     attaches: Attaches,
     /// The write lane of every project.
     posts: Posts,
+    /// The reads that run beside the workers.
+    apart: Apart,
     /// Counts the jobs of checks.
     check_turn: u64,
     /// The changes of the pages' folders that are not told yet.
@@ -515,6 +523,7 @@ impl Server {
                         taking: None,
                         file: None,
                         is_sending_file: false,
+                        navigates: false,
                         waiting: false,
                         ended: false,
                         caller: None,
@@ -634,10 +643,7 @@ impl Server {
                 if let Some(part) = connection.file.take() {
                     connection.waiting = true;
                     let port = connection.port;
-                    if self.is_unreachable(port) {
-                        return self.close(token);
-                    }
-                    self.push_job(port, Job::Part { token, part });
+                    self.read_part(token, port, part);
                     return self.watch_socket(token, Interest::READABLE, false);
                 }
                 connection.is_sending_file &= connection.waiting;
@@ -791,6 +797,20 @@ impl Server {
         self.send_part(token, part);
     }
 
+    /// Reads the next bytes of `part` for the connection of `token`, which closes
+    /// when they cannot be read.
+    fn read_part(&mut self, token: Token, port: u16, mut part: FilePart) {
+        let vault = self.projects.get(&port).map(|project| project.shared.vault.clone());
+        let is_started = vault.is_some_and(|vault| {
+            let read = Box::new(move || Done::Part(part.read_next().is_ok().then_some(part)));
+            let whom = For { port, token, limit: PAGE_LIMIT };
+            self.apart.start(whom, Context::Project(vault), read, &self.reply_sender, &self.waker)
+        });
+        if !is_started {
+            self.close(token);
+        }
+    }
+
     /// Sends the connection of `token` what is read of `part`.
     fn send_part(&mut self, token: Token, mut part: FilePart) {
         let Some(connection) = self.connections.get_mut(&token) else {
@@ -884,6 +904,7 @@ impl Server {
         connection.due = None;
         // The connection closes once the answer is sent, which a thread may make.
         connection.close_after = !request.keep_alive;
+        connection.navigates = request.fetch_mode.as_deref() == Some("navigate");
         self.handle(token, request, target);
     }
 
@@ -960,13 +981,13 @@ impl Server {
         {
             return Some(Answer::refusal(403));
         }
-        if self.is_unreachable(port) {
+        if route.lane != Lane::Page && self.is_unreachable(port) {
             return Some(Answer::unreachable());
         }
         self.connections.get_mut(&token)?.waiting = true;
-        let asked = Box::new(Asked { token, route, address, request });
+        let asked = Box::new(Asked { token, since: Instant::now(), route, address, request });
         match route.lane {
-            Lane::Read => self.push_job(port, Job::Route(asked)),
+            Lane::Read | Lane::Page => self.push_job(port, Job::Route(asked)),
             Lane::Write => {
                 self.posts.push(project, asked);
                 self.start_posts();
@@ -1033,15 +1054,11 @@ impl Server {
     }
 
     /// Gives the worker of the project on `port` another job. With the project
-    /// gone the job is dropped, and a connection it was for closes.
+    /// gone the job is dropped.
     fn push_job(&mut self, port: u16, job: Job) {
-        match (self.projects.get_mut(&port), job) {
-            (Some(project), job) => {
-                project.worker.push(job);
-                self.pump(port);
-            }
-            (None, Job::Part { token, .. }) => self.close(token),
-            (None, _) => {}
+        if let Some(project) = self.projects.get_mut(&port) {
+            project.worker.push(job);
+            self.pump(port);
         }
     }
 
@@ -1099,6 +1116,12 @@ impl Server {
                     self.reply(token, Answer::refusal(500));
                 }
                 self.start_posts();
+            } else if let Some(token) = self.apart.finish(serial) {
+                if let Some(token) = token
+                    && self.guarded(port, |server| server.take_apart(token, done)).is_none()
+                {
+                    self.close(token);
+                }
             } else {
                 let project = self.projects.get_mut(&port);
                 let Some((project, ended)) = project.and_then(|project| {
@@ -1106,8 +1129,10 @@ impl Server {
                     Some((project, ended))
                 }) else {
                     // The project was released while the job ran.
-                    if let Some(Done::Checked(checks)) = done {
-                        self.stop_checks(checks);
+                    match done {
+                        Some(Done::Checked(checks)) => self.stop_checks(checks),
+                        Some(Done::Hold { mut hold, .. }) => drop(hold.check.stop()),
+                        _ => {}
                     }
                     continue;
                 };
@@ -1131,6 +1156,23 @@ impl Server {
                 memory.viewers.kept.rest();
             }
         }
+    }
+
+    /// Goes on with the connection of `token`, for which a read apart has ended.
+    fn take_apart(&mut self, token: Token, done: Option<Done>) {
+        match done {
+            Some(Done::Part(Some(part))) => self.send_part(token, part),
+            Some(Done::Answer(answer)) => self.reply(token, answer),
+            // A file that ends early closes here; one asking for words does not.
+            _ => self.reply(token, reload::build_bare(self.count_refused(token))),
+        }
+    }
+
+    /// How many pages of the project of the connection `token` were refused since
+    /// the last one that came.
+    fn count_refused(&self, token: Token) -> u32 {
+        let port = self.connections.get(&token).map(|connection| connection.port);
+        port.and_then(|port| self.projects.get(&port)).map_or(0, |project| project.worker.refused)
     }
 
     /// Answers the connection of `token` with what a route gave, None when it
@@ -1160,15 +1202,12 @@ impl Server {
             }
             Some(Done::Taken) => self.release(port),
             Some(Done::Hold { hold, review }) => {
-                if let Some(token) = ended.token {
-                    self.hold_page(token, port, review, hold);
+                match ended.token.filter(|token| self.connections.contains_key(token)) {
+                    Some(token) => self.hold_page(token, port, review, hold),
+                    // Its client left, or was told that the folder does not answer.
+                    None => self.push_job(port, Job::Leave(hold.check)),
                 }
             }
-            Some(Done::Part(part)) => match (ended.token, part) {
-                (Some(token), Some(part)) => self.send_part(token, part),
-                (Some(token), None) => self.close(token),
-                (None, _) => {}
-            },
             Some(Done::Checked(checks)) => {
                 for (token, found) in checks {
                     self.take_news(token, port, found);
@@ -1185,15 +1224,35 @@ impl Server {
     fn answer_unreachable(&mut self, port: u16) {
         let mut waiting = self.posts.take_waiting(port);
         if let Some(project) = self.projects.get_mut(&port) {
-            waiting.append(&mut project.worker.take_waiting());
+            waiting.append(&mut project.worker.take_refused());
         }
         for token in waiting {
-            self.reply(token, Answer::unreachable());
+            self.refuse_unreachable(token, port);
         }
     }
 
-    /// Marks the projects a read of which is over its limit.
+    /// Answers the connection of `token` for the project on `port`, whose files
+    /// do not answer. A person who waits for a page gets one that loads again.
+    fn refuse_unreachable(&mut self, token: Token, port: u16) {
+        let navigates = self.connections.get(&token).is_some_and(|connection| connection.navigates);
+        let Some(project) = self.projects.get_mut(&port).filter(|_| navigates) else {
+            return self.reply(token, Answer::unreachable());
+        };
+        project.worker.refused = project.worker.refused.saturating_add(1);
+        let (assets, refused) = (Arc::clone(&project.shared.assets), project.worker.refused);
+        let read = Box::new(move || Done::Answer(reload::build(&assets, refused)));
+        let whom = For { port, token, limit: READ_LIMIT };
+        if !self.apart.start(whom, Context::Service, read, &self.reply_sender, &self.waker) {
+            self.reply(token, reload::build_bare(refused));
+        }
+    }
+
+    /// Marks the projects a read of which is over its limit, and answers those
+    /// who have waited long enough for one.
     fn mark_unreachable(&mut self) {
+        for token in self.apart.take_stalled() {
+            self.reply(token, reload::build_bare(self.count_refused(token)));
+        }
         let stalled = |project: &Served| project.worker.time_left().is_some_and(|left| left.is_zero());
         let ports: Vec<u16> =
             self.projects.iter().filter(|(_, project)| stalled(project)).map(|(&port, _)| port).collect();
@@ -1544,6 +1603,10 @@ impl Server {
         }
         if self.handover.is_none() {
             self.handover = Some(Instant::now() + HANDOVER_WAIT);
+            // A page refused before the end loads again from the successor.
+            for project in self.projects.values_mut() {
+                project.worker.is_ending = true;
+            }
             // The successor attaches the inherited projects, which no client
             // waits for.
             for token in self.pending.halt() {
@@ -1666,6 +1729,7 @@ impl Server {
         }
         let mut waiting = project.worker.take_waiting();
         waiting.append(&mut self.posts.take_waiting(port));
+        waiting.append(&mut self.apart.release(port));
         for token in waiting {
             self.reply(token, Answer::refusal_with(503, RELEASED));
         }
@@ -1925,7 +1989,7 @@ impl Server {
         let dues = self.connections.values().filter_map(|connection| connection.due);
         let timers = self.projects.values().filter_map(|project| project.clock.next_due());
         let limits = self.projects.values().filter_map(|project| project.worker.time_left());
-        let reads = limits.chain(self.posts.time_left()).map(|left| now + left);
+        let reads = limits.chain(self.posts.time_left()).chain(self.apart.time_left()).map(|left| now + left);
         let looks = self.connections.values().filter_map(|connection| connection.page.as_ref()?.again);
         // An attach that has added its project answers by itself.
         let attach = self.attaches.time_left(now).map(|left| now + left);
@@ -2010,6 +2074,7 @@ fn serve_until_end(home: &Path, options: Options) -> io::Result<()> {
         table,
         assets,
         posts: Posts::default(),
+        apart: Apart::default(),
         check_turn: 0,
         gathered: HashMap::new(),
         attaches: Attaches::new(attacher, outcome_sender, Arc::clone(&waker)),

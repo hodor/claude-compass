@@ -148,11 +148,16 @@ def test_a_stream_of_requests_is_answered_the_same_wherever_it_is_cut(world, sta
         wanted = [(404, None), (200, b'{"size": 21}'), (200, data), (200, b'{"size": 21}'), (200, ping), (200, ping)]
         return None if (found, closed) == (wanted, False) else f"{[s for s, _ in answers]}, closed: {closed}"
 
-    faults = {"whole": find_fault([stream]), "each byte alone": find_fault([bytes([byte]) for byte in stream])}
-    for at in range(1, len(stream)):
-        faults[f"cut at {at}"] = find_fault([stream[:at], stream[at:]])
-    faults = {name: fault for name, fault in faults.items() if fault}
-    assert not faults, f"{len(faults)} of {len(stream) + 1} cuts: {list(faults.items())[:5]}"
+    cuts = {"whole": [stream], "each byte alone": [bytes([byte]) for byte in stream]}
+    cuts.update({f"cut at {at}": [stream[:at], stream[at:]] for at in range(1, len(stream))})
+    faults = []
+    for name, pieces in cuts.items():
+        fault = find_fault(pieces)
+        if fault:
+            faults.append(f"{name}: {fault}")
+        if len(faults) == 3:  # each can take the whole wait for an answer
+            break
+    assert not faults, "\n".join(faults)
 
 
 def test_a_connection_ends_after_its_answer_when_the_client_asks_and_only_then(world, start_faulty):  # noqa: F811
@@ -460,6 +465,25 @@ def test_a_project_stopped_in_the_middle_of_its_requests_answers_each(world, sta
     assert not {"half", *names[FOR_ONE_PROJECT:]} & set(lane.started()), "a refused post ran"
     for held in (project, other):
         assert post_call(held.port, held.secret, "stop", {})[0] == 200
+    assert wait_until(lambda: process.poll() is not None, 10), "the process stayed with no project"
+
+
+def test_the_stop_of_the_last_project_waits_for_its_post(world, start_faulty):  # noqa: F811
+    """Adversarial where: the process ends with its last project while a post of
+    it is being saved, so the page that sent it gets no answer and the save is
+    cut off."""
+    project = world.project()
+    process = start_faulty(project)
+    lane = Lane(project)
+    lane.close("saving")
+    sock = lane.post("saving")
+    assert lane.wait_for("saving"), "the post did not start"
+    assert world.stop(project) == 200
+    time.sleep(1.5)
+    assert process.poll() is None, "the process ended with a post at work"
+    lane.open("saving")
+    answer = receive(sock)
+    assert find_write_fault(answer, len(b"saving")) is None, answer
     assert wait_until(lambda: process.poll() is not None, 10), "the process stayed with no project"
 
 

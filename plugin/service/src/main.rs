@@ -14,6 +14,7 @@
 //! the code stamp of the build.
 
 mod alnum;
+mod apart;
 mod assets;
 mod bar;
 mod calls;
@@ -36,6 +37,7 @@ mod pytext;
 mod pyvalue;
 mod record;
 mod records;
+mod reload;
 mod review;
 mod routes;
 mod selftest;

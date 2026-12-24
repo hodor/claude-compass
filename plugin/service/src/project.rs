@@ -1,9 +1,10 @@
 //! The projects the service serves, each with a port and a secret of its own.
 //! Every read of a project's files runs away from the server loop: each attach
 //! on a thread of its own, and the reading of an attached project by its
-//! worker, one job at a time, or by the thread of a post. Attaches of one project take turns, those that
-//! spell its vault alike in the order they arrive, and no attach takes a turn
-//! behind another project. Each thread reports its reads, so the loop tells a folder that does not answer
+//! worker, one job at a time, by the thread of a post or by one of `apart`.
+//! Attaches of one project take turns, those that spell its vault alike in the
+//! order they arrive, and no attach takes a turn behind another project. Each
+//! thread reports its reads, so the loop tells a folder that does not answer
 //! and goes on without it. No handle on a project's folder is kept.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -26,11 +27,11 @@ use std::time::{Duration, Instant};
 use mio::{Token, Waker};
 
 use crate::assets::Assets;
-use crate::fault::{self, Context, Progress};
+use crate::fault::{self, Context, Progress, READ_LIMIT};
 use crate::http::Request;
 use crate::pypath::{Resolver, normcase, plain};
 use crate::pyvalue::{from_os, to_os};
-use crate::routes::{Address, Call, Check, Ground, Hold, News, Route, Served};
+use crate::routes::{Address, Call, Check, Ground, Hold, Lane, News, Route, Served};
 use crate::server::Answer;
 use crate::session::Sessions;
 use crate::timers::Open;
@@ -51,6 +52,9 @@ const HELD_PORT: Duration = Duration::from_secs(2);
 const HANDED_ON_PORT: Duration = Duration::from_secs(10);
 /// The longest an attach may take to learn that its folder answers.
 const CHECK_LIMIT: Duration = Duration::from_secs(2);
+/// The longest one read may take for what a person looks at, and the longest a
+/// request for it waits behind a read that is over `READ_LIMIT`.
+pub const PAGE_LIMIT: Duration = Duration::from_secs(10);
 /// The stack of a thread that reads a project's files.
 pub const STACK: usize = 512 * 1024;
 /// The most attaches the loop waits for at once.
@@ -682,14 +686,18 @@ impl Attaches {
         let progress = Arc::new(Progress::default());
         let (attacher, outcomes, waker) = (Arc::clone(&self.attacher), self.outcomes.clone(), Arc::clone(&self.waker));
         let (written, held) = (vault.clone(), Arc::clone(&progress));
-        let thread = thread::Builder::new().name("attach".into()).stack_size(STACK).spawn(move || {
-            fault::follow(Arc::clone(&held));
-            let folder = PathBuf::from(to_os(&written));
-            let outcome =
-                fault::guard(Context::Project(folder), || attacher.attach(&written, &held, caller.as_deref()));
-            let _ = outcomes.send((held, outcome.unwrap_or(Outcome::Refused(500))));
-            let _ = waker.wake();
-        })?;
+        let thread = fault::spawn(
+            "attach",
+            STACK,
+            Box::new(move || {
+                fault::follow(Arc::clone(&held));
+                let folder = PathBuf::from(to_os(&written));
+                let outcome =
+                    fault::guard(Context::Project(folder), || attacher.attach(&written, &held, caller.as_deref()));
+                let _ = outcomes.send((held, outcome.unwrap_or(Outcome::Refused(500))));
+                let _ = waker.wake();
+            }),
+        )?;
         let token = Some(token);
         self.running.push(Attempt { token, vault, name, progress, started: Instant::now(), thread });
         Ok(())
@@ -826,7 +834,8 @@ impl FilePart {
         mem::take(&mut self.ready)
     }
 
-    fn read_next(&mut self) -> io::Result<()> {
+    /// Reads the next bytes to send.
+    pub fn read_next(&mut self) -> io::Result<()> {
         fault::tick();
         fault::inject::at_part(&self.path);
         let count = self.left.min(PART);
@@ -850,7 +859,7 @@ impl Drop for FilePart {
         if let Some(file) = self.file.take()
             && !fault::is_followed()
         {
-            let _ = thread::Builder::new().name("close".into()).stack_size(STACK).spawn(move || drop(file));
+            let _ = fault::spawn("close", STACK, Box::new(move || drop(file)));
         }
     }
 }
@@ -858,6 +867,8 @@ impl Drop for FilePart {
 /// A request that a route is to answer for the connection of `token`.
 pub struct Asked {
     pub token: Token,
+    /// When it was asked.
+    pub since: Instant,
     pub route: &'static Route,
     pub address: Address,
     pub request: Request,
@@ -871,11 +882,6 @@ pub enum Job {
         timer: bool,
     },
     Route(Box<Asked>),
-    /// Reads the next bytes of the file that the connection of `token` is sent.
-    Part {
-        token: Token,
-        part: FilePart,
-    },
     /// Runs the check of each held connection.
     Check(Vec<(Token, Box<dyn Check>)>),
     /// The client of a held connection has left.
@@ -904,7 +910,7 @@ pub enum Done {
 
 pub type Checked = (Box<dyn Check>, News);
 
-/// The end of a job of the read lane or of a post.
+/// The end of a job of the read lane, of a post or of a read apart.
 pub struct Reply {
     pub port: u16,
     /// Its number.
@@ -928,6 +934,8 @@ pub struct Running {
     progress: Arc<Progress>,
     /// The connection that waits for the job, if one still does.
     pub token: Option<Token>,
+    /// Whether that connection waits for what a person looks at.
+    is_page: bool,
     /// The held connections whose checks the job runs.
     pub checked: Vec<Token>,
     pub is_reading: bool,
@@ -953,6 +961,10 @@ pub struct Worker {
     running: Option<Running>,
     /// Whether a read of the job that runs is over its limit.
     pub unreachable: bool,
+    /// The pages refused since the last one that came.
+    pub refused: u32,
+    /// Whether the process is about to end, so that no page waits long.
+    pub is_ending: bool,
 }
 
 impl Worker {
@@ -999,16 +1011,16 @@ impl Worker {
         };
         let token = match &job {
             Job::Route(asked) => Some(asked.token),
-            Job::Part { token, .. } => Some(*token),
             _ => None,
         };
+        let is_page = matches!(&job, Job::Route(asked) if asked.route.lane == Lane::Page);
         let checked = match &job {
             Job::Check(checks) => checks.iter().map(|(token, _)| *token).collect(),
             _ => Vec::new(),
         };
         let is_reading = matches!(job, Job::Reading { .. });
         let (serial, progress) = (next_serial(), Arc::new(Progress::default()));
-        let running = Running { serial, progress: Arc::clone(&progress), token, checked, is_reading };
+        let running = Running { serial, progress: Arc::clone(&progress), token, is_page, checked, is_reading };
         let desk = Desk {
             project: Arc::clone(start.project),
             review: start.review.cloned(),
@@ -1016,17 +1028,21 @@ impl Worker {
             changed: mem::take(start.changed),
         };
         let (replies, waker) = (start.replies.clone(), Arc::clone(start.waker));
-        let spawned = thread::Builder::new().name("project".into()).stack_size(STACK).spawn(move || {
-            fault::follow(progress);
-            let port = desk.project.port;
-            let context = Context::Project(desk.project.vault.clone());
-            let (done, memory, wakes) = match fault::guard(context, || desk.work(job)) {
-                Some((done, memory, wakes)) => (Some(done), memory, wakes),
-                None => (None, None, false),
-            };
-            let _ = replies.send(Reply { port, serial, done, memory, wakes });
-            let _ = waker.wake();
-        });
+        let spawned = fault::spawn(
+            "project",
+            STACK,
+            Box::new(move || {
+                fault::follow(progress);
+                let port = desk.project.port;
+                let context = Context::Project(desk.project.vault.clone());
+                let (done, memory, wakes) = match fault::guard(context, || desk.work(job)) {
+                    Some((done, memory, wakes)) => (Some(done), memory, wakes),
+                    None => (None, None, false),
+                };
+                let _ = replies.send(Reply { port, serial, done, memory, wakes });
+                let _ = waker.wake();
+            }),
+        );
         match spawned {
             Ok(_) => {
                 self.running = Some(running);
@@ -1045,27 +1061,56 @@ impl Worker {
             return None;
         }
         self.unreachable = false;
+        if self.running.as_ref().is_some_and(|running| running.is_page && running.token.is_some()) {
+            self.refused = 0;
+        }
         self.running.take()
     }
 
-    /// How long until the running job's read is over its limit, zero once it
-    /// is; None when no job runs or it is over already.
+    /// How long until a connection is to be told that the folder does not
+    /// answer, zero once one is: when the running job's read is over its limit, and
+    /// from then on when a request for a page has waited its limit. None when
+    /// no job runs or none waits.
     pub fn time_left(&self) -> Option<Duration> {
-        let running = self.running.as_ref().filter(|_| !self.unreachable)?;
-        Some(running.progress.time_left())
+        let running = self.running.as_ref()?;
+        if !self.unreachable {
+            return Some(running.progress.time_left());
+        }
+        let own = (running.is_page && running.token.is_some()).then(|| running.progress.read_time());
+        let behind = self.queue.iter().filter_map(|job| match job {
+            Job::Route(asked) => Some(asked.since.elapsed()),
+            _ => None,
+        });
+        own.into_iter().chain(behind).max().map(|waited| self.page_limit().saturating_sub(waited))
+    }
+
+    /// How long a request for a page may wait.
+    fn page_limit(&self) -> Duration {
+        if self.is_ending { READ_LIMIT } else { PAGE_LIMIT }
     }
 
     /// Takes the connections that wait for an answer, whose requests are
     /// dropped.
     pub fn take_waiting(&mut self) -> Vec<Token> {
-        let mut tokens: Vec<Token> = self.running.iter_mut().filter_map(|running| running.token.take()).collect();
+        self.take_tokens(|_, _| true)
+    }
+
+    /// Takes those that are to be told that a folder does not answer: every one
+    /// but the requests for a page that have yet to wait their limit.
+    pub fn take_refused(&mut self) -> Vec<Token> {
+        let (is_slow, limit) = (self.unreachable, self.page_limit());
+        self.take_tokens(|is_page, waited| !is_page || (is_slow && waited >= limit))
+    }
+
+    /// Takes the connections that `picks` picks, given whether each waits for a
+    /// page and how long it has waited: the time of its own read, or since it
+    /// asked while its job waits.
+    fn take_tokens(&mut self, picks: impl Fn(bool, Duration) -> bool) -> Vec<Token> {
+        let running = self.running.iter_mut().filter(|running| picks(running.is_page, running.progress.read_time()));
+        let mut tokens: Vec<Token> = running.filter_map(|running| running.token.take()).collect();
         self.queue.retain(|job| match job {
-            Job::Route(asked) => {
+            Job::Route(asked) if picks(asked.route.lane == Lane::Page, asked.since.elapsed()) => {
                 tokens.push(asked.token);
-                false
-            }
-            Job::Part { token, .. } => {
-                tokens.push(*token);
                 false
             }
             _ => true,
@@ -1099,7 +1144,6 @@ impl Desk {
         }
         match job {
             Job::Reading { timer } => (self.read_open(timer), self.memory, false),
-            Job::Part { mut part, .. } => (Done::Part(part.read_next().is_ok().then_some(part)), self.memory, false),
             Job::Route(asked) => {
                 let mut memory = self.memory.unwrap_or_else(|| Box::new(Memory::new(&vault)));
                 let (done, wakes) = run_route(*asked, &self.project, &mut memory, self.review);
@@ -1166,6 +1210,8 @@ impl Desk {
 /// Runs the route of `asked`; what it gives, and whether the held connections
 /// are to be checked. `review` is the review folder, when it is held watched.
 pub fn run_route(asked: Asked, project: &Arc<Shared>, memory: &mut Memory, review: Option<PathBuf>) -> (Done, bool) {
+    // The first read of a route is timed though it reports none.
+    fault::tick();
     let Asked { route, address, request, .. } = asked;
     fault::inject::at_page(&address.id, &project.table);
     let mut call = Call { ground: Ground { project, memory, wakes: false }, request, address };
@@ -1308,6 +1354,7 @@ mod tests {
             let address = Address { rest: rest.to_string(), ..Address::default() };
             worker.push(Job::Route(Box::new(Asked {
                 token: Token(9),
+                since: Instant::now(),
                 route: &ROW,
                 address,
                 request: Request::default(),

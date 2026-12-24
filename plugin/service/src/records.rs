@@ -358,7 +358,7 @@ struct FarLooks {
 
 /// Runs `work` on a thread that looks for gone projects; whether it started.
 fn spawn_look(work: impl FnOnce() + Send + 'static) -> bool {
-    thread::Builder::new().name("gone".into()).stack_size(128 * 1024).spawn(work).is_ok()
+    fault::spawn("gone", 128 * 1024, Box::new(work)).is_ok()
 }
 
 /// Queues a look at each of `vaults` that has none, and starts threads for the

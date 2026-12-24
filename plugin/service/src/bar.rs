@@ -22,10 +22,10 @@ use crate::status::{AnswerState, word_status};
 use crate::waiting::{Project, REQUEST, Reader, Request, Verdict, Waiting, beside, join_words, split_extension, strip};
 use crate::waitlist::{WaitingList, is_listed};
 
-pub const ROUTES: &[Route] = &[row("", open_bar), row("waiting", list_waiting)];
+pub const ROUTES: &[Route] = &[row("", Lane::Page, open_bar), row("waiting", Lane::Read, list_waiting)];
 
-const fn row(tail: &'static str, run: Run) -> Route {
-    Route { method: "GET", shape: Shape::Bar(tail), access: Access::Token, lane: Lane::Read, body: Body::None, run }
+const fn row(tail: &'static str, lane: Lane, run: Run) -> Route {
+    Route { method: "GET", shape: Shape::Bar(tail), access: Access::Token, lane, body: Body::None, run }
 }
 
 const FRAMES: &str = "Content-Security-Policy: frame-ancestors 'self'\r\nX-Frame-Options: SAMEORIGIN\r\n";

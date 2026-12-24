@@ -136,6 +136,52 @@ fn write_escaped(out: &mut String, text: &str, ascii: bool) {
 
 /// Appends `value` as Python's `repr` writes a float, in the shortest digits
 /// that read back as it, and as its `json` module names the three others.
+/// The most digits after the first that the exact value of a float has.
+const MOST_DIGITS: usize = 766;
+
+/// The shortest digits that read back as `value`, a finite number, in the form
+/// `d.ddde<power>`. Of two that are equally near it, those that end in an even
+/// digit.
+fn find_shortest(value: f64) -> String {
+    let found = format!("{value:e}");
+    let (digits, power) = found.split_once('e').unwrap_or((&found, "0"));
+    let count = digits.bytes().filter(u8::is_ascii_digit).count();
+    let last = digits.as_bytes()[digits.len() - 1];
+    // The value is halfway between two when one digit more, a 5, is exact.
+    let halves = |places: usize| {
+        let exact = format!("{value:.places$e}");
+        let exact = exact.split('e').next().unwrap_or_default().trim_end_matches('0');
+        (exact.ends_with('5') && exact.bytes().filter(u8::is_ascii_digit).count() == count + 1)
+            .then(|| exact.to_string())
+    };
+    if last % 2 == 0 || halves(count).is_none() {
+        return found;
+    }
+    let Some(exact) = halves(MOST_DIGITS) else {
+        return found;
+    };
+    let is_below = exact.starts_with(digits);
+    let other = if is_below { last + 1 } else { last - 1 };
+    let other = format!("{}{}e{power}", &digits[..digits.len() - 1], char::from(other));
+    if other.parse() == Ok(value) { other } else { found }
+}
+
+/// The digits of `spelled`, of the form `d.ddde<power>` with a power from -4 to
+/// 15, as a number with a point and no power.
+fn spell_plain(spelled: &str, power: i32) -> String {
+    let digits = spelled.split('e').next().unwrap_or_default();
+    let (sign, digits) = digits.strip_prefix('-').map_or(("", digits), |digits| ("-", digits));
+    let digits = digits.replace('.', "");
+    let before = usize::try_from(power + 1).unwrap_or(0);
+    if before == 0 {
+        return format!("{sign}0.{}{digits}", "0".repeat(power.unsigned_abs() as usize - 1));
+    }
+    if digits.len() <= before {
+        return format!("{sign}{digits:0<before$}.0");
+    }
+    format!("{sign}{}.{}", &digits[..before], &digits[before..])
+}
+
 fn write_float(out: &mut String, value: f64) {
     if value.is_nan() {
         return out.push_str("NaN");
@@ -143,10 +189,10 @@ fn write_float(out: &mut String, value: f64) {
     if value.is_infinite() {
         return out.push_str(if value > 0.0 { "Infinity" } else { "-Infinity" });
     }
-    let exponent = format!("{value:e}");
+    let exponent = find_shortest(value);
     let power: i32 = exponent.split_once('e').and_then(|(_, power)| power.parse().ok()).unwrap_or(0);
     let _ = if value == 0.0 || (-4..16).contains(&power) {
-        write!(out, "{value:?}")
+        write!(out, "{}", spell_plain(&exponent, power))
     } else {
         let digits = exponent.split('e').next().unwrap_or_default();
         write!(out, "{digits}e{}{:02}", if power < 0 { '-' } else { '+' }, power.abs())
@@ -691,6 +737,29 @@ mod tests {
             assert!(loads(text).is_some() && loads_strict(text).is_none(), "{text}");
         }
         assert!(loads_strict(r#"[null, true, false, -1.5]"#).is_some());
+    }
+
+    #[test]
+    fn a_float_halfway_between_two_spellings_ends_in_an_even_digit() {
+        for (value, spelled) in [
+            (1310290096667983.25, "1310290096667983.2"),
+            (1310290096667983.75, "1310290096667983.8"),
+            (-914047557519374.25, "-914047557519374.2"),
+            (70497925612752.625, "70497925612752.62"),
+            (4503599627370495.5, "4503599627370495.5"),
+            (0.0001, "0.0001"),
+            (0.00001, "1e-05"),
+            (123.0, "123.0"),
+            (1e15, "1000000000000000.0"),
+            (1e16, "1e+16"),
+            (-0.0, "-0.0"),
+            (5e-324, "5e-324"),
+            (f64::MAX, "1.7976931348623157e+308"),
+        ] {
+            let mut out = String::new();
+            write_float(&mut out, value);
+            assert_eq!(out, spelled);
+        }
     }
 
     #[test]

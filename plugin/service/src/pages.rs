@@ -25,7 +25,7 @@ use crate::waiting::{NoPage, Reader, Request, beside, is_space, strip};
 use crate::{fault, order};
 
 const fn get(shape: Shape, access: Access, run: Run) -> Route {
-    Route { method: "GET", shape, access, lane: Lane::Read, body: Body::None, run }
+    Route { method: "GET", shape, access, lane: Lane::Page, body: Body::None, run }
 }
 
 pub const ROUTES: &[Route] = &[
