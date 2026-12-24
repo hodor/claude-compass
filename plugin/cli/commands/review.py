@@ -491,7 +491,7 @@ def get_address(vault, review_id):
     when no review service of `vault` answers."""
     import reviewserve
 
-    info = reviewserve.find_running(vault)
+    info = reviewserve.find_running(vault, takes_fixed=True)
     return "" if info is None else _format_address(info, review_id)
 
 
@@ -509,7 +509,7 @@ def _list_reviews(vault):
 
     rows = [("pending", request) for request in reviewlib.pending(vault)]
     rows += [("reading", request) for request in reviewlib.list_pages_to_read(vault)]
-    info = reviewserve.find_running(vault) if rows else None
+    info = reviewserve.find_running(vault, takes_fixed=True) if rows else None
     for word, request in rows:
         extra = len(reviewlib.request_files(request)) - 1
         more = f" (+{extra} more)" if extra > 0 else ""
@@ -528,7 +528,7 @@ def _live_parts(state, vault, review_id):
     import reviewserve
 
     live, why = dict(state["live"]), {}
-    info = reviewserve.find_running(vault)
+    info = reviewserve.find_running(vault, takes_fixed=True)
     if info is None:
         return live, {part: "no service" for part in live}, {"running": False}
     held = reviewserve.request_state(info, review_id)

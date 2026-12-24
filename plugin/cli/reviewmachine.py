@@ -30,7 +30,10 @@ so the sends that waited for it on the lock, and would start the same binary,
 start nothing themselves. A project held by a live Python service stays with it:
 the machine's service releases a project for a Python service that took it while
 it was being attached and that answers, and until it confirms the release
-`serve.json` names it.
+`serve.json` names it. A service is the project's own when its `serve.json` names
+it and the port record does not give its port to another project that still
+exists (`reviewserve.is_kept_for_another`): a copied project folder brings the
+`serve.json` of its source, which is removed before the copy is attached.
 
 A Compass install holds `service/bin/` beside the folder of this module:
 `manifest.json`, which names the file and SHA-256 of each target's binary, and
@@ -342,6 +345,7 @@ def start(vault, on_silent=None):
     info = _find_own_service(vault, on_silent)
     if info is None:
         try:
+            reviewserve.drop_copied_info(vault)
             info = _attach(vault, on_silent)
         except (_NoService, OSError, RuntimeError) as why:
             # An older release's service is seen here by its fixed proof, and then keeps the project.
@@ -365,7 +369,7 @@ def _find_own_service(vault, on_silent, takes_fixed=False):
     takes it."""
     import reviewserve
 
-    info = reviewserve.read_info(vault, waits=True)
+    info = reviewserve.read_own_info(vault, waits=True)
     record = _read_record()
     if info is None or (record is not None and record["pid"] == info["pid"]):
         return None

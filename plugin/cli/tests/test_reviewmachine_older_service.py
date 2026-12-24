@@ -261,8 +261,6 @@ def test_a_fixed_proof_on_the_port_of_an_ended_service_keeps_no_send(world, prog
     assert info["port"] != program.info["port"] and is_python(info["pid"]) and is_served(info), info
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="a proof of the secret does not say which project the service serves")
 def test_a_copied_project_folder_does_not_stay_with_the_service_of_its_source(world, old_compass):  # noqa: F811
     """Adversarial where: the `serve.json` in a copied folder names the older
     service of its source, which proves that file's secret and shows none of
@@ -282,8 +280,6 @@ def test_a_copied_project_folder_does_not_stay_with_the_service_of_its_source(wo
     assert is_rust_service(info["pid"]) or shows_review(info, review_id), info
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="the stop command does not know the fixed proof of an older release")
 def test_a_stop_of_a_project_with_an_older_releases_service_stops_it_or_names_it(world, old_compass):  # noqa: F811
     """Adversarial where: a send stays with the older service, and the stop then
     says that no service runs and exits 0 while that one serves on."""

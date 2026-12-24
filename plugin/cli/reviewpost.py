@@ -113,7 +113,25 @@ def read_service():
         port, pid, secret = int(fields["port"]), int(fields["pid"]), fields["secret"]
     except (OSError, ValueError, KeyError, UnicodeDecodeError):
         return None
-    return (port, secret) if 0 < port < 65536 and secret and is_alive(pid) else None
+    if not (0 < port < 65536 and secret and is_alive(pid)) or is_kept_for_others(vault, port):
+        return None
+    return port, secret
+
+
+def is_kept_for_others(vault, port):
+    """Whether the machine's port record gives `port` to projects and none of
+    them is `vault`, as for a copied project folder, whose `serve.json` names the
+    service of its source. A project that was moved counts too: its commands then
+    do their work themselves. The record holds one entry on each line."""
+    home = os.environ.get("COMPASS_HOME", "").strip() or os.path.join(os.path.expanduser("~"), ".compass")
+    try:
+        with open(os.path.join(home, "review-ports.json"), "rb") as handle:
+            lines = handle.read().decode("utf-8", "replace").split("\n")
+    except OSError:
+        return False
+    kept = [line.strip() for line in lines if line.rstrip("\r,").endswith(f'": {port}')]
+    mine = encode_basestring_ascii(os.path.realpath(vault))
+    return bool(kept) and not any(line.startswith(mine + ":") for line in kept)
 
 
 def exchange(connection, request):

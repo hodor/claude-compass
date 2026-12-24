@@ -29,6 +29,11 @@ another port searches from that one. Every service on the machine writes that
 record, each while it holds `review-ports.lock` beside it, and a project's entry
 stays until its folder is known to be gone.
 
+A copied project folder brings the `serve.json` of its source, whose service
+proves the secret of that file and serves the source. `is_kept_for_another`
+tells such a file by the port record, and `read_own_info` reads it as none, so
+the copy is started with a port and a secret of its own.
+
 `<vault>/tmp/review/serve.json` is `{"port", "pid", "secret"}`. The secret is
 made once per project and kept across restarts. A review's token is
 `token_for(secret, review id)`, the lowercase hex HMAC-SHA256 of the id, and the
@@ -566,6 +571,56 @@ def read_info(compass_vault, waits=False):
             and len(secret) >= SECRET_MIN):
         return {"port": port, "pid": pid, "secret": secret}
     return None
+
+
+def is_kept_for_another(compass_vault, port):
+    """Whether the port record names another project that still exists for
+    `port`, and not the project of `compass_vault`: the service on that port is
+    then the other project's. A folder that is gone is a project that was moved,
+    so its entry says nothing; one whose path is not local is not tested and
+    counts as existing. With no entry for `port`, or a record that cannot be
+    read, nothing says that the service is another project's."""
+    try:
+        held = read_ports(ports_path())
+    except (OSError, ValueError, RuntimeError):
+        return False
+    mine = str(Path(compass_vault).resolve())
+    is_kept = False
+    for vault, kept in held.items():
+        if type(kept) is not int or kept != port:
+            continue
+        if vault == mine:
+            return False
+        if not is_local_path(vault):
+            is_kept = True
+            continue
+        with contextlib.suppress(OSError, ValueError):
+            # One folder can be written in two ways, as on a disk that ignores letter case.
+            if os.path.samefile(vault, mine):
+                return False
+            is_kept = True
+    return is_kept
+
+
+def read_own_info(compass_vault, waits=False):
+    """`read_info`, and None too for a `serve.json` that names the service of
+    another project (`is_kept_for_another`)."""
+    info = read_info(compass_vault, waits)
+    return None if info is None or is_kept_for_another(compass_vault, info["port"]) else info
+
+
+def drop_copied_info(compass_vault):
+    """Remove a `serve.json` that names the service of another project, so the
+    machine's service, which keeps the port and the secret it finds there, gives
+    the project its own. OSError when it cannot be removed."""
+    info = read_info(compass_vault, waits=True)
+    if info is None or not is_kept_for_another(compass_vault, info["port"]):
+        return
+    # Another client can have removed it meanwhile, and a service written its own.
+    with hold_start_lock(compass_vault):
+        info = read_info(compass_vault, waits=True)
+        if info is not None and is_kept_for_another(compass_vault, info["port"]):
+            retry_while_open(lambda: info_path(compass_vault).unlink(missing_ok=True))
 
 
 def write_info(compass_vault, info):
@@ -2273,7 +2328,7 @@ class Service:
         self.vault = Path(compass_vault)
         self.port = default_port() if port is None else port
         self.idle_seconds = idle_seconds
-        held = read_info(self.vault)
+        held = read_own_info(self.vault)
         self.secret = held["secret"] if held else secrets.token_urlsafe(32)
         self.challenges = Challenges()
         self.halted = threading.Event()
@@ -2880,7 +2935,7 @@ class Service:
                 return
             first = self.port
             own, others = None, set()
-            held = read_info(self.vault)
+            held = read_own_info(self.vault)
             if first == default_port() or (held is not None and first == held["port"]):
                 own = held["port"] if held else None
                 mine = str(self.vault.resolve())
@@ -3452,12 +3507,16 @@ def default_port():
     return DEFAULT_PORT
 
 
-def find_running(compass_vault):
-    """`serve.json` of the project's service when it answers, else None. A
+def find_running(compass_vault, takes_fixed=False):
+    """`serve.json` of the project's own service when it answers, else None. A
     service whose process has ended is not asked: a connection to its port is
-    refused only after about two seconds on Windows."""
-    info = read_info(compass_vault)
-    return info if info is not None and reviewpost.is_alive(info["pid"]) and probe_service(info) else None
+    refused only after about two seconds on Windows. `takes_fixed` is as
+    `ping_service` takes it: a caller that only names the service or its
+    addresses asks for it."""
+    info = read_own_info(compass_vault)
+    if info is None or not reviewpost.is_alive(info["pid"]):
+        return None
+    return info if ping_service(info, takes_fixed=takes_fixed)[1] is not None else None
 
 
 def name_review(request):
@@ -3697,9 +3756,10 @@ def stop_running(compass_vault):
     `serve.json` names and a Python service recorded beside it, by a proved call
     to `/stop` once a service has proved it holds the secret. "No review service
     is running" is printed only when neither runs; one that runs and does not
-    answer is reported as such, and the exit is 1."""
+    answer, or that takes no such call, is reported with its process, and the
+    exit is 1."""
     found = {}
-    for info in (read_info(compass_vault), reviewmachine.read_python_info(compass_vault)):
+    for info in (read_own_info(compass_vault), reviewmachine.read_python_info(compass_vault)):
         if info is not None:
             found.setdefault(info["port"], info)
     outcomes = [stop_service_of(info) for info in found.values()]
@@ -3713,8 +3773,11 @@ def stop_running(compass_vault):
 
 def stop_service_of(info):
     """Stop the service `info` names and print what was done: 0 when it
-    stopped, 1 when it did not, None when no such service runs."""
-    state, challenge = wait_for_service(info, reviewmachine.SILENT_SECONDS, reviewmachine.may_be_service)
+    stopped, 1 when it did not, None when no such service runs. An older
+    release's service, seen by its fixed proof, opens its `/stop` with the secret
+    itself, which is never sent, so its process is named."""
+    state, challenge = wait_for_service(info, reviewmachine.SILENT_SECONDS, reviewmachine.may_be_service,
+                                        takes_fixed=True)
     if challenge == "":
         sys.stderr.write(f"compass review: the service on port {info['port']} takes no proof of the secret; "
                          f"end process {info['pid']} to stop it\n")
