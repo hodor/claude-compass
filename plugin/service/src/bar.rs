@@ -15,7 +15,7 @@ use crate::proof::review_token;
 use crate::pytext::unescape;
 use crate::pyvalue::{Form, Value, codes, dumps, from_os, hold, loads, to_os};
 use crate::review::{Next, match_start, word_open_questions};
-use crate::routes::{Access, Body, Call, Lane, Route, Run, Served, Shape};
+use crate::routes::{Access, Body, Call, Ground, Lane, Route, Run, Served, Shape};
 use crate::server::{Answer, decode_query, read_review_id};
 use crate::status::{AnswerState, word_status};
 use crate::waiting::{Project, REQUEST, Reader, Request, Verdict, Waiting, beside, join_words, split_extension, strip};
@@ -44,11 +44,13 @@ fn read_field<'a>(query: &'a str, name: &str) -> Option<&'a str> {
     fields.find(|(held, value)| !value.is_empty() && decode_query(held) == name.as_bytes()).map(|(_, value)| value)
 }
 
-/// Brings the waiting list up to the files of the project.
-fn catch_up(memory: &mut Memory) {
-    let changed = mem::take(&mut memory.changed);
-    memory.files.forget(changed.iter().map(String::as_str));
-    memory.list.catch_up(&mut memory.files, changed.is_empty());
+/// Brings the waiting list up to the files of the project. The open pages are
+/// told when it changed.
+fn catch_up(ground: &mut Ground<'_>) {
+    let Memory { files, list, changed, .. } = &mut *ground.memory;
+    let changed = mem::take(changed);
+    files.forget(changed.iter().map(String::as_str));
+    ground.wakes |= list.catch_up(files, changed.is_empty());
 }
 
 /// `GET /r/<id>/<token>/waiting?after=<n>`: the reviews that wait after the
@@ -59,14 +61,14 @@ fn list_waiting(call: &mut Call<'_>) -> Result<Served, Answer> {
         return Err(Answer::refusal_with(400, "after is how many reviews the list holds"));
     }
     let after = after.iter().fold(0, |number, digit| number * 10 + usize::from(digit - b'0'));
-    let memory = &mut *call.ground.memory;
-    catch_up(memory);
+    catch_up(&mut call.ground);
+    let list = &call.ground.memory.list;
     let own = Some(&*call.address.id);
     let text = |text: &str| Value::Str(text.to_string());
-    let items = memory.list.list(own, after).into_iter().filter(|review| is_listed(&review.id));
+    let items = list.list(own, after).into_iter().filter(|review| is_listed(&review.id));
     let items = items.map(|review| Value::List(vec![text(&review.id), text(&review.title)])).collect();
     let items = dumps(&Value::List(items), Form::Line).unwrap_or_default();
-    Ok(Served::Answer(Answer::json(format!(r#"{{"items": {items}, "count": {}}}"#, memory.list.count(own)))))
+    Ok(Served::Answer(Answer::json(format!(r#"{{"items": {items}, "count": {}}}"#, list.count(own)))))
 }
 
 /// `GET /r/<id>/<token>`: the bar, or with `?go=<other>` the way to another one.
@@ -196,20 +198,23 @@ impl Sheet<'_> {
 
 fn make_bar(call: &mut Call<'_>) -> Result<String, Answer> {
     let (project, id) = (call.ground.project, &*call.address.id);
-    let memory = &mut *call.ground.memory;
     // The list is read before the folder is, and the mark comes from the listing
     // that the bar is drawn from, so a later change is news to its page.
-    catch_up(memory);
+    catch_up(&mut call.ground);
+    let memory = &mut *call.ground.memory;
     let listing = memory.files.list_folder();
     let mut reader = memory.files.read(&listing);
     let (name, request) = reader.find(id).ok_or_else(|| Answer::refusal_with(404, "no such review"))?;
     if !reader.is_located(&request) {
         return Err(Answer::refusal_with(404, "the review's documents cannot be placed"));
     }
-    let assets = project.assets.open().and_then(|folder| Ok((folder.read("words.json")?, folder.list_bar_files()?)));
-    let no_assets = |_| Answer::refusal_with(503, "the words and scripts of the bar are not in place");
-    let (words, files) = assets.map_err(no_assets)?;
-    let words = String::from_utf8(words).ok().and_then(|words| loads(&words)).unwrap_or(Value::Null);
+    let read_assets = || {
+        let folder = project.assets.open().ok()?;
+        let words = String::from_utf8(folder.read("words.json").ok()?).ok()?;
+        Some((loads(&words)?, folder.list_bar_files().ok()?))
+    };
+    let no_assets = || Answer::refusal_with(503, "the words and scripts of the bar are not in place");
+    let (words, files) = read_assets().ok_or_else(no_assets)?;
 
     let mark = reader.mark_bar(&name);
     let is_finished = reader.has_ended(&name);
@@ -466,7 +471,7 @@ fn find_stem(file: &str) -> &str {
 
 /// The title that the document `file` at `path` gives itself, on one line: the
 /// `title` of a record or the `<title>` of a page. Empty for one that has none
-/// in its first `most` bytes, and read no further than where it ends.
+/// in its first `most` bytes. No part after the one it ends in is read.
 fn read_document_title(path: &Path, file: &str, most: usize) -> io::Result<String> {
     let file = file.to_lowercase();
     let find: fn(&str, bool) -> Option<String> = match () {
