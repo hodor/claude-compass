@@ -169,7 +169,8 @@ handed on after it closes, by the next waiter.
   note; `drafts` maps each note id to the text typed in that note and not
   yet sent, so a page that loads again gives every note its words back, and
   `draft` and `draft_note` name the one typed last. `drafts_by` maps the id of a
-  note to the name of the page load that wrote its draft, when that page has one.
+  note to the name of the page load that wrote its draft, when that page has one,
+  and is absent when it holds nothing.
   `status` is null or `{"state": "working"|"done", "text", "step",
   "of", "after_send", "after_answers", "at"}`, `at` the ISO time it was written, `step` and `of` being integers or null,
   `after_send` the number of the newest send taken when the status was
@@ -3289,7 +3290,10 @@ def save_draft(request_path, index, note_id, text, view="", sent=(), loaded=None
             by.pop(note_id, None)
         if text and view:
             by[note_id] = view
-        body.update(drafts=drafts, drafts_by=by)
+        body["drafts"] = drafts
+        body.pop("drafts_by", None)
+        if by:
+            body["drafts_by"] = by
         if is_kept:
             return
         if text:
