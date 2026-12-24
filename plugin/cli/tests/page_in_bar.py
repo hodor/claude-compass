@@ -8,14 +8,22 @@ calling `options.fetch` and opening the event streams of `sources`. It returns
 to), `toBar` (what the page posted), `sources`, `pageTimers`, `reloads` and
 `fromBar(message, source)`, a message put to the page. With `options.barLate` the
 relay starts at `startBar()`, and what the page posts before it is heard by no
-one. `alerts` holds the words of each notice the page shows. `settle()` waits for
-the messages and replies in flight.
+one. `alerts` holds the words of each notice as the page puts it up, and `box()` the
+words of the one it shows now, or null. `leave()` tells the bar the page is gone. The timers of the bar wait in `barTimers`,
+each `{fn, ms}`, until a test runs them, or run by the clock with
+`options.barClock`. `settle()` waits for the messages and replies in flight.
 """
 
 PAGE_IN_BAR = r"""
 const vm = require("vm");
 function pageInBar(options) {
-  const held = { delivered: [], toBar: [], sources: [], pageTimers: [], reloads: 0, layer: null, alerts: [] };
+  const held = { delivered: [], toBar: [], sources: [], pageTimers: [], reloads: 0, layer: null, alerts: [], barTimers: [] };
+  let shown = null;
+  held.box = () => (shown ? shown.textContent : null);
+  const barClock = options.barClock ? { setTimeout, clearTimeout } : {
+    setTimeout(fn, ms) { const timer = { fn, ms }; held.barTimers.push(timer); return timer; },
+    clearTimeout(timer) { held.barTimers = held.barTimers.filter((t) => t !== timer); },
+  };
   const pageHandlers = [];
   const barHandlers = [];
   const state = Object.assign({ channel: "d".repeat(64) }, options.state);
@@ -30,6 +38,7 @@ function pageInBar(options) {
     setImmediate(() => pageHandlers.forEach((f) => f({ source: bar, data })));
   } };
   held.fromBar = (data, source) => pageHandlers.forEach((f) => f({ source: source || bar, data }));
+  held.leave = () => bar.postMessage({ type: "compass-bye", channel: state.channel });
   const attrs = { src: "/r/abc/1/" + "a".repeat(64), "data-channel": state.channel };
   const frame = { contentWindow: frameWindow, getAttribute: (n) => (n in attrs ? attrs[n] : null) };
   function EventSource(url) {
@@ -41,7 +50,7 @@ function pageInBar(options) {
   held.startBar = () => vm.runInNewContext(options.relay, {
     window: { addEventListener(t, f) { if (t === "message") barHandlers.push(f); } },
     document: { querySelectorAll: (s) => (s === ".stage iframe" ? [frame] : []) },
-    EventSource, fetch: options.fetch,
+    EventSource: options.EventSource || EventSource, fetch: options.fetch, ...barClock,
   });
   if (!options.barLate) held.startBar();
   const CompassNotes = { boot(host) { held.layer = host; host.listen((m) => held.delivered.push(m)); } };
@@ -50,8 +59,8 @@ function pageInBar(options) {
     window, CompassNotes,
     location: { reload() { held.reloads += 1; } },
     document: {
-      createElement: () => ({ setAttribute() {}, style: {}, remove() {} }),
-      body: { appendChild(notice) { held.alerts.push(notice.textContent); } },
+      createElement: () => ({ setAttribute() {}, style: {}, remove() { shown = null; } }),
+      body: { appendChild(notice) { shown = notice; held.alerts.push(notice.textContent); } },
       getElementById: () => ({ textContent: JSON.stringify(state) }),
     },
     setTimeout: (fn, ms) => { held.pageTimers.push({ fn, ms }); },

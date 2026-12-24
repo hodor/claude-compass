@@ -54,7 +54,10 @@ message to the bar by `postMessage`, the bar checks its frame, its channel key
 and its type, makes the call, and posts back what the service answered and what
 the page's event stream sends. The messages are those the Obsidian panel
 exchanges with its frame. A page holds what it posts until the bar says it
-relays, and says it is not saved when no bar does. A page's script changes the
+relays, and says it is not saved when no bar does. The bar makes a post that was
+not stored again after growing waits, until it is stored or the page writes
+something newer in its place; a changed page loads again only then, and words that
+the service goes on refusing are told in the page. A page's script changes the
 document on screen only from the page on screen.
 
 The "Waiting on you" list, the next version and every move link another review
@@ -846,18 +849,29 @@ RELAY_SCRIPT = r"""
   if (!scope.addEventListener || typeof document === "undefined") return;
   var RELAYED = ["notes", "draft", "send", "tour", "move-accepted", "answer", "widget"];
   var ANSWERED = ["notes", "answer", "widget"];
+  var WRITTEN = { notes: "notes are", answer: "answer is", widget: "answer is" };
+  var FIRST_WAIT = 1000;
+  var LONGEST_WAIT = 30000;
   var links = [];
   function frames() { return Array.prototype.slice.call(document.querySelectorAll(".stage iframe")); }
   function linkOf(frame) {
     for (var k = 0; k < links.length; k++) if (links[k].frame === frame) return links[k];
-    var link = { frame: frame, turn: Promise.resolve(), unsaved: false, notesUnsaved: false, source: null, instance: null, open: false };
+    var link = { frame: frame, turn: Promise.resolve(), away: false, source: null, instance: null, open: false };
+    forget(link);
     links.push(link);
     return link;
   }
   function tell(link, message) {
     if (link.open && link.frame.contentWindow) link.frame.contentWindow.postMessage(message, "*");
   }
-  function notice(link, show) { tell(link, { type: "compass-notice", show: show }); }
+  // The box of the page: the service does not answer (`link.away`), or it answers and refuses again and
+  // again what the person wrote.
+  function notice(link) {
+    var kept = link.failed.filter(function (post) { return post.refused && WRITTEN[post.message.type]; })[0];
+    if (kept) tell(link, { type: "compass-notice", show: true, words: "Your " + WRITTEN[kept.message.type] +
+      " not saved yet. Compass keeps trying. Leave this tab open." });
+    else tell(link, { type: "compass-notice", show: link.away });
+  }
   function close(link) {
     if (link.source) link.source.close();
     link.source = null;
@@ -867,6 +881,15 @@ RELAY_SCRIPT = r"""
     close(link);
     link.open = false;
     link.instance = null;
+    forget(link);
+  }
+  // Of the page in the frame: the newest post of each thing it writes (`newest`, by `placeOf`), the posts
+  // that were not stored (`failed`), and whether its file changed since it loaded.
+  function forget(link) {
+    (link.failed || []).forEach(function (post) { clearTimeout(post.timer); });
+    link.newest = {};
+    link.failed = [];
+    link.changed = false;
   }
   scope.compassDrop = function (frame) {
     for (var k = links.length - 1; k >= 0; k--) {
@@ -878,13 +901,24 @@ RELAY_SCRIPT = r"""
   function lost(status) {
     return status >= 500 || status === 403 || status === 404 || status === 410;
   }
-  // A changed page loads again once what it posted is saved. One whose last post failed stays, and so
-  // does one whose last save of notes failed: a draft that is saved after it does not hold their words.
+  // The thing a message writes: all the notes of the page, one answer, or, for any other message, a
+  // thing that the next post of any kind takes the place of.
+  function placeOf(message) {
+    if (message.type === "notes") return "notes";
+    var held = message.type === "answer" ? message : message.type === "widget" ? message.record : null;
+    return held && held.id ? "answer " + held.id : "last";
+  }
+  function isNewest(link, message) { return link.newest[placeOf(message)] === message; }
+  // A changed page loads again once what it posted is saved. One with a failed post stays until that
+  // post is saved or something newer is written in its place.
   function reloadWhenSaved(link) {
     var waited = link.turn;
     waited.then(function () {
       if (link.turn !== waited) reloadWhenSaved(link);
-      else if (!link.unsaved && !link.notesUnsaved) tell(link, { type: "compass-reload-now" });
+      else if (link.changed && link.failed.length === 0) {
+        link.changed = false;
+        tell(link, { type: "compass-reload-now" });
+      }
     });
   }
   function listen(link, served, view) {
@@ -893,12 +927,17 @@ RELAY_SCRIPT = r"""
     var source = new EventSource(link.frame.getAttribute("src") + "/events" + (asked ? "?" + asked : ""));
     link.source = source;
     source.onopen = function () {
-      notice(link, false);
-      if (dropped) tell(link, { type: "connection", state: "connected" });
+      link.away = false;
+      notice(link);
+      if (dropped) {
+        tell(link, { type: "connection", state: "connected" });
+        link.failed.slice().forEach(function (post) { if (post.timer) again(link, post); });
+      }
       dropped = false;
     };
     source.onerror = function () {
-      notice(link, true);
+      link.away = true;
+      notice(link);
       if (!dropped) tell(link, { type: "connection", state: "reconnecting" });
       dropped = true;
     };
@@ -909,21 +948,48 @@ RELAY_SCRIPT = r"""
       tell(link, message);
       if (message.type === "page-changed") {
         close(link);
+        link.changed = true;
         reloadWhenSaved(link);
       } else if (message.type === "finished") close(link);
     };
   }
-  function markSaved(link, type, saved) {
-    link.unsaved = !saved;
-    if (type === "notes") link.notesUnsaved = !saved;
+  // Notes the outcome of a post. One that was not stored is made again after a wait that doubles, but
+  // for a send, which the page tells as failed and the person presses again, and for a review that is
+  // closed (410).
+  function settle(link, post, status) {
+    var saved = status >= 200 && status < 300;
+    link.away = status === 0 || lost(status);
+    link.failed = link.failed.filter(function (held) { return held !== post && isNewest(link, held.message); });
+    if (!saved && isNewest(link, post.message)) {
+      post.refused = status !== 0 && status !== 410 && post.tries > 0;
+      link.failed.push(post);
+      if (post.message.type !== "send" && status !== 410) {
+        post.timer = setTimeout(function () { again(link, post); }, Math.min(LONGEST_WAIT, FIRST_WAIT * Math.pow(2, post.tries)));
+      }
+    }
+    notice(link);
+    if (link.changed) reloadWhenSaved(link);
   }
-  // The posts of one page follow one another, in the order the page made them.
+  function again(link, post) {
+    clearTimeout(post.timer);
+    post.timer = null;
+    post.tries += 1;
+    queue(link, post);
+  }
   function post(link, message) {
+    link.newest.last = link.newest[placeOf(message)] = message;
+    queue(link, { message: message, tries: 0, refused: false, timer: null });
+  }
+  // The posts of one page follow one another, in the order the page made them. A post made again is
+  // left out when the page wrote something newer in its place, or is gone.
+  function queue(link, post) {
+    var message = post.message;
     var address = link.frame.getAttribute("src") + "/message";
     function failed(error) {
       if (message.type === "send") tell(link, { type: "send-failed", n: message.n, error: error });
     }
     link.turn = link.turn.then(function () {
+      if (post.tries > 0 && !isNewest(link, message)) return null;
       return fetch(address, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -931,23 +997,22 @@ RELAY_SCRIPT = r"""
         cache: "no-store",
         referrerPolicy: "no-referrer"
       }).then(function (response) {
-        notice(link, lost(response.status));
-        markSaved(link, message.type, response.ok);
         if (!response.ok) {
+          settle(link, post, response.status);
           if (message.type !== "send") return null;
           return response.json().catch(function () { return null; }).then(function (refusal) {
             failed(refusal && typeof refusal.error === "string" ? refusal.error : "the service answered " + response.status);
           });
         }
-        if (message.type === "send") tell(link, { type: "send-saved", n: message.n });
         return response.json().then(function (answer) {
+          settle(link, post, response.status);
+          if (message.type === "send") tell(link, { type: "send-saved", n: message.n });
           if (answer && answer.type === "saved" && ANSWERED.indexOf(message.type) >= 0) tell(link, answer);
         });
+      }).catch(function () {
+        settle(link, post, 0);
+        failed("the review service did not answer");
       });
-    }).catch(function () {
-      markSaved(link, message.type, false);
-      notice(link, true);
-      failed("the review service did not answer");
     });
   }
   scope.addEventListener("message", function (event) {
@@ -963,6 +1028,7 @@ RELAY_SCRIPT = r"""
       tell(link, { type: "compass-relay" });
       if (link.instance === data.instance) return;
       close(link);
+      if (link.instance) forget(link);
       link.instance = data.instance;
       link.open = true;
       var served = typeof data.page === "string" && /^[0-9a-f]{64}$/.test(data.page) ? data.page : "";

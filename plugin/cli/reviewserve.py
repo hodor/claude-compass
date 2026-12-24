@@ -410,14 +410,16 @@ HOST_SCRIPT = r"""
   var toured = false;
   var notice = null;
   function showNotice(show, words) {
-    if (show && !notice) {
+    var text = words || "not saved: run compass review --serve";
+    if (show && notice) notice.textContent = text;
+    else if (show) {
       notice = document.createElement("div");
       notice.setAttribute("role", "alert");
-      notice.textContent = words || "not saved: run compass review --serve";
+      notice.textContent = text;
       notice.style.cssText = "position:fixed;left:50%;top:8px;transform:translateX(-50%);z-index:2147483647;" +
         "padding:6px 12px;border-radius:6px;background:#3a1d1d;color:#f3d6d6;font:13px system-ui,sans-serif";
       document.body.appendChild(notice);
-    } else if (!show && notice) {
+    } else if (notice) {
       notice.remove();
       notice = null;
     }
@@ -526,7 +528,7 @@ HOST_SCRIPT = r"""
     else if (data.type === "compass-question-go") deliver({ type: "question-go", id: data.id });
     else if (data.type === "compass-hello") announce();
     else if (data.type === "compass-relay") relayBegan();
-    else if (data.type === "compass-notice") showNotice(data.show === true);
+    else if (data.type === "compass-notice") showNotice(data.show === true, typeof data.words === "string" ? data.words : "");
     else if (data.type === "compass-reload-now") {
       deliver({ type: "page", state: "reloading" });
       reloadPage();
