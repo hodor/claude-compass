@@ -780,7 +780,7 @@ pub struct Reader<'a> {
     /// The sessions that own the reviews, with their last turns.
     pub turns: Turns,
     /// Whether every file asked for could be read.
-    is_whole: bool,
+    pub is_whole: bool,
 }
 
 /// The newest stamps of the requests that list one document.
