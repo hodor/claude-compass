@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 use crate::assets::Folder;
 use crate::project::FilePart;
 use crate::proof::{hex, review_token};
+use crate::pypath::plain;
 use crate::pytext::is_word;
 use crate::pyvalue::{self, Form, Members, Value, codes, dumps};
 use crate::review::{match_start, page_fields};
@@ -583,7 +584,12 @@ fn send_file(call: &mut Call<'_>) -> Result<Served, Answer> {
         let headers = format!("Location: /r/{}/{position}/{token}\r\n", address.id);
         return Ok(Served::Answer(Answer { headers, ..Answer::refusal(303) }));
     }
-    let page = reader.locate(&request, position).ok_or_else(not_placed)?;
+    // The system places one page sooner than the resolver, which lists each
+    // folder above it. A page that is not there still has a folder.
+    let written = request.surface.and_then(|held| reader.resolve(Some(held), &request.files[position]));
+    fault::tick();
+    let page = written.and_then(|path| fs::canonicalize(path).ok()).map(plain);
+    let page = page.or_else(|| reader.locate(&request, position)).ok_or_else(not_placed)?;
     let folder = page.parent().ok_or_else(not_found)?;
     let target = find_file(folder, reader.review, &address.rest).ok_or_else(not_found)?;
     let extension = target.extension().map(|end| format!(".{}", end.to_string_lossy().to_lowercase()));
