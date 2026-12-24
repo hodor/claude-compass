@@ -278,6 +278,7 @@ import re
 import secrets
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -295,6 +296,7 @@ import reviewfiles
 import reviewindex
 import reviewlib
 import reviewloop
+import reviewmachine
 import reviewpost
 from commands import usage
 from review_surfaces import obsidian, vscode, web
@@ -329,7 +331,13 @@ HELD_READ_LIMIT_SECONDS = 1.0
 LOCK_SECONDS = 30
 DETACH_SECONDS = 20
 STOP_SECONDS = 8
+# How long a `/stop` that is sent waits for its answer.
+STOP_ANSWER_SECONDS = 10
+# What `wait_for_service` finds.
+PROVED, SILENT, ABSENT = "proved", "silent", "absent"
 PROBE_SECONDS = 3
+# The shortest ping of a wait whose pings end with it.
+SHORT_PING_SECONDS = 1.0
 CHALLENGE_SECONDS = 30
 LIVE_SECONDS = 3
 # A `live` request is held until there is news; a number of seconds bounds it.
@@ -346,6 +354,9 @@ CODE_WATCH_JOIN_SECONDS = 10
 IMPORT_CHECK_SECONDS = 30
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 INFO_NAME = "serve.json"
+# `{vault, port, pid, secret}` of the last Python service of a project, beside the review folder.
+# The machine's service writes over `serve.json` and never over this file.
+PYTHON_INFO_NAME = "serve-python.json"
 # Beside the review folder, so a line written to it wakes no watch of the reviews.
 LOG_NAME = "review-service.log"
 # The size a log may reach before it is moved to `<LOG_NAME>.1`, over the one moved before it.
@@ -528,6 +539,10 @@ def make_channel_key(secret, review_id, index):
 
 def info_path(compass_vault):
     return reviewlib.review_dir(compass_vault) / INFO_NAME
+
+
+def build_python_info_path(compass_vault):
+    return reviewlib.review_dir(compass_vault).parent / PYTHON_INFO_NAME
 
 
 def read_info(compass_vault):
@@ -2871,11 +2886,15 @@ class Service:
             if listener is None:
                 raise OSError(f"no free port from {first} upward ({last})")
             self.port = listener.getsockname()[1]
+            info = {"port": self.port, "pid": os.getpid(), "secret": self.secret}
             try:
-                write_info(self.vault, {"port": self.port, "pid": os.getpid(), "secret": self.secret})
+                write_info(self.vault, info)
             except OSError:
                 listener.close()
                 raise
+            # Without the file, only `serve.json` names this service.
+            with contextlib.suppress(OSError):
+                write_ports(build_python_info_path(self.vault), {"vault": str(self.vault.resolve()), **info})
             reserve_port(self.vault, self.port)
             self.httpd = reviewloop.Loop(listener, self.on_request, self.on_refuse, REQUEST_SECONDS, MAX_BODY,
                                          log=self.log)
@@ -3303,30 +3322,65 @@ def ask_service_challenge(info):
     """The one-time challenge the service `info` names hands out with its proof
     that it holds the secret: None when it does not prove that, "" when it does
     and hands out no challenge."""
+    return ping_service(info)[1]
+
+
+def wait_for_service(info, seconds, is_ours, ping_past_end=True):
+    """`(state, challenge)` of the service `info` names. `PROVED`, with its
+    challenge, once it proves the secret. `SILENT` when its process runs,
+    `is_ours(info, answered)` holds and no proof came within `seconds`; `answered`
+    says whether the last ping got any answer. `ABSENT` when the process has
+    ended, or runs and is not that service. Without `ping_past_end`, a ping ends
+    with the wait, or after `SHORT_PING_SECONDS` when less than that is left, so
+    the limit of the wait is `seconds` plus about 1.2 s: one pause between pings
+    and one short ping."""
+    deadline = time.monotonic() + seconds
+    while reviewpost.is_alive(info["pid"]):
+        left = PROBE_SECONDS if ping_past_end else deadline - time.monotonic()
+        answered, challenge = ping_service(info, min(PROBE_SECONDS, max(SHORT_PING_SECONDS, left)))
+        if challenge is not None:
+            return PROVED, challenge
+        if not is_ours(info, answered):
+            break
+        if time.monotonic() > deadline:
+            return SILENT, None
+        time.sleep(0.2)
+    return ABSENT, None
+
+
+def ping_service(info, timeout=PROBE_SECONDS):
+    """`(answered, challenge)` of one `/ping` of the service `info` names:
+    whether any answer came, and the challenge as `ask_service_challenge` gives
+    it."""
     import http.client
 
     nonce = secrets.token_hex(32)
-    connection = http.client.HTTPConnection(HOST, info["port"], timeout=PROBE_SECONDS)
+    connection = http.client.HTTPConnection(HOST, info["port"], timeout=timeout)
     try:
         connection.request("GET", f"/ping?nonce={nonce}")
         response = connection.getresponse()
         body = json.loads(response.read())
-    except (OSError, ValueError, http.client.HTTPException):
-        return None
+    except OSError:
+        return False, None
+    except (ValueError, http.client.HTTPException):
+        return True, None
     finally:
         connection.close()
     proof = ping_proof(info["secret"], nonce)
     if not (response.status == 200 and isinstance(body, dict) and body.get("service") == SERVICE_NAME
             and isinstance(body.get("proof"), str)
             and hmac.compare_digest(body["proof"].encode("utf-8"), proof.encode("utf-8"))):
-        return None
+        return True, None
     challenge = body.get("challenge")
-    return challenge if isinstance(challenge, str) and _NONCE.fullmatch(challenge) else ""
+    return True, challenge if isinstance(challenge, str) and _NONCE.fullmatch(challenge) else ""
 
 
 def post_call(info, name, fields, challenge, timeout):
     """`(status, body)` of the `POST /<name>` of `fields` to the service `info`
-    names, proved over `challenge`; None when the service does not answer."""
+    names, proved over `challenge`; None when the service does not answer. The
+    connection of an `attach` with no answer is reset, so a service that has not
+    read it yet never acts on it; every other call stays for the service to
+    read."""
     import http.client
 
     body = json.dumps(fields).encode("utf-8")
@@ -3339,6 +3393,11 @@ def post_call(info, name, fields, challenge, timeout):
         response = connection.getresponse()
         return response.status, response.read()
     except (OSError, http.client.HTTPException):
+        if name == "attach" and connection.sock is not None:
+            # `struct linger`, on with no time to linger.
+            linger = struct.pack("HH" if sys.platform == "win32" else "ii", 1, 0)
+            with contextlib.suppress(OSError):
+                connection.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
         return None
     finally:
         connection.close()
@@ -3483,11 +3542,14 @@ def is_under_temporary_folder(path):
 
 
 def build_service_environment(compass_vault, project):
-    """The environment of a service started for the project `compass_vault`:
-    this process's own. `COMPASS_NO_LAUNCH` (the test suite's switch that turns
-    every launch off) is set to this process's launch record for a project
-    under the temporary folder, and removed for any other."""
+    """The environment of a Python service started for the project
+    `compass_vault`: this process's own, without `COMPASS_REVIEW_SERVICE`, so
+    the service's own restart serves in its process. `COMPASS_NO_LAUNCH` (the
+    test suite's switch that turns every launch off) is set to this process's
+    launch record for a project under the temporary folder, and removed for any
+    other."""
     env = {**os.environ, "CLAUDE_PROJECT_DIR": str(project)}
+    env.pop(reviewmachine.SWITCH, None)
     record = launchguard.find_launch_record()
     if not is_under_temporary_folder(compass_vault):
         env.pop("COMPASS_NO_LAUNCH", None)
@@ -3616,18 +3678,36 @@ def request_state(info, review_id):
 
 
 def stop_running(compass_vault):
-    """`compass review --serve --stop`: end the project's service by a proved
-    call to `/stop`, once the service has proved it holds the secret."""
-    info = read_info(compass_vault)
-    challenge = None if info is None else ask_service_challenge(info)
+    """`compass review --serve --stop`: end the project's service, the one
+    `serve.json` names and a Python service recorded beside it, by a proved call
+    to `/stop` once a service has proved it holds the secret. "No review service
+    is running" is printed only when neither runs; one that runs and does not
+    answer is reported as such, and the exit is 1."""
+    found = {}
+    for info in (read_info(compass_vault), reviewmachine.read_python_info(compass_vault)):
+        if info is not None:
+            found.setdefault(info["port"], info)
+    outcomes = [stop_service_of(info) for info in found.values()]
+    if all(outcome is None for outcome in outcomes):
+        print("no review service is running")
+    return 1 if 1 in outcomes else 0
+
+
+def stop_service_of(info):
+    """Stop the service `info` names and print what was done: 0 when it
+    stopped, 1 when it did not, None when no such service runs."""
+    state, challenge = wait_for_service(info, reviewmachine.SILENT_SECONDS, reviewmachine.may_be_service)
     if challenge == "":
         sys.stderr.write(f"compass review: the service on port {info['port']} takes no proof of the secret; "
                          f"end process {info['pid']} to stop it\n")
         return 1
-    answered = None if challenge is None else post_call(info, "stop", {}, challenge, PROBE_SECONDS)
+    answered = post_call(info, "stop", {}, challenge, STOP_ANSWER_SECONDS) if state == PROVED else None
     if answered is None:
-        print("no review service is running")
-        return 0
+        if state == ABSENT or not reviewpost.is_alive(info["pid"]):
+            return None
+        sys.stderr.write(f"compass review: the service on port {info['port']}, process {info['pid']}, did not "
+                         "answer; it may still be running\n")
+        return 1
     if answered[0] != 200:
         sys.stderr.write(f"compass review: the program on port {info['port']} did not accept this project's secret\n")
         return 1

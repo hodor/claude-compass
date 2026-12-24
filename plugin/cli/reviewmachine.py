@@ -1,5 +1,25 @@
-"""The review service binary: the build for this system, and the copy of it in
-the Compass home that a service runs from.
+"""The machine's one review service as a client finds, starts and attaches to
+it (`start`), and the binary it runs from: the build for this system, and the
+copy of it in the Compass home.
+
+`COMPASS_REVIEW_SERVICE=rust` selects this service; otherwise each project has
+the Python service of `reviewserve`. `<COMPASS_HOME>/review-service.json`, which
+the service writes, names its process, main port and secret. A client holds
+`review-service.lock` beside it while it reads that record and starts a service:
+across the copy of the binary, the start and the write of the process record.
+The main port is `COMPASS_REVIEW_HOME_PORT`, else `HOME_PORT`, else the next
+free one below it. A client that cannot attach a project starts that project's
+Python service, and `review-service-<YYYY-MM>.log` in the Compass home says why.
+
+A service whose process runs and does not answer is asked for `SILENT_SECONDS`
+and is never doubled: a send the machine's service does not answer uses the
+Python service, and a send of a project whose Python service does not answer
+stays with that one. A start that fails is written to `review-service.failure`,
+so the sends that waited for it on the lock, and would start the same binary,
+start nothing themselves. A project held by a live Python service stays with it:
+the machine's service releases a project for a Python service that took it while
+it was being attached and that answers, and until it confirms the release
+`serve.json` names it.
 
 A Compass install holds `service/bin/` beside the folder of this module:
 `manifest.json`, which names the file and SHA-256 of each target's binary, and
@@ -11,6 +31,8 @@ the copies, and one left by a client that stopped part way is removed once it is
 `STAGING_SECONDS` old.
 """
 
+import contextlib
+import datetime
 import hashlib
 import json
 import os
@@ -18,6 +40,7 @@ import platform
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -34,6 +57,28 @@ STAGING_SECONDS = 3600
 # How long a file operation that Windows refuses is tried again.
 REFUSED_SECONDS = 2.0
 
+SWITCH = "COMPASS_REVIEW_SERVICE"
+HOME_PORT_VARIABLE = "COMPASS_REVIEW_HOME_PORT"
+# Below the ports of the project services, which start at `reviewserve.DEFAULT_PORT`.
+HOME_PORT = 8769
+# How many ports, from the main port downward, a start tries.
+HOME_PORT_TRIES = 10
+RECORD_NAME = "review-service.json"
+LOCK_NAME = "review-service.lock"
+# `{id, why, build}` of the last start that failed.
+FAILURE_NAME = "review-service.failure"
+# How long a service that runs and does not answer is asked again.
+SILENT_SECONDS = 10
+# The same for the machine's service right after it answered an attach, within what is left of
+# `ATTACH_SECONDS`; the Python service still has to start when it stays silent.
+AFTER_ATTACH_SECONDS = 6
+# The longest a client waits for the starts before its own.
+LOCK_SECONDS = 60
+# The longest a service takes to answer an attach, which can wait on the port record.
+ATTACH_SECONDS = 30
+# How long an attach answered 503, as by a service that is ending, is sent again.
+BUSY_SECONDS = 20
+
 _WINDOWS = "x86_64-pc-windows-msvc"
 # The target of each pair of `sys.platform` and `platform.machine()` in lower
 # case. Windows on Arm runs the x64 binary.
@@ -48,6 +93,27 @@ TARGETS = {
 
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _PID = re.compile(r"[1-9][0-9]{0,8}")
+
+
+class _NoService(Exception):
+    """The machine's service cannot serve the project; the text says why."""
+
+
+class _NoBuild(_NoService):
+    """This install gives no binary to start."""
+
+
+class _Silent(_NoService):
+    """The recorded service runs and does not answer, whatever the install."""
+
+
+def find_compass_home():
+    return Path(os.environ.get("COMPASS_HOME", "").strip() or Path.home() / ".compass")
+
+
+def is_selected():
+    """Whether `COMPASS_REVIEW_SERVICE` selects the machine's one service."""
+    return os.environ.get(SWITCH) == "rust"
 
 
 def find_target():
@@ -200,8 +266,7 @@ def code_home():
     if path is None:
         return None
     try:
-        home = os.environ.get("COMPASS_HOME", "").strip() or Path.home() / ".compass"
-        root = Path(home) / "service"
+        root = find_compass_home() / "service"
         folder = root / digest
         if not _holds(folder / path.name, digest):
             _write_copy(folder, path.name, data, digest)
@@ -209,3 +274,388 @@ def code_home():
         return None
     _remove_unused_copies(root, digest)
     return folder
+
+
+def log(message):
+    """Append a line to the month's log in the Compass home."""
+    now = datetime.datetime.now(datetime.timezone.utc)
+    line = " ".join(str(message).splitlines())
+    with contextlib.suppress(OSError, RuntimeError):
+        home = find_compass_home()
+        home.mkdir(parents=True, exist_ok=True)
+        with open(home / f"review-service-{now:%Y-%m}.log", "a", encoding="utf-8", errors="backslashreplace") as file:
+            file.write(f"{now:%Y-%m-%dT%H:%M:%SZ} {line}\n")
+
+
+def start_selected(vault, on_silent=None):
+    """The `serve.json` of the service of the project of the `.compass` folder
+    `vault`, started when none answers, or None when none starts: the machine's
+    service when it is selected, else the project's Python service. `on_silent`
+    is as `start` takes it."""
+    import reviewserve
+
+    if is_selected():
+        return start(vault, on_silent)
+    return reviewserve.start_detached(vault, reviewserve.default_port())
+
+
+def start(vault, on_silent=None):
+    """The `serve.json` of a service that serves the project of the `.compass`
+    folder `vault`, or None when none starts. A live service of the project's
+    own that proves its secret keeps the project. Otherwise the project is
+    attached to the machine's service, which is started when none answers, and
+    where that fails the project's Python service is started. The project is
+    listed in `projects.json`. `on_silent` is called with the `serve.json` of a
+    service of the project's own that keeps it and does not answer."""
+    import reviewserve
+
+    info = _find_own_service(vault, on_silent)
+    if info is None:
+        try:
+            info = _attach(vault, on_silent)
+        except (_NoService, OSError, RuntimeError) as why:
+            log(f"{vault}: {why}; starting the project's Python service")
+            info = reviewserve.start_detached(vault, reviewserve.default_port())
+            if info is None:
+                log(f"{vault}: the project's Python service did not start")
+    if info is not None:
+        _list_project(vault)
+    return info
+
+
+def _find_own_service(vault, on_silent):
+    """The `serve.json` of the project when it names a live service of its own,
+    other than the machine's: one that proves the project's secret, or one that
+    runs and does not answer; else None."""
+    import reviewserve
+
+    info = reviewserve.read_info(vault)
+    record = _read_record()
+    if info is None or (record is not None and record["pid"] == info["pid"]):
+        return None
+    state = reviewserve.wait_for_service(info, SILENT_SECONDS, may_be_service)[0]
+    if state == reviewserve.SILENT:
+        log(f"{vault}: the project's service, process {info['pid']}, does not answer on port {info['port']}; "
+            "the send stays with it")
+        if on_silent is not None:
+            on_silent(info)
+    return None if state == reviewserve.ABSENT else info
+
+
+def _list_project(vault):
+    import reviewprojects
+
+    try:
+        reviewprojects.add(vault)
+    except (OSError, ValueError, RuntimeError) as error:
+        log(f"{vault}: the project is not listed: {error}")
+
+
+def _read_record():
+    """`{pid, port, secret}` of the machine record, or None when there is no
+    whole one."""
+    import reviewlib
+
+    record = reviewlib.read_json(find_compass_home() / RECORD_NAME)
+    if record is None:
+        return None
+    pid, port, secret = record.get("pid"), record.get("port"), record.get("secret")
+    if not (type(pid) is int and pid > 0 and type(port) is int and 0 < port < 65536
+            and isinstance(secret, str) and secret):
+        return None
+    return {"pid": pid, "port": port, "secret": secret}
+
+
+def _find_image(pid):
+    """The path of the program the process `pid` runs, or "" when it cannot be
+    read."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+                                                      ctypes.POINTER(wintypes.DWORD)]
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        # PROCESS_QUERY_LIMITED_INFORMATION
+        handle = kernel.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return ""
+        try:
+            text = ctypes.create_unicode_buffer(32768)
+            size = wintypes.DWORD(len(text))
+            return text.value if kernel.QueryFullProcessImageNameW(handle, 0, text, ctypes.byref(size)) else ""
+        finally:
+            kernel.CloseHandle(handle)
+    try:
+        if os.path.isdir("/proc"):
+            return os.readlink(f"/proc/{pid}/exe")
+        return subprocess.run(["ps", "-o", "comm=", "-p", str(pid)], capture_output=True, text=True,
+                              timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _is_service_process(pid):
+    """Whether the process `pid` runs a review service binary of a copy in the
+    code home."""
+    image = Path(_find_image(pid))
+    if not image.name.startswith(BINARY):
+        return False
+    try:
+        return os.path.samefile(image.parent.parent, find_compass_home() / "service")
+    except OSError:
+        return False
+
+
+def may_be_service(info, answered):
+    """Whether the live process `info` names can be a project's service that is
+    slow to answer: nothing answered, the process runs Python or the review
+    service binary, and its port is taken."""
+    if answered:
+        return False
+    name = Path(_find_image(info["pid"])).name
+    return (name.lower().startswith("python") or name.startswith(BINARY)) and _is_taken(info["port"])
+
+
+def _ask_recorded_service():
+    """`(record, challenge)` of the service the machine record names; the
+    challenge is None when no such service runs. `_Silent` when the recorded
+    process runs the service's binary and does not prove the secret in time."""
+    import reviewserve
+
+    record = _read_record()
+    if record is None:
+        return None, None
+    state, challenge = reviewserve.wait_for_service(record, SILENT_SECONDS,
+                                                    lambda info, answered: _is_service_process(info["pid"]))
+    if state == reviewserve.SILENT:
+        raise _Silent(f"the review service, process {record['pid']}, does not answer on port {record['port']}")
+    return record, challenge
+
+
+def _read_failure():
+    import reviewlib
+
+    return reviewlib.read_json(find_compass_home() / FAILURE_NAME)
+
+
+def _note_failure(why, build):
+    import reviewserve
+
+    with contextlib.suppress(OSError):
+        reviewserve.write_ports(find_compass_home() / FAILURE_NAME,
+                                {"id": os.urandom(8).hex(), "why": str(why), "build": build})
+
+
+def _name_build(digest):
+    """What a failed start is kept under: the SHA-256 of the binary a send
+    starts, or this install, which gives none."""
+    return digest or f"no build in {SERVICE_BIN}"
+
+
+def _reach_service():
+    """`(record, challenge)` of the machine's service, started when none runs,
+    under the start lock. A start that failed while this call waited for the
+    lock is its failure too, when this call would start the same binary."""
+    import reviewserve
+
+    seen = _read_failure()
+    build = _name_build(_read_build()[2])
+    with reviewserve.hold_file_lock(find_compass_home() / LOCK_NAME, LOCK_SECONDS):
+        failed = _read_failure()
+        if failed is not None and failed != seen and failed.get("build") in (None, build):
+            raise _NoService(f"the start this send waited for failed: {failed.get('why')}")
+        try:
+            service, challenge = _ask_recorded_service()
+            if challenge is None:
+                service, challenge = _start_service()
+        except (_NoService, OSError, RuntimeError) as why:
+            _note_failure(why, None if isinstance(why, _Silent)
+                          else _name_build(None) if isinstance(why, _NoBuild) else build)
+            raise
+    return service, challenge
+
+
+def read_python_info(vault):
+    """`{port, pid, secret}` of the Python service `serve-python.json` records
+    for the project, or None."""
+    import reviewlib
+    import reviewserve
+
+    held = reviewlib.read_json(reviewserve.build_python_info_path(vault))
+    # A copied project folder brings the file of its source.
+    if held is None or held.get("vault") != str(Path(vault).resolve()):
+        return None
+    port, pid, secret = held.get("port"), held.get("pid"), held.get("secret")
+    if not (type(port) is int and 0 < port < 65536 and type(pid) is int and pid > 0 and isinstance(secret, str)):
+        return None
+    return {"port": port, "pid": pid, "secret": secret}
+
+
+def _find_python_service(vault, attached):
+    """The `{port, pid, secret}` of a Python service of the project, other than
+    the machine's service that `attached` names, that proves its secret; else
+    None."""
+    import reviewserve
+
+    info = read_python_info(vault)
+    if info is None or info["port"] == attached["port"] or info["pid"] == attached["pid"]:
+        return None
+    state = reviewserve.wait_for_service(info, SILENT_SECONDS, may_be_service)[0]
+    return info if state == reviewserve.PROVED else None
+
+
+def _give_back(vault, attached, python):
+    """Have the machine's service release the project it serves as `attached`
+    names, and then name the Python service `python` in `serve.json`; whether it
+    confirmed the release. With no confirmation `serve.json` keeps naming the
+    machine's service, so the next send attaches and asks for the release
+    again."""
+    import reviewserve
+
+    challenge = reviewserve.ask_service_challenge(attached)
+    answer = reviewserve.post_call(attached, "stop", {}, challenge,
+                                   reviewserve.STOP_ANSWER_SECONDS) if challenge else None
+    if answer is None or answer[0] != 200:
+        log(f"{vault}: a Python service holds the project on port {python['port']}, and the machine service did not "
+            "confirm its release")
+        return False
+    try:
+        reviewserve.retry_while_open(lambda: reviewserve.write_info(vault, python))
+        reviewserve.reserve_port(vault, python["port"])
+    except OSError as error:
+        log(f"{vault}: serve.json cannot name the Python service: {error}")
+    log(f"{vault}: a Python service holds the project on port {python['port']}; the machine service released it")
+    return True
+
+
+def _attach(vault, on_silent):
+    """Attach the project of `vault` to the machine's service and return its
+    `serve.json`; `_NoService` when it is not attached."""
+    import reviewserve
+
+    give_up, begun, repeats = None, None, 2
+    while True:
+        service, challenge = _reach_service()
+        if not challenge:
+            raise _NoService(f"the review service on port {service['port']} gives no challenge")
+        begun = begun or time.monotonic()
+        answer = reviewserve.post_call(service, "attach", {"vault": os.path.abspath(vault)}, challenge,
+                                       ATTACH_SECONDS)
+        if answer is None:
+            raise _NoService(f"the review service on port {service['port']} dropped the attach")
+        if answer[0] == 200:
+            info = reviewserve.read_info(vault)
+            # A service that bound meanwhile wrote over `serve.json`: an attach writes it again.
+            if info is None or info["pid"] == service["pid"] or not repeats:
+                break
+            repeats -= 1
+            continue
+        refused = f"the review service on port {service['port']} answered the attach with {answer[0]}"
+        if answer[0] != 503:
+            raise _NoService(refused)
+        give_up = give_up or time.monotonic() + BUSY_SECONDS
+        if time.monotonic() > give_up:
+            raise _NoService(f"{refused} for {BUSY_SECONDS} s")
+        time.sleep(0.2)
+    if info is None:
+        state = reviewserve.ABSENT
+    elif info["pid"] == service["pid"]:
+        left = max(0, min(AFTER_ATTACH_SECONDS, begun + ATTACH_SECONDS - time.monotonic()))
+        state = reviewserve.wait_for_service(info, left, may_be_service, ping_past_end=False)[0]
+    else:
+        state = reviewserve.wait_for_service(info, SILENT_SECONDS, may_be_service)[0]
+    if state == reviewserve.ABSENT:
+        raise _NoService("the project was attached and no service proves the secret of its serve.json")
+    if state == reviewserve.SILENT:
+        silent = f"process {info['pid']} does not answer on port {info['port']}"
+        if info["pid"] == service["pid"]:
+            raise _NoService(f"the project was attached, and the review service, {silent}")
+        log(f"{vault}: the project was attached, and {silent}; the send stays with it")
+        if on_silent is not None:
+            on_silent(info)
+        return info
+    python = _find_python_service(vault, info)
+    if python is not None and _give_back(vault, info, python):
+        return python
+    return info
+
+
+def _read_main_port():
+    value = os.environ.get(HOME_PORT_VARIABLE, "").strip()
+    if value.isdigit() and 1 <= int(value) <= 65535:
+        return int(value)
+    return HOME_PORT
+
+
+def _is_taken(port):
+    import reviewserve
+
+    try:
+        reviewserve.open_listener(port).close()
+    except OSError:
+        return True
+    return False
+
+
+def _start_service():
+    """`(record, challenge)` of a service started from the copy of this system's
+    binary, its process recorded in the copy. The caller holds the start lock.
+    A port that another program holds moves the start one port down."""
+    import reviewserve
+
+    folder = code_home()
+    if folder is None:
+        raise _NoBuild(find_binary()[1] or "the review service binary cannot be copied into the Compass home")
+    binary = os.path.abspath(folder / Path(find_build_file(find_target()[0])).name)
+    home = os.path.abspath(find_compass_home())
+    first = _read_main_port()
+    for port in range(first, max(first - HOME_PORT_TRIES, 0), -1):
+        child = reviewserve.spawn_service([binary, "serve", "--home", home, "--port", str(port)], cwd=home)
+        record_file = folder / "pids" / str(child.pid)
+        try:
+            record_file.parent.mkdir(exist_ok=True)
+            record_file.write_bytes(b"")
+            found = _wait_for_record(child)
+        except BaseException:
+            _stop(child, record_file)
+            raise
+        if found is not None:
+            return found
+        _stop(child, record_file)
+        if not _is_taken(port):
+            raise _NoService(f"the review service ended with exit code {child.returncode} and gave no record")
+    raise _NoService(f"no free main port from {first} down")
+
+
+def _wait_for_record(child):
+    """`(record, challenge)` once the machine record names the process `child`
+    and it proves the secret, or None when the process ended first. `_NoService`
+    when neither happens in time."""
+    import reviewserve
+
+    # An antivirus can take this long to scan a new binary before it first runs.
+    deadline = time.monotonic() + reviewserve.DETACH_SECONDS
+    while child.poll() is None:
+        record = _read_record()
+        if record is not None and record["pid"] == child.pid:
+            challenge = reviewserve.ask_service_challenge(record)
+            if challenge is not None:
+                return record, challenge
+        if time.monotonic() > deadline:
+            raise _NoService(f"the review service gave no record within {reviewserve.DETACH_SECONDS} s")
+        time.sleep(0.02)
+    return None
+
+
+def _stop(child, record_file):
+    """End the process `child`, which this client started, and remove its
+    record."""
+    if child.poll() is None:
+        child.kill()
+    child.wait()
+    with contextlib.suppress(OSError):
+        record_file.unlink()
