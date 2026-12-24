@@ -2017,6 +2017,8 @@ const MACHINE_FILE = "machine.js";
 const MACHINE_TABLE = /\/\/ MACHINE begin\s*const MACHINE = ([\s\S]*?);\s*\/\/ MACHINE end/;
 const PAGE_BACKGROUND = "#12161c";
 const PAGE_SANDBOX = "allow-scripts";
+// How long a page is waited for to tell the field that has the cursor.
+const FIELD_WAIT_MS = 500;
 const NOTES_LOCK_WAIT_MS = 30000;
 const NOTES_LOCK_STALE_MS = 30000;
 const NOTES_LOCK_POLL_MS = 20;
@@ -2438,21 +2440,46 @@ function scriptSafe(source) {
 // Runs in the frame as its own source text (`toString()`), so it reads nothing from this file's scope.
 function bootInFrame() {
   if (!window.CompassNotes || typeof window.CompassNotes.boot !== "function") return;
-  CompassNotes.boot({
+  let endTyping = null;
+  let leaving = null;
+  const tell = function (message) {
+    try {
+      parent.postMessage(message, "*");
+    } catch (e) {
+      /* a frame with no parent has no host to tell */
+    }
+  };
+  // Once the page has told its field it is about to go: it takes no input for a moment, which would go with it.
+  const tellField = function () {
+    clearTimeout(leaving);
+    leaving = setTimeout(function () { leaving = null; }, 1000);
+    tell({ type: "field", field: layer && layer.heldField ? layer.heldField() : null });
+  };
+  const layer = CompassNotes.boot({
     ackFinished: true,
     post: function (message) {
-      try {
-        parent.postMessage(message, "*");
-      } catch (e) {
-        /* a frame with no parent has no host to tell */
-      }
+      tell(message);
+      if (message && message.type === "send" && endTyping) endTyping();
     },
     listen: function (handler) {
       window.addEventListener("message", function (event) {
-        if (event.source === parent && event.data && typeof event.data === "object") handler(event.data);
+        if (event.source !== parent || !event.data || typeof event.data !== "object") return;
+        if (event.data.type === "field-ask") tellField();
+        else handler(event.data);
       });
     },
   });
+  if (!window.CompassNotes.watchTyping) return;
+  endTyping = CompassNotes.watchTyping(document, function (on) {
+    tell({ type: "typing", on: on });
+  });
+  for (const type of ["keydown", "beforeinput", "paste", "drop", "pointerdown", "mousedown", "click"]) {
+    window.addEventListener(type, function (event) {
+      if (leaving === null) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }, true);
+  }
 }
 
 // `text` with every comment and every script, style, textarea and title element
@@ -2626,6 +2653,10 @@ class CompassReview extends Plugin {
     this.registerEvent(this.app.vault.on("modify", (file) => this.onModify(file)));
     this.registerEvent(this.app.workspace.on("editor-change", (editor, info) => this.onEditorChange(info)));
     this.registerDomEvent(window, "message", (event) => this.onPageMessage(event));
+    // A page is not told that its field was left for another part of the window.
+    this.registerDomEvent(window, "focusin", (event) => {
+      for (const rec of this.pages) if (rec.typing && event.target !== rec.frame) this.setTyping(rec, false);
+    });
     this.registerInterval(
       window.setInterval(() => this.recheck().catch((e) => console.error("[compass-review] recheck failed", e)), RECHECK_MS)
     );
@@ -3516,6 +3547,10 @@ class CompassReview extends Plugin {
       lastTour: tourKey(null),
       tourAt: null,
       questionGo: null,
+      typing: false,
+      stale: false,
+      toldField: null,
+      field: null,
       pushTurn: 0,
       deliveredTurn: 0,
       load: newLoad(),
@@ -3763,6 +3798,8 @@ class CompassReview extends Plugin {
       return;
     }
     rec.loaded = true;
+    rec.typing = false;
+    rec.stale = false;
     if (!rec.again) {
       this.deliverWaiting(rec);
       return;
@@ -3777,6 +3814,11 @@ class CompassReview extends Plugin {
 
   // Sends a page that became ready what was held for it.
   deliverWaiting(rec) {
+    if (rec.field) {
+      rec.frame.focus();
+      this.post(rec, { type: "field-go", field: rec.field, focus: true });
+      rec.field = null;
+    }
     if (rec.tourAt !== null) {
       this.post(rec, { type: "tour-at", order: rec.tourAt });
       rec.tourAt = null;
@@ -3811,10 +3853,44 @@ class CompassReview extends Plugin {
   }
 
   // Loads the frame of `rec` again when the page's file no longer holds the
-  // text the frame was built from.
+  // text the frame was built from. A page on which the person types stays until
+  // that stops. The new page is built once what the old one wrote is stored, and
+  // is given the field that had the cursor.
   async rereadPage(rec) {
-    const text = await this.app.vault.adapter.read(rec.file);
-    if (rec.frame && text !== rec.pageText) await this.reloadPage(rec);
+    const isOld = async () => (await this.app.vault.adapter.read(rec.file)) !== rec.pageText;
+    if (!(await isOld()) || !rec.frame) return;
+    const field = rec.typing || !rec.loaded ? null : await this.askField(rec);
+    if (rec.entry) await this.noteQueues.get(rec.entry.path);
+    if (!rec.frame || !(await isOld())) return;
+    if (rec.typing) {
+      rec.stale = true;
+      this.post(rec, { type: "page", state: "stale" });
+      return;
+    }
+    if (rec.loaded) rec.field = field;
+    await this.reloadPage(rec);
+  }
+
+  // The field of the page that has the cursor, as the page tells it, or null: a
+  // page without the focus has none, and one that does not answer is not waited for.
+  askField(rec) {
+    if (rec.frame.ownerDocument ? rec.frame.ownerDocument.activeElement !== rec.frame : document.activeElement !== rec.frame) return null;
+    return new Promise((resolve) => {
+      const told = (field) => {
+        clearTimeout(timer);
+        resolve(isPlain(field) ? field : null);
+      };
+      const timer = setTimeout(told, FIELD_WAIT_MS);
+      rec.toldField = told;
+      this.post(rec, { type: "field-ask" });
+    });
+  }
+
+  setTyping(rec, on) {
+    rec.typing = on;
+    if (on || !rec.stale) return;
+    rec.stale = false;
+    this.rereadPage(rec).catch((e) => console.warn("[compass-review] the page could not be read again", e));
   }
 
   // Moves the tour to step `order` on the review's document at `position`: the walk shows that
@@ -3931,6 +4007,14 @@ class CompassReview extends Plugin {
       const rec = [...this.pages].find((r) => r.frame && r.frame.contentWindow === source);
       if (!rec || !rec.entry) return;
       const { load } = rec;
+      if (data.type === "typing") {
+        this.setTyping(rec, data.on === true);
+        return;
+      }
+      if (data.type === "field") {
+        if (rec.toldField) rec.toldField(data.field);
+        return;
+      }
       if (data.type === "finished-seen") {
         if (rec.entry.holdUntil !== undefined) {
           rec.finishedSeen = true;

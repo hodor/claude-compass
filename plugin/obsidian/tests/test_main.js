@@ -11677,6 +11677,135 @@ test("page: a page rewritten again while it loads is read after that load, once"
   assert.equal(docs.length, 2, "the load of the newest text is the last");
 });
 
+describe("page: a file that changes while a person types on its page", () => {
+  const FIELD = { note: { id: "n1", anchor: {}, words: [] }, text: "half typed", start: 2, end: 4 };
+  // The page with the focus of the window, its text rewritten by `rewrite(mark)`; `docs` holds each
+  // text its frame was given since it opened.
+  async function open(focused = true) {
+    const ctx = await pgOpen(pgSeed(pgBody([pgNote("n1")])));
+    const docs = [];
+    const setAttribute = ctx.frame.setAttribute.bind(ctx.frame);
+    ctx.frame.setAttribute = (k, v) => { if (k === "srcdoc") docs.push(v); setAttribute(k, v); };
+    document.activeElement = focused ? ctx.frame : null;
+    const rewrite = async (mark) => {
+      ctx.app.store.set(PG_PAGE, PG_DECK.replace("</body>", `<p>${mark}</p></body>`));
+      ctx.app.store.set(`${PG_DIR}/1.request.json`, req("1", PG_REC, { files: [{ file: PG_REC, why: "" }, { file: PG_PAGE, why: mark }] }));
+      await ctx.plugin.handler({ request: `${PG_DIR}/1.request.json` });
+      await pgQuiet();
+    };
+    const asked = () => pgPosted(ctx.frame, "field-ask").length;
+    return { ...ctx, docs, rewrite, asked };
+  }
+
+  // Adversarial where: the frame is loaded again between two letters, or the new text never comes.
+  test("the page stays until the typing stops, says that it is old, and then loads the newest text once", async () => {
+    const r = await open(false);
+    await pgFromFrame(r.frame, { type: "typing", on: true });
+    await r.rewrite("SECOND-TEXT");
+    await r.rewrite("THIRD-TEXT");
+    assert.equal(r.docs.length, 0, "the page is not loaded again");
+    assert.ok(pgPosted(r.frame, "page").some((p) => p.message.state === "stale"));
+    await pgFromFrame(r.frame, { type: "typing", on: false });
+    assert.equal(r.docs.length, 1);
+    assert.ok(r.docs[0].includes("THIRD-TEXT"));
+    await pgLoad(r.frame);
+    await r.rewrite("FOURTH-TEXT");
+    assert.equal(r.docs.length, 2, "nobody types on the new page");
+  });
+
+  // Adversarial where: the field keeps the focus inside its frame, so the page never says it was left.
+  test("the page loads at once when another part of the window takes the focus", async () => {
+    const r = await open();
+    await pgFromFrame(r.frame, { type: "typing", on: true });
+    await r.rewrite("SECOND-TEXT");
+    assert.equal(r.docs.length, 0);
+    document.activeElement = null;
+    for (const fn of pageState.listeners.focusin || []) fn({ target: panelEl(r.app) });
+    await pgQuiet();
+    assert.equal(r.docs.length, 1);
+  });
+
+  // Adversarial where: the new page has the words and no cursor, or takes the focus from a field of the window.
+  test("the new page is given the field, the focus and the cursor the old one had", async () => {
+    const r = await open();
+    await r.rewrite("SECOND-TEXT");
+    assert.deepEqual([r.asked(), r.docs.length], [1, 0], "the old page is asked before it goes");
+    await pgFromFrame(r.frame, { type: "field", field: FIELD });
+    assert.equal(r.docs.length, 1);
+    document.activeElement = null;
+    await pgLoad(r.frame);
+    assert.deepEqual(pgPosted(r.frame, "field-go").map((p) => p.message), [{ type: "field-go", field: FIELD, focus: true }]);
+    assert.equal(document.activeElement, r.frame, "a sandboxed frame takes the focus only from its parent");
+    document.activeElement = null;
+    await r.rewrite("THIRD-TEXT");
+    await pgLoad(r.frame);
+    assert.equal(r.asked(), 1, "a page without the focus has no cursor to keep");
+    assert.equal(pgPosted(r.frame, "field-go").length, 1);
+    assert.equal(document.activeElement, null);
+  });
+
+  // Adversarial where: a page of an older version never answers, so its new text never comes.
+  test("a page that does not say its field loads all the same, and one on which typing begins stays", async () => {
+    const r = await open();
+    await r.rewrite("SECOND-TEXT");
+    await pgUntil(() => r.docs.length === 1, "the load");
+    await pgLoad(r.frame);
+    await r.rewrite("THIRD-TEXT");
+    await pgDeliver(r.frame, { type: "typing", on: true });
+    await pgFromFrame(r.frame, { type: "field", field: FIELD });
+    assert.equal(r.docs.length, 1);
+  });
+
+  // Adversarial where: the last letters are on their way to the notes file when the new page is built from it.
+  test("the new page is built after the words of the old one are stored", async () => {
+    const r = await open(false);
+    await pgFromFrame(r.frame, { type: "typing", on: true });
+    await r.rewrite("SECOND-TEXT");
+    const write = r.app.vault.adapter.write;
+    r.app.vault.adapter.write = async (...args) => { await pgSleep(20); return write.apply(r.app.vault.adapter, args); };
+    await pgDeliver(r.frame, { type: "draft", note: "n1", text: "LAST-LETTERS" });
+    await pgDeliver(r.frame, { type: "typing", on: false });
+    await pgUntil(() => r.docs.length === 1, "the load");
+    assert.ok(r.docs[0].includes("LAST-LETTERS"));
+  });
+
+  // Adversarial where: the script in the frame never watches the typing, or lets a key in that would go with the page.
+  test("the script of the frame tells the typing and the field, and takes no key once it told the field", async () => {
+    const { frame } = await pgOpen(pgSeed(pgBody([pgNote("n1")])));
+    const posted = [];
+    const listeners = {};
+    let tell = null;
+    let ended = 0;
+    const parent = { postMessage: (m) => posted.push(m) };
+    const hosts = [];
+    const api = {
+      boot: (host) => { hosts.push(host); host.listen(() => {}); return { heldField: () => FIELD }; },
+      watchTyping: (doc, told) => { tell = told; return () => { ended += 1; }; },
+    };
+    const win = { CompassNotes: api, addEventListener: (type, fn) => { (listeners[type] = listeners[type] || []).push(fn); } };
+    const scripts = [...pgDoc(frame).matchAll(/<script>([\s\S]*?)<\/script>/g)];
+    new Function("window", "document", "parent", "CompassNotes", scripts.at(-1)[1])(win, {}, parent, api);
+    const key = () => {
+      let taken = true;
+      for (const fn of listeners.keydown || []) fn({ type: "keydown", preventDefault() { taken = false; }, stopImmediatePropagation() {} });
+      return taken;
+    };
+    tell(true);
+    assert.deepEqual(posted.splice(0), [{ type: "typing", on: true }]);
+    hosts[0].post({ type: "draft", note: "n1", text: "t" });
+    assert.equal(ended, 0);
+    hosts[0].post({ type: "send", n: 1, notes: [] });
+    assert.equal(ended, 1, "Send ends the typing");
+    posted.length = 0;
+    assert.equal(key(), true);
+    for (const fn of listeners.message) fn({ source: parent, data: { type: "field-ask" } });
+    assert.deepEqual(posted, [{ type: "field", field: FIELD }]);
+    assert.equal(key(), false);
+    await pgSleep(1100);
+    assert.equal(key(), true, "a page that stays takes keys again");
+  });
+});
+
 describe("the status of a review no one reports on", () => {
   const OWNER = "s-1";
   const turnFile = "tmp/turns/s-1.json";
