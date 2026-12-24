@@ -344,26 +344,32 @@ def start(vault, on_silent=None):
         try:
             info = _attach(vault, on_silent)
         except (_NoService, OSError, RuntimeError) as why:
-            log(f"{vault}: {why}; starting the project's Python service")
-            info = reviewserve.start_detached(vault, reviewserve.default_port())
+            # An older release's service is seen here by its fixed proof, and then keeps the project.
+            info = _find_own_service(vault, on_silent, takes_fixed=True)
             if info is None:
-                log(f"{vault}: the project's Python service did not start")
+                log(f"{vault}: {why}; starting the project's Python service")
+                info = reviewserve.start_detached(vault, reviewserve.default_port())
+                if info is None:
+                    log(f"{vault}: the project's Python service did not start")
+            else:
+                log(f"{vault}: {why}; the send stays with the project's own service on port {info['port']}")
     if info is not None:
         _list_project(vault)
     return info
 
 
-def _find_own_service(vault, on_silent):
+def _find_own_service(vault, on_silent, takes_fixed=False):
     """The `serve.json` of the project when it names a live service of its own,
     other than the machine's: one that proves the project's secret, or one that
-    runs and does not answer; else None."""
+    runs and does not answer; else None. `takes_fixed` is as `ping_service`
+    takes it."""
     import reviewserve
 
-    info = reviewserve.read_info(vault)
+    info = reviewserve.read_info(vault, waits=True)
     record = _read_record()
     if info is None or (record is not None and record["pid"] == info["pid"]):
         return None
-    state = reviewserve.wait_for_service(info, SILENT_SECONDS, may_be_service)[0]
+    state = reviewserve.wait_for_service(info, SILENT_SECONDS, may_be_service, takes_fixed=takes_fixed)[0]
     if state == reviewserve.SILENT:
         log(f"{vault}: the project's service, process {info['pid']}, does not answer on port {info['port']}; "
             "the send stays with it")
@@ -851,8 +857,8 @@ def _attach_once(vault, on_silent):
         answer = reviewserve.post_call(service, "attach", {"vault": os.path.abspath(vault)}, challenge,
                                        ATTACH_SECONDS)
         if answer is not None and answer[0] == 409:
-            # Another service has the project: the send stays with that one.
-            own = _find_own_service(vault, on_silent)
+            # Another service has the project, perhaps an older release's: the send stays with that one.
+            own = _find_own_service(vault, on_silent, takes_fixed=True)
             if own is not None:
                 return own
         if answer is None or answer[0] != 200:
