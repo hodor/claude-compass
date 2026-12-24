@@ -1199,7 +1199,6 @@ def test_stop_ends_the_streams_of_its_project_alone(world):
         assert renames_within(stopped.folder), "the stopped project's folder is still held"
 
 
-@mark_served_by("TASK-803", "what the event stream carries")
 def test_a_stop_leaves_another_projects_stream_telling_its_page(world):
     """Adversarial where: `/stop` drops the watch or the stream table of the whole
     process, so another project's page stays open and hears nothing."""
@@ -1329,7 +1328,6 @@ def test_a_page_that_returns_keeps_the_watch_and_one_that_comes_later_restarts_i
     assert not try_rename(project.folder), "the watch did not start again"
 
 
-@mark_served_by("TASK-803", "what the event stream carries")
 @WINDOWS_ONLY
 def test_a_watch_started_again_tells_its_page_what_changed(world):
     """Adversarial where: the watch is started again and its changes are not

@@ -1,12 +1,30 @@
 //! The routes that hold a page's connection open: the event stream of a page and
-//! the live request of its bar.
+//! the live request of its bar. A page is told what its own state lacks: the
+//! service keeps what the page has heard and looks at the files again, so a page
+//! that is slow to read hears the newest state and not each one before it.
 
+use std::cell::{OnceCell, RefCell};
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
+use std::{fs, mem};
 
-use crate::http::write_stream_head;
+use sha2::{Digest, Sha256};
+
+use crate::http::{Head, write_head, write_stream_head};
+use crate::project::{Memory, next_serial};
+use crate::pyvalue::{Form, Value, dumps, loads, to_os, write_string};
 use crate::routes::{Access, Body, Call, Check, Ground, Hold, Lane, News, Route, Served, Shape};
 use crate::server::{Answer, decode_query};
-use crate::waiting::NoPage;
+use crate::session::{
+    Known, Mark, Page, Proposal, frame_notes, hold_within, holds_more, mark, proposals_of, remember_notes, tour_key,
+    tour_plan,
+};
+use crate::status::{AnswerState, Shown};
+use crate::waiting::{Listing, Meta, NoPage, REQUEST, Reader, Standing, beside, read_object};
+use crate::{fault, proof};
 
 pub const ROUTES: &[Route] = &[
     Route {
@@ -27,6 +45,20 @@ pub const ROUTES: &[Route] = &[
     },
 ];
 
+/// The first and the longest pause before what another program or a save held is
+/// looked at again.
+const HELD_PAUSE: Duration = Duration::from_millis(20);
+const HELD_PAUSE_LIMIT: Duration = Duration::from_secs(1);
+/// The shortest pause before a status is judged again that time alone changes.
+const JUDGE_PAUSE: f64 = 1.0;
+/// How long after the end of a review by age its pages look.
+const AFTER_END: f64 = 0.01;
+/// The most bytes of replies that may pass a page by while it takes none. Its
+/// stream then ends, and the browser opens another.
+const BACKLOG: u64 = 16 * 1024 * 1024;
+/// How long one look at the review folder serves the checks that follow it.
+const LOOK_LASTS: Duration = Duration::from_millis(100);
+
 /// The folder of the document of the page that `call` addresses, a page of a
 /// review that is not over; None when it is not watched.
 pub fn find_page_folder(call: &mut Call<'_>) -> Result<Option<PathBuf>, Answer> {
@@ -39,40 +71,771 @@ pub fn find_page_folder(call: &mut Call<'_>) -> Result<Option<PathBuf>, Answer> 
     })
 }
 
-/// `GET /r/<id>/<i>/<token>/events`: the event stream of a page of a review that
-/// is not over, opened by the event `hello`.
+/// The first value of the field `name` of `query` that is not empty.
+fn read_field(query: &str, name: &str) -> Option<String> {
+    let fields = query.split('&').filter_map(|field| field.split_once('='));
+    let mut named = fields.filter(|(held, value)| !value.is_empty() && decode_query(held) == name.as_bytes());
+    named.next().map(|(_, value)| String::from_utf8_lossy(&decode_query(value)).into_owned())
+}
+
+/// `GET /r/<id>/<i>/<token>/events[?page=<hash>]`: the event stream of a page of
+/// a review that is not over, opened by the event `hello`. `page` is the SHA-256
+/// of the page file as the page was served.
 fn open_stream(call: &mut Call<'_>) -> Result<Served, Answer> {
     let folder = find_page_folder(call)?;
+    let (ground, address) = (&mut call.ground, &call.address);
+    let position = address.position.parse().map_err(|_| Answer::refusal(400))?;
+    let served = read_field(&call.request.query, "page").and_then(|hash| read_hash(&hash));
+    let document = served.and_then(|served| {
+        let files = &mut ground.memory.files;
+        let listing = files.list_folder();
+        let mut reader = files.read(&listing);
+        let (_, request) = reader.find(&address.id)?;
+        Some(Document { path: reader.locate(&request, position)?, served, seen: None, differs: false })
+    });
+    let stream = Stream {
+        review: address.id.clone(),
+        position,
+        document,
+        session: ground.project.sessions.get(&address.id, position),
+        told: None,
+        pause: Pause::default(),
+        passed: ground.memory.viewers.kept.count_replies(&address.id, position),
+    };
     let mut opening = Vec::new();
     write_stream_head(&mut opening, "");
     opening.extend_from_slice(b"event: hello\ndata: {}\n\n");
-    Ok(Served::Hold(Hold { folder, opening, check: Box::new(Quiet) }))
+    Ok(Served::Hold(Hold { folder, opening, check: Box::new(stream) }))
 }
 
-/// `GET /r/<id>/<token>/live?page=<page id>`: the request that a bar of any
-/// review keeps open.
+/// `GET /r/<id>/<token>/live?page=<page id>[&seen=<version>&at=<mark>]`: the
+/// request that a bar of any review keeps open until there is news for it. `seen`
+/// is the version of the waiting list and `at` the mark that it was drawn with.
 fn open_live(call: &mut Call<'_>) -> Result<Served, Answer> {
-    if !has_page_id(&call.request.query) {
-        return Err(Answer::refusal(400));
-    }
-    Ok(Served::Hold(Hold { folder: None, opening: Vec::new(), check: Box::new(Quiet) }))
+    let query = &call.request.query;
+    let is_page = |id: &String| (8..=40).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_alphanumeric());
+    let page = read_field(query, "page").filter(is_page).ok_or_else(|| Answer::refusal(400))?;
+    let is_version = |text: &String| text.len() <= 15 && text.bytes().all(|byte| byte.is_ascii_digit());
+    let bar = Bar {
+        review: call.address.id.clone(),
+        page,
+        serial: next_serial(),
+        seen: read_field(query, "seen").filter(is_version).and_then(|seen| seen.parse().ok()),
+        mark: read_field(query, "at"),
+        pause: Pause::default(),
+    };
+    Ok(Served::Hold(Hold { folder: None, opening: Vec::new(), check: Box::new(bar) }))
 }
 
-/// A held connection that has nothing to tell.
-struct Quiet;
+/// The SHA-256 that `text` writes as 64 hex digits in lower case.
+fn read_hash(text: &str) -> Option<Hash> {
+    let is_written = |byte: u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+    if text.len() != 64 || !text.bytes().all(is_written) {
+        return None;
+    }
+    let mut hash = Hash::default();
+    for (at, byte) in hash.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[2 * at..2 * at + 2], 16).ok()?;
+    }
+    Some(hash)
+}
 
-impl Check for Quiet {
-    fn check(&mut self, _: &mut Ground<'_>) -> News {
-        News::default()
+type Hash = [u8; 32];
+
+/// The replies that went to the pages of one document: the notes last told, and
+/// the bytes of every telling.
+type Replies = (Weak<Value>, u64);
+
+/// What the checks of a project keep between its jobs.
+#[derive(Default)]
+pub struct Kept {
+    /// The hash of each page file, at the time and size it had.
+    hashes: HashMap<PathBuf, (Meta, Hash)>,
+    /// By review and position.
+    replies: HashMap<(String, usize), Replies>,
+    /// When age next ends a review, in seconds since the epoch.
+    next_end: f64,
+}
+
+impl Kept {
+    /// How many bytes of replies the pages of a document were told.
+    fn count_replies(&self, review: &str, position: usize) -> u64 {
+        self.replies.get(&(review.to_string(), position)).map_or(0, |(_, bytes)| *bytes)
+    }
+
+    /// Counts the `bytes` that tell the notes `body`, once for all pages.
+    fn add_replies(&mut self, review: &str, position: usize, body: &Arc<Value>, bytes: usize) {
+        let (last, count) = self.replies.entry((review.to_string(), position)).or_default();
+        if last.as_ptr() != Arc::as_ptr(body) {
+            *last = Arc::downgrade(body);
+            *count += bytes as u64;
+        }
     }
 }
 
-/// Whether `query` names the page by 8 to 40 letters and digits.
-fn has_page_id(query: &str) -> bool {
-    let id = query
-        .split('&')
-        .filter_map(|field| field.split_once('='))
-        .find(|(name, value)| !value.is_empty() && decode_query(name) == b"page")
-        .map(|(_, value)| decode_query(value));
-    id.is_some_and(|id| (8..=40).contains(&id.len()) && id.iter().all(u8::is_ascii_alphanumeric))
+thread_local! {
+    /// The last look of this thread. The worker runs each job on a thread of its
+    /// own, whose end lets the look go.
+    static LOOK: RefCell<Option<Rc<Look>>> = const { RefCell::new(None) };
+}
+
+/// One look at the review folder, for the checks of one job. What the files say
+/// of a review is found out once, when the first check asks for it.
+struct Look {
+    at: Instant,
+    listing: Listing,
+    reviews: RefCell<HashMap<String, Rc<Review>>>,
+    /// The `replies` message of each notes file, for the pages that know every
+    /// note by its id in the file.
+    replies: RefCell<HashMap<String, Rc<str>>>,
+}
+
+impl Look {
+    /// The look that serves a check now. Takes the changes of the folder in, and
+    /// brings the waiting list up to date with them.
+    fn take(memory: &mut Memory) -> Rc<Self> {
+        let Memory { files, list, viewers, changed } = memory;
+        let mut names = mem::take(changed);
+        let now = files.now();
+        if names.is_empty() && viewers.kept.next_end <= now {
+            names.push(String::new());
+        }
+        let held = LOOK.take().filter(|look| names.is_empty() && look.at.elapsed() < LOOK_LASTS);
+        if !names.is_empty() {
+            list.take_changes(files, names.iter().map(String::as_str));
+            let ends = files.list_open().0.into_iter().filter_map(|(_, ends)| ends);
+            viewers.kept.next_end = ends.filter(|&end| end > now).fold(f64::INFINITY, f64::min);
+        }
+        let look = held.unwrap_or_else(|| {
+            let (at, listing) = (Instant::now(), files.list_folder());
+            Rc::new(Self { at, listing, reviews: RefCell::default(), replies: RefCell::default() })
+        });
+        LOOK.set(Some(Rc::clone(&look)));
+        look
+    }
+
+    fn review(&self, id: &str) -> Rc<Review> {
+        let mut reviews = self.reviews.borrow_mut();
+        if let Some(review) = reviews.get(id) {
+            return Rc::clone(review);
+        }
+        let review = Rc::new(Review { name: format!("{id}{REQUEST}"), ..Review::default() });
+        reviews.insert(id.to_string(), Rc::clone(&review));
+        review
+    }
+
+    /// The `replies` message of `notes`, those of the file `file`.
+    fn tell_replies(&self, file: &str, notes: Option<&Value>) -> Rc<str> {
+        let mut replies = self.replies.borrow_mut();
+        Rc::clone(replies.entry(file.to_string()).or_insert_with(|| write_replies(notes).into()))
+    }
+}
+
+/// What a review's files say at one look.
+#[derive(Default)]
+struct Review {
+    /// The name of its request file.
+    name: String,
+    is_held: OnceCell<bool>,
+    works: OnceCell<bool>,
+    answer: OnceCell<Option<(AnswerState, usize)>>,
+    status: OnceCell<(Option<Shown>, Option<f64>)>,
+    mark: OnceCell<String>,
+}
+
+impl Review {
+    /// Whether another program keeps a notes file of the review from being read,
+    /// so that its status cannot be judged.
+    fn is_held(&self, reader: &mut Reader<'_>) -> bool {
+        *self.is_held.get_or_init(|| {
+            let (listing, folder) = (reader.listing, reader.review);
+            let prefix = beside(&self.name, ".notes.");
+            let mut notes = listing.starting(&prefix).filter(|file| file.ends_with(".json"));
+            notes.any(|file| reader.object(file).is_none() && read_object(&folder.join(to_os(file))).is_err())
+        })
+    }
+
+    fn compass_works(&self, reader: &mut Reader<'_>) -> bool {
+        *self.works.get_or_init(|| reader.compass_works(&self.name))
+    }
+
+    /// The state and the number of the human's answers; None when the request
+    /// cannot be read.
+    fn answer(&self, reader: &mut Reader<'_>) -> Option<(AnswerState, usize)> {
+        *self.answer.get_or_init(|| {
+            let request = reader.request(&self.name)?;
+            Some((reader.read_answer_state(&self.name), reader.read_answers(&self.name, &request).files.len()))
+        })
+    }
+
+    /// The status that the files say in place of the one Compass wrote.
+    fn judged(&self, reader: &mut Reader<'_>) -> Option<&Value> {
+        self.status(reader).0.as_ref().filter(|shown| matches!(shown, Shown::Judged(_))).map(Shown::value)
+    }
+
+    fn status(&self, reader: &mut Reader<'_>) -> &(Option<Shown>, Option<f64>) {
+        self.status.get_or_init(|| reader.judge_status(&self.name))
+    }
+
+    fn mark(&self, reader: &mut Reader<'_>) -> &str {
+        self.mark.get_or_init(|| reader.mark_bar(&self.name))
+    }
+
+    /// The seconds until time alone may change the status.
+    fn judge_again(&self, reader: &mut Reader<'_>) -> Option<f64> {
+        self.status(reader).1.map(|again| again.max(JUDGE_PAUSE))
+    }
+}
+
+/// The time until the soonest of `seconds`.
+fn find_soonest(seconds: impl IntoIterator<Item = Option<f64>>) -> Option<Duration> {
+    let soonest = seconds.into_iter().flatten().fold(f64::INFINITY, f64::min);
+    Duration::try_from_secs_f64(soonest).ok()
+}
+
+/// The seconds from `now` until the pages look at a review that ends by age at
+/// `end`.
+fn wait_for_end(end: f64, now: f64) -> f64 {
+    if end > now { end - now + AFTER_END } else { JUDGE_PAUSE }
+}
+
+/// The pause before what was held is looked at again, zero when nothing was.
+#[derive(Default)]
+struct Pause(Duration);
+
+impl Pause {
+    /// The next pause: twice the last one while something `is_held`.
+    fn next(&mut self, is_held: bool) -> Option<Duration> {
+        self.0 = if is_held { (self.0 * 2).clamp(HELD_PAUSE, HELD_PAUSE_LIMIT) } else { Duration::ZERO };
+        is_held.then_some(self.0)
+    }
+}
+
+/// The page file of an open page, whose bytes had the hash `served` when the
+/// page was served.
+struct Document {
+    path: PathBuf,
+    served: Hash,
+    /// The time and size at which the file was last compared.
+    seen: Option<Meta>,
+    differs: bool,
+}
+
+impl Document {
+    /// Whether the file differs from the page that was served. One that cannot
+    /// be read keeps the last answer.
+    fn has_changed(&mut self, hashes: &mut HashMap<PathBuf, (Meta, Hash)>) -> bool {
+        if let Some(meta) = Meta::look(&self.path)
+            && self.seen != Some(meta)
+        {
+            let held = hashes.get(&self.path).filter(|(held, _)| *held == meta).map(|(_, hash)| *hash);
+            let hash = held.or_else(|| {
+                fault::tick();
+                let hash = Sha256::digest(fs::read(&self.path).ok()?).into();
+                hashes.insert(self.path.clone(), (meta, hash));
+                Some(hash)
+            });
+            if let Some(hash) = hash {
+                (self.seen, self.differs) = (Some(meta), hash != self.served);
+            }
+        }
+        self.differs
+    }
+}
+
+/// The event stream of one open page.
+struct Stream {
+    review: String,
+    position: usize,
+    /// None for a page that did not say what it was served.
+    document: Option<Document>,
+    session: Arc<Mutex<Page>>,
+    /// None until the session is first read.
+    told: Option<Told>,
+    pause: Pause,
+    /// How many bytes of replies had gone to the pages of its document at its
+    /// last check.
+    passed: u64,
+}
+
+/// What a page has heard.
+struct Told {
+    /// The status, by its mark, and the tour and the proposed moves of the notes.
+    status: Mark,
+    tour: Mark,
+    proposals: BTreeSet<Proposal>,
+    /// The notes sent, beside those the session knows.
+    sent: Known,
+    /// The notes file as it was last read.
+    notes: Option<Arc<Value>>,
+    answer: Option<(AnswerState, usize)>,
+}
+
+impl Told {
+    /// What the page of the session `page` holds from the start.
+    fn new(page: &Page) -> Self {
+        let proposals = page.proposals.clone();
+        Self { status: page.status, tour: page.tour, proposals, sent: Known::new(), notes: None, answer: None }
+    }
+
+    /// Tells the state of the human's `answer` when it differs.
+    fn tell_answer(&mut self, out: &mut Vec<u8>, answer: Option<(AnswerState, usize)>) {
+        if let Some((state, count)) = answer.filter(|_| answer != self.answer) {
+            self.answer = answer;
+            let state = state.as_str();
+            say(out, &format!("{{\"type\": \"answer-state\", \"state\": \"{state}\", \"answers\": {count}}}"));
+        }
+    }
+
+    /// Tells the `status`, None for none, when it differs.
+    fn tell_status(&mut self, out: &mut Vec<u8>, status: Option<&Value>) {
+        let told = mark(&write(status, Form::Sorted));
+        if told != self.status {
+            self.status = told;
+            say(out, &format!("{{\"type\": \"status\", \"status\": {}}}", write(status, Form::Line)));
+        }
+    }
+
+    /// Tells the tour of the notes `body`, when it has one that differs.
+    fn tell_tour(&mut self, out: &mut Vec<u8>, body: &Value) {
+        let steps = body.get("tour").filter(|tour| tour.as_list().is_some_and(|steps| !steps.is_empty()));
+        let key = tour_key(Some(body));
+        if steps.is_some() && key != self.tour {
+            self.tour = key;
+            let (steps, plan) = (write(steps, Form::Line), tour_plan(body));
+            say(out, &format!("{{\"type\": \"tour\", \"steps\": {steps}, \"plan\": {plan:?}}}"));
+        }
+    }
+
+    /// Tells each move that `notes` propose and did not before, by the id that
+    /// the page has for the note.
+    fn tell_moves(&mut self, out: &mut Vec<u8>, notes: &[Value], ids: &HashMap<String, String>) {
+        let current = proposals_of(notes);
+        for proposal in current.difference(&self.proposals) {
+            let known = ids.iter().find(|(_, file)| **file == proposal.note).map(|(page, _)| page);
+            let (note, card) = (quote(known.unwrap_or(&proposal.note)), quote(&proposal.card));
+            say(out, &format!("{{\"type\": \"move-proposal\", \"note\": {note}, \"card_id\": {card}}}"));
+        }
+        self.proposals = current;
+    }
+}
+
+impl Check for Stream {
+    fn check(&mut self, ground: &mut Ground<'_>) -> News {
+        let look = Look::take(ground.memory);
+        let Memory { files, viewers, .. } = &mut *ground.memory;
+        let kept = &mut viewers.kept;
+        let mut reader = files.read(&look.listing);
+        let review = look.review(&self.review);
+        let mut out = Vec::new();
+        let end = |bytes| News { bytes, ends: true, again: None };
+        let ends = match reader.standing(&review.name, &self.review) {
+            Standing::Open(ends) => ends,
+            Standing::Aged(_) | Standing::Over => {
+                // A review that was withdrawn is not finished.
+                if look.listing.has(&review.name) {
+                    say(&mut out, r#"{"type": "finished"}"#);
+                }
+                return end(out);
+            }
+        };
+        let before = mem::replace(&mut self.passed, kept.count_replies(&self.review, self.position));
+        if self.passed.saturating_sub(before) > BACKLOG {
+            return end(out);
+        }
+        // A save that holds the session writes the notes, so the page looks again.
+        let page = hold_within(&self.session, Duration::ZERO);
+        if self.told.is_none() {
+            self.told = page.as_deref().map(Told::new);
+        }
+        let Some(told) = &mut self.told else {
+            return News { again: self.pause.next(true), ..News::default() };
+        };
+        if let Some(document) = &mut self.document
+            && document.has_changed(&mut kept.hashes)
+            && !review.compass_works(&mut reader)
+        {
+            told.tell_answer(&mut out, review.answer(&mut reader));
+            say(&mut out, r#"{"type": "page-changed"}"#);
+            return end(out);
+        }
+        let file = beside(&review.name, &format!(".notes.{}.json", self.position));
+        let mut is_held = review.is_held(&mut reader);
+        let mut moves = Vec::new();
+        let body = reader.object(&file).filter(|body| body.get("notes").is_some_and(|notes| notes.as_list().is_some()));
+        match (body.filter(|body| told.notes.as_ref().is_none_or(|held| !Arc::ptr_eq(held, body))), page) {
+            (Some(_), None) => is_held = true,
+            (Some(body), Some(page)) => {
+                let renamed = rename_notes(&page, &body);
+                let notes = renamed.as_ref().or(body.get("notes"));
+                let list = notes.and_then(Value::as_list).unwrap_or_default();
+                if holds_more(list, &[&page.known, &told.sent]) {
+                    let replies = match renamed {
+                        Some(_) => write_replies(notes).into(),
+                        None => look.tell_replies(&file, notes),
+                    };
+                    say(&mut out, &replies);
+                    remember_notes(&mut told.sent, list);
+                    kept.add_replies(&self.review, self.position, &body, replies.len());
+                    self.passed = kept.count_replies(&self.review, self.position);
+                }
+                told.tell_tour(&mut out, &body);
+                let list = body.get("notes").and_then(Value::as_list).unwrap_or_default();
+                told.tell_moves(&mut moves, list, &page.id_map);
+                told.notes = Some(body);
+            }
+            (None, _) => {}
+        }
+        told.tell_answer(&mut out, review.answer(&mut reader));
+        if !is_held {
+            let judged = review.judged(&mut reader);
+            // A notes file that is not whole says nothing of the status.
+            if judged.is_some() || told.notes.is_some() || !look.listing.has(&file) {
+                let notes = told.notes.clone();
+                let stored = notes.as_ref().and_then(|body| body.get("status"));
+                told.tell_status(&mut out, judged.or(stored.filter(|status| matches!(status, Value::Dict(_)))));
+            }
+        }
+        out.append(&mut moves);
+        let again = self.pause.next(is_held).or_else(|| {
+            let now = reader.now;
+            find_soonest([review.judge_again(&mut reader), ends.map(|end| wait_for_end(end, now))])
+        });
+        News { bytes: out, ends: false, again }
+    }
+}
+
+/// The notes of `body` as a page that knows some by another id has them, None
+/// for a page that knows each by its id in the file.
+fn rename_notes(page: &Page, body: &Value) -> Option<Value> {
+    if page.id_map.is_empty() {
+        return None;
+    }
+    let mut copy = loads(&write(body.get("notes"), Form::Line))?;
+    let notes = match &mut copy {
+        Value::List(notes) => mem::take(notes),
+        _ => return None,
+    };
+    Some(Value::List(frame_notes(&page.id_map, notes)))
+}
+
+fn write_replies(notes: Option<&Value>) -> String {
+    format!("{{\"type\": \"replies\", \"notes\": {}}}", write(notes, Form::Line))
+}
+
+/// `value` as JSON, `null` for none.
+fn write(value: Option<&Value>, form: Form) -> String {
+    value.and_then(|value| dumps(value, form)).unwrap_or_else(|| "null".to_string())
+}
+
+/// `text` as a JSON string.
+fn quote(text: &str) -> String {
+    let mut out = String::new();
+    write_string(&mut out, text);
+    out
+}
+
+/// Writes `message` as one event with no name.
+fn say(out: &mut Vec<u8>, message: &str) {
+    for part in ["data: ", message, "\n\n"] {
+        out.extend_from_slice(part.as_bytes());
+    }
+}
+
+/// The request that a review bar keeps open for news.
+struct Bar {
+    review: String,
+    /// The id that the page gives itself.
+    page: String,
+    serial: u64,
+    /// The version of the waiting list and the mark of its own review that it
+    /// shows, where it asks for a change of them.
+    seen: Option<u64>,
+    mark: Option<String>,
+    pause: Pause,
+}
+
+impl Bar {
+    /// The news of the bar, and when to look again with none.
+    fn find_news(&mut self, ground: &mut Ground<'_>) -> Result<String, Option<Duration>> {
+        let look = Look::take(ground.memory);
+        let Memory { files, list, viewers, .. } = &mut *ground.memory;
+        let now = Instant::now();
+        viewers.hold_page(&self.page, &self.review, self.serial, now);
+        if let Some(target) = viewers.beat(&self.page, &self.review, now) {
+            let token = proof::review_token(&ground.project.secret, &self.review);
+            return Ok(format!("{{\"move\": \"/r/{}/{token}?go={target}\"}}", self.review));
+        }
+        if let Some(news) = self.seen.and_then(|seen| list.format_news(seen, Some(&self.review))) {
+            return Ok(format!("{{\"move\": null, \"waiting\": {news}}}"));
+        }
+        let mut reader = files.read(&look.listing);
+        let now = reader.now;
+        let mut again = [self.seen.map(|_| wait_for_end(viewers.kept.next_end, now)), None, None];
+        if let Some(mark) = &self.mark {
+            let review = look.review(&self.review);
+            if let Some(pause) = self.pause.next(review.is_held(&mut reader)) {
+                return Err(Some(pause));
+            }
+            let present = review.mark(&mut reader);
+            if present != mark {
+                return Ok(format!("{{\"move\": null, \"changed\": \"{present}\"}}"));
+            }
+            again[1] = review.judge_again(&mut reader);
+            if let Standing::Open(Some(end)) = reader.standing(&review.name, &self.review) {
+                again[2] = Some(wait_for_end(end, now));
+            }
+        }
+        Err(find_soonest(again))
+    }
+}
+
+impl Check for Bar {
+    fn check(&mut self, ground: &mut Ground<'_>) -> News {
+        let found = self.find_news(ground);
+        let viewers = &mut ground.memory.viewers;
+        let news = match found {
+            Ok(news) => {
+                viewers.release_page(&self.page, self.serial, Instant::now());
+                News { bytes: write_answer(news), ends: true, again: None }
+            }
+            Err(again) => News { again, ..News::default() },
+        };
+        ground.wakes |= viewers.take_moved();
+        news
+    }
+
+    /// The page was left or its tab closed.
+    fn leave(&mut self, ground: &mut Ground<'_>) {
+        let viewers = &mut ground.memory.viewers;
+        viewers.drop_page(&self.page, self.serial, Instant::now());
+        ground.wakes |= viewers.take_moved();
+    }
+}
+
+/// The whole answer that holds the JSON `body`, after which the connection ends.
+fn write_answer(body: String) -> Vec<u8> {
+    let Answer { status, kind, cache, headers, body, .. } = Answer::json(body);
+    let mut out = Vec::new();
+    let head = Head { status, kind, cache, headers: &headers, length: body.len() as u64, keep_alive: false };
+    write_head(&mut out, &head);
+    out.extend_from_slice(&body);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assets::Assets;
+    use crate::http::Request;
+    use crate::project::{Shared, Table};
+    use crate::routes::Address;
+    use crate::session::Sessions;
+    use crate::waiting::tests::{ID, make_vault, write as write_file};
+
+    const NOTES: &str = r#"{"notes": [{"id": "n1", "messages": [{"author": "h", "at": "1", "text": "a"}],
+        "proposal": {"card_id": "c2", "at": "2"}}], "status": {"state": "done"}, "tour": [{"note": "n1"}]}"#;
+    const EVERY_TYPE: [&str; 5] = ["replies", "tour", "answer-state", "status", "move-proposal"];
+
+    /// The read lane of a project with one review of one page.
+    struct Desk {
+        project: Arc<Shared>,
+        memory: Memory,
+        wakes: bool,
+    }
+
+    impl Desk {
+        fn new(name: &str) -> Self {
+            let vault = make_vault(&format!("events-{name}"));
+            let request = format!(r#"{{"id": "{ID}", "surface": "web", "file": "specs/a.html", "revisable": true}}"#);
+            write_file(&vault, &format!("tmp/review/{ID}.request.json"), &request);
+            write_file(&vault, "specs/a.html", "<p>page</p>");
+            let project = Arc::new(Shared {
+                port: 1,
+                secret: "secret".to_string(),
+                home: vault.clone(),
+                assets: Arc::new(Assets::new(&vault)),
+                sessions: Sessions::default(),
+                table: Table::default(),
+                vault: vault.clone(),
+            });
+            Self { project, memory: Memory::new(&vault), wakes: false }
+        }
+
+        /// Writes the file `suffix` of the review, which the watch then names.
+        fn put(&mut self, suffix: &str, text: &str) {
+            write_file(&self.project.vault, &format!("tmp/review/{ID}{suffix}"), text);
+            self.memory.changed.push(format!("{ID}{suffix}"));
+        }
+
+        fn ground(&mut self) -> Ground<'_> {
+            Ground { project: &self.project, memory: &mut self.memory, wakes: false }
+        }
+
+        fn open(&mut self, run: crate::routes::Run, query: &str) -> Box<dyn Check> {
+            let address = Address { id: ID.to_string(), position: "0".to_string(), rest: String::new() };
+            let request = Request { query: query.to_string(), ..Request::default() };
+            match run(&mut Call { ground: self.ground(), request, address }) {
+                Ok(Served::Hold(hold)) => hold.check,
+                _ => panic!("the request is not held"),
+            }
+        }
+
+        /// The text that a check sends, whether the connection ends, and when it
+        /// looks again.
+        fn check(&mut self, held: &mut Box<dyn Check>) -> (String, bool, Option<Duration>) {
+            let mut ground = self.ground();
+            let news = held.check(&mut ground);
+            self.wakes = ground.wakes;
+            (String::from_utf8(news.bytes).unwrap(), news.ends, news.again)
+        }
+
+        /// The types of the messages that a check sends.
+        fn hear(&mut self, stream: &mut Box<dyn Check>) -> Vec<String> {
+            let text = self.check(stream).0;
+            let read = |line: &str| Some(loads(line.strip_prefix("data: ")?)?.get("type")?.as_str()?.to_string());
+            text.split("\n\n").filter_map(read).collect()
+        }
+
+        /// Serves the page with its notes file as it is.
+        fn serve_page(&self) {
+            let text = fs::read_to_string(self.project.vault.join(format!("tmp/review/{ID}.notes.0.json"))).unwrap();
+            self.project.sessions.replace(ID, 0, Page::new(Some(&text), loads(&text).as_ref()));
+        }
+    }
+
+    impl Drop for Desk {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(self.project.vault.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_page_hears_at_its_opening_only_what_it_was_not_served_with() {
+        let mut desk = Desk::new("served");
+        desk.put(".notes.0.json", NOTES);
+        let mut unknown = desk.open(open_stream, "");
+        assert_eq!(desk.hear(&mut unknown), EVERY_TYPE);
+        assert!(desk.hear(&mut unknown).is_empty());
+        desk.serve_page();
+        let mut served = desk.open(open_stream, "");
+        assert_eq!(desk.hear(&mut served), ["answer-state"]);
+        desk.put(".notes.0.json", &NOTES.replace("\"done\"", "\"working\"").replace("c2", "c3"));
+        assert_eq!(desk.hear(&mut served), ["status", "move-proposal"]);
+    }
+
+    #[test]
+    fn a_page_is_told_of_a_note_by_the_id_it_gave_it() {
+        let mut desk = Desk::new("renamed");
+        desk.put(".notes.0.json", NOTES);
+        let session = desk.project.sessions.get(ID, 0);
+        session.lock().unwrap().id_map.insert("mine".to_string(), "n1".to_string());
+        let mut stream = desk.open(open_stream, "");
+        let text = desk.check(&mut stream).0;
+        assert!(text.contains(r#""notes": [{"id": "mine""#), "{text}");
+        assert!(text.contains(r#"{"type": "move-proposal", "note": "mine", "card_id": "c2"}"#), "{text}");
+    }
+
+    #[test]
+    fn a_page_whose_save_is_at_work_looks_again_after_pauses_that_double_to_1_s() {
+        let mut desk = Desk::new("saving");
+        desk.put(".notes.0.json", NOTES);
+        let session = desk.project.sessions.get(ID, 0);
+        let mut stream = desk.open(open_stream, "");
+        let saving = session.lock().unwrap();
+        for pause in [20, 40, 80, 160, 320, 640, 1000, 1000] {
+            let looked = desk.check(&mut stream);
+            assert_eq!(looked, (String::new(), false, Some(Duration::from_millis(pause))));
+        }
+        drop(saving);
+        assert_eq!(desk.hear(&mut stream), EVERY_TYPE);
+        let saving = session.lock().unwrap();
+        assert_eq!(desk.check(&mut stream).2, None, "a page with nothing new waits for no save");
+        desk.put(".notes.0.json", &NOTES.replace("\"1\"", "\"3\""));
+        assert_eq!(desk.check(&mut stream).2, Some(HELD_PAUSE));
+        drop(saving);
+        assert_eq!(desk.hear(&mut stream), ["replies"]);
+    }
+
+    #[test]
+    fn a_stream_that_more_than_16_mb_of_replies_passed_by_ends() {
+        let mut desk = Desk::new("backlog");
+        desk.put(".notes.0.json", NOTES);
+        let (mut near, mut far) = (desk.open(open_stream, ""), desk.open(open_stream, ""));
+        let mut quick = desk.open(open_stream, "");
+        for stream in [&mut near, &mut far, &mut quick] {
+            desk.check(stream);
+        }
+        for (step, at) in ["4", "5", "6"].into_iter().enumerate() {
+            let text = NOTES
+                .replace("\"1\"", &format!("\"{at}\""))
+                .replace("\"a\"", &format!("\"{}\"", "x".repeat(6_000_000)));
+            desk.put(".notes.0.json", &text);
+            assert_eq!(desk.hear(&mut quick), ["replies"]);
+            assert!(!desk.check(&mut quick).1);
+            // The third one brings what passed `far` to 18 MB, and `near` to 12.
+            if step == 0 {
+                assert_eq!(desk.hear(&mut near), ["replies"]);
+            }
+        }
+        assert_eq!(desk.hear(&mut near), ["replies"]);
+        assert_eq!(desk.check(&mut far), (String::new(), true, None));
+    }
+
+    #[test]
+    fn a_status_that_no_file_holds_any_more_is_taken_back() {
+        let mut desk = Desk::new("null");
+        let mut stream = desk.open(open_stream, "");
+        assert_eq!(desk.hear(&mut stream), ["answer-state"]);
+        desk.put(".notes.0.json", NOTES);
+        assert_eq!(desk.hear(&mut stream), ["replies", "tour", "status", "move-proposal"]);
+        desk.put(".notes.0.json", &NOTES.replace("\"status\"", "\"former\""));
+        assert!(desk.check(&mut stream).0.contains(r#"{"type": "status", "status": null}"#));
+        desk.put(".notes.0.json", &NOTES[..40]);
+        assert!(desk.hear(&mut stream).is_empty(), "a file that is not whole says nothing");
+    }
+
+    #[test]
+    fn a_bar_with_a_move_is_sent_to_the_new_review_by_the_address_of_its_own() {
+        let mut desk = Desk::new("move");
+        let mut bar = desk.open(open_live, "page=abcdefgh&at=");
+        assert_eq!(desk.check(&mut bar), (String::new(), false, None));
+        let arrival = desk.memory.viewers.begin("later", Instant::now(), |review| review == ID);
+        let (text, ends, _) = desk.check(&mut bar);
+        let token = proof::review_token("secret", ID);
+        let body = format!("{{\"move\": \"/r/{ID}/{token}?go=later\"}}");
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n") && text.ends_with(&format!("\r\n\r\n{body}")), "{text}");
+        assert!(text.contains(&format!("Content-Length: {}\r\n", body.len())) && ends);
+        assert!(desk.wakes, "the arrival is not told that the move was taken");
+        assert!(!desk.memory.viewers.step(&arrival, Instant::now()));
+        // The page asks again from the review it was on: it stays there.
+        let mut again = desk.open(open_live, "page=abcdefgh");
+        assert_eq!(desk.check(&mut again), (String::new(), false, None));
+        assert!(desk.wakes && desk.memory.viewers.step(&arrival, Instant::now()));
+        desk.check(&mut again);
+        assert!(!desk.wakes, "a look with nothing new wakes the others");
+    }
+
+    #[test]
+    fn a_bar_that_was_closed_takes_no_move() {
+        let mut desk = Desk::new("closed");
+        let mut bar = desk.open(open_live, "page=abcdefgh");
+        desk.check(&mut bar);
+        bar.leave(&mut desk.ground());
+        let arrival = desk.memory.viewers.begin("later", Instant::now(), |_| true);
+        assert!(desk.memory.viewers.step(&arrival, Instant::now()));
+        assert_eq!(desk.memory.viewers.count(&arrival), (0, 0));
+    }
+
+    #[test]
+    fn the_first_field_that_says_something_is_read() {
+        let query = "page=&pag%65=a+b%2F&page=c&at";
+        assert_eq!(read_field(query, "page").as_deref(), Some("a b/"));
+        assert_eq!(read_field(query, "at"), None);
+        let hash = "0f".repeat(32);
+        assert_eq!(read_hash(&hash), Some([15; 32]));
+        for text in [&hash[1..], &hash.to_uppercase(), &hash.replace('f', "g"), &"\u{e9}".repeat(32)] {
+            assert_eq!(read_hash(text), None, "{text}");
+        }
+    }
 }
