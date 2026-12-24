@@ -1,2 +1,385 @@
-//! What the service knows of an open page: what was saved in its session and what
-//! it was told.
+//! What the service knows of an open page: what was saved in its session, the
+//! notes it renamed, and the notes file as the page was served. It is what
+//! `Page` of `reviewserve.py` holds. A session belongs to a review and the
+//! place of a document in it, and both lanes take it by its mutex.
+#![allow(dead_code)]
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
+
+use crate::fault;
+use crate::pyvalue::{Form, Value, dumps};
+
+/// The start of a SHA-256, by which two texts are told apart without keeping
+/// them.
+pub type Mark = [u8; 16];
+
+/// The marks of what a page holds of each note, by the note's id.
+pub type Known = HashMap<String, HashSet<Mark>>;
+
+/// How long a look at a session that another thread holds rests before the next.
+const REST: Duration = Duration::from_millis(5);
+
+pub fn mark(text: &str) -> Mark {
+    let mut mark = Mark::default();
+    mark.copy_from_slice(&Sha256::digest(text)[..16]);
+    mark
+}
+
+/// `value` as `json.dumps` writes it, `null` for none.
+fn dump(value: Option<&Value>, form: Form) -> String {
+    value.and_then(|value| dumps(value, form)).unwrap_or_else(|| "null".to_string())
+}
+
+/// Whether Python takes `value` for true.
+fn is_true(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Int(digits) => &**digits != "0",
+        Value::Float(value) => *value != 0.0,
+        Value::Str(text) => !text.is_empty(),
+        Value::List(items) => !items.is_empty(),
+        Value::Dict(members) => !members.is_empty(),
+    }
+}
+
+/// What makes two messages one: the author and the time, else the whole.
+fn message_key(message: &Value) -> Mark {
+    let part = |name| message.get(name).filter(|value| is_true(value));
+    match (part("author"), part("at")) {
+        (Some(author), Some(at)) => {
+            mark(&format!("[{}, {}]", dump(Some(author), Form::Line), dump(Some(at), Form::Line)))
+        }
+        _ => mark(&dump(Some(message), Form::Sorted)),
+    }
+}
+
+/// The marks of what `note` holds that a page must be told of: one for each
+/// message, and one for its confidence as last set or cleared.
+pub fn note_keys(note: &Value) -> HashSet<Mark> {
+    let messages = note.get("messages").and_then(Value::as_list).unwrap_or_default();
+    let mut keys: HashSet<Mark> = messages.iter().map(message_key).collect();
+    if let Some(confidence) = note.get("confidence") {
+        let at = dump(note.get("confidence_at"), Form::Line);
+        keys.insert(mark(&format!("[\"confidence\", {}, {at}]", dump(Some(confidence), Form::Line))));
+    }
+    keys
+}
+
+fn id_of(note: &Value) -> Option<&str> {
+    note.get("id").and_then(Value::as_str)
+}
+
+/// Adds the marks of each of `notes` to `known`.
+pub fn remember_notes(known: &mut Known, notes: &[Value]) {
+    for note in notes {
+        if let Some(id) = id_of(note) {
+            known.entry(id.to_string()).or_default().extend(note_keys(note));
+        }
+    }
+}
+
+/// Whether `notes` holds a note, or a message or confidence of one, that none of
+/// `knowns` has.
+pub fn holds_more(notes: &[Value], knowns: &[&Known]) -> bool {
+    notes.iter().filter(|note| matches!(note, Value::Dict(_))).any(|note| {
+        let held: Vec<_> = knowns.iter().filter_map(|known| known.get(id_of(note)?)).collect();
+        held.is_empty() || note_keys(note).iter().any(|key| !held.iter().any(|keys| keys.contains(key)))
+    })
+}
+
+/// The `tour_plan` of a notes body: the document position of each step of the
+/// review's tour, empty when it holds none.
+pub fn tour_plan(body: &Value) -> Vec<usize> {
+    let plan = body.get("tour_plan").and_then(Value::as_list).unwrap_or_default();
+    plan.iter().map(Value::as_position).collect::<Option<_>>().unwrap_or_default()
+}
+
+/// What tells one stored tour from another: its steps and its plan.
+pub fn tour_key(body: Option<&Value>) -> Mark {
+    let steps = body.and_then(|body| body.get("tour")).filter(|tour| tour.as_list().is_some());
+    let steps = steps.map_or_else(|| "[]".to_string(), |steps| dump(Some(steps), Form::Sorted));
+    mark(&format!("[{steps}, {:?}]", body.map(tour_plan).unwrap_or_default()))
+}
+
+/// The notes of the file as a page whose renamed notes are `id_map`, the page's
+/// id to the file's, knows them: a note under a renamed id carries the page's
+/// id, and one holding an id the page uses for another note is left out.
+pub fn frame_notes(id_map: &HashMap<String, String>, notes: Vec<Value>) -> Vec<Value> {
+    if id_map.is_empty() {
+        return notes;
+    }
+    let back: HashMap<&str, &str> = id_map.iter().map(|(page, file)| (file.as_str(), page.as_str())).collect();
+    let mut shown = Vec::with_capacity(notes.len());
+    for mut note in notes {
+        let id = id_of(&note).map(str::to_string);
+        match (&mut note, id.as_deref().and_then(|id| back.get(id))) {
+            (Value::Dict(members), Some(page)) => members.insert("id".to_string(), Value::Str(page.to_string())),
+            _ if id.is_some_and(|id| id_map.contains_key(&id)) => continue,
+            _ => {}
+        }
+        shown.push(note);
+    }
+    shown
+}
+
+/// A move that a note proposes.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Proposal {
+    pub note: String,
+    pub card: String,
+    /// Its time as JSON.
+    at: String,
+}
+
+/// The move that each of `notes` proposes.
+pub fn proposals_of(notes: &[Value]) -> BTreeSet<Proposal> {
+    let read = |note: &Value| {
+        let proposal = note.get("proposal")?;
+        let card = proposal.get("card_id")?.as_str()?.to_string();
+        Some(Proposal { note: id_of(note)?.to_string(), card, at: dump(proposal.get("at"), Form::Line) })
+    };
+    notes.iter().filter_map(read).collect()
+}
+
+/// One open page.
+pub struct Page {
+    /// The highest revision saved of the notes and of the draft.
+    pub notes_rev: Option<u64>,
+    pub draft_rev: Option<u64>,
+    /// The JSON of each note as the page last had it, by the page's id of it.
+    pub base: HashMap<String, String>,
+    /// The file's id of each note that the page knows by another.
+    pub id_map: HashMap<String, String>,
+    pub known: Known,
+    /// The notes file as the page was served, None for one that was not there.
+    pub text: Option<Mark>,
+    /// The mark of its status, of its tour, and the moves it proposed.
+    pub status: Mark,
+    pub tour: Mark,
+    pub proposals: BTreeSet<Proposal>,
+    /// The answers of the page and their choices, once they are read.
+    pub fields: Option<Value>,
+}
+
+impl Page {
+    /// The session of a page served with the notes file `text`, whose object is
+    /// `body`, one that holds a list of notes.
+    pub fn new(text: Option<&str>, body: Option<&Value>) -> Self {
+        let mut page = Self {
+            notes_rev: None,
+            draft_rev: None,
+            base: HashMap::new(),
+            id_map: HashMap::new(),
+            known: Known::new(),
+            text: text.map(mark),
+            status: mark("null"),
+            tour: tour_key(body.filter(|body| body.get("tour").is_some_and(|tour| tour.as_list().is_some()))),
+            proposals: BTreeSet::new(),
+            fields: None,
+        };
+        if let Some(body) = body {
+            let notes = body.get("notes").and_then(Value::as_list).unwrap_or_default();
+            page.keep(notes);
+            page.proposals = proposals_of(notes);
+            if let Some(status @ Value::Dict(_)) = body.get("status") {
+                page.status = mark(&dump(Some(status), Form::Sorted));
+            }
+        }
+        page
+    }
+
+    /// Takes `notes` as the ones the page has now.
+    pub fn keep(&mut self, notes: &[Value]) {
+        for note in notes {
+            if let Some(id) = id_of(note) {
+                self.base.insert(id.to_string(), dump(Some(note), Form::Line));
+            }
+        }
+        remember_notes(&mut self.known, notes);
+    }
+}
+
+/// The page sessions of one project, by review and position.
+#[derive(Default)]
+pub struct Sessions(Mutex<HashMap<(String, usize), Arc<Mutex<Page>>>>);
+
+impl Sessions {
+    fn lock(&self) -> MutexGuard<'_, HashMap<(String, usize), Arc<Mutex<Page>>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The session of the document at `position` of the review `id`, a new one
+    /// when it has none, as after the service began anew.
+    pub fn get(&self, id: &str, position: usize) -> Arc<Mutex<Page>> {
+        let new = || Arc::new(Mutex::new(Page::new(None, None)));
+        Arc::clone(self.lock().entry((id.to_string(), position)).or_insert_with(new))
+    }
+
+    /// Begins the session of a page that was just served.
+    pub fn replace(&self, id: &str, position: usize, page: Page) {
+        self.lock().insert((id.to_string(), position), Arc::new(Mutex::new(page)));
+    }
+
+    /// How many documents of the review `id` have a session.
+    pub fn count(&self, id: &str) -> usize {
+        self.lock().keys().filter(|(held, _)| held == id).count()
+    }
+
+    /// Drops the sessions of the reviews that `is_open` does not name.
+    pub fn retain(&self, is_open: impl Fn(&str) -> bool) {
+        self.lock().retain(|(id, _), _| is_open(id));
+    }
+
+    /// Drops the sessions of the reviews that a change of the files `names` of
+    /// the folder `review` ended: closed, or their request gone.
+    pub fn take_changes(&self, review: &Path, names: &[String]) {
+        let is_over = |id: &str| {
+            let (closed, request) = (format!("{id}.closed"), format!("{id}.request.json"));
+            let is_named = |name: &String| name.is_empty() || *name == closed || *name == request;
+            names.iter().any(is_named) && {
+                fault::tick();
+                review.join(closed).exists() || !review.join(request).exists()
+            }
+        };
+        let ids: HashSet<String> = self.lock().keys().map(|(id, _)| id.clone()).collect();
+        let over: HashSet<String> = ids.into_iter().filter(|id| is_over(id)).collect();
+        if !over.is_empty() {
+            self.retain(|id| !over.contains(id));
+        }
+    }
+}
+
+/// The session `page` once no other thread holds it, None when one still does
+/// after `limit`.
+pub fn hold_within(page: &Mutex<Page>, limit: Duration) -> Option<MutexGuard<'_, Page>> {
+    let until = Instant::now() + limit;
+    loop {
+        match page.try_lock() {
+            Ok(held) => return Some(held),
+            Err(TryLockError::Poisoned(held)) => return Some(held.into_inner()),
+            Err(TryLockError::WouldBlock) if Instant::now() >= until => return None,
+            Err(TryLockError::WouldBlock) => thread::sleep(REST),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pyvalue::loads;
+
+    fn notes(text: &str) -> Vec<Value> {
+        match loads(text) {
+            Some(Value::List(ref mut items)) => std::mem::take(items),
+            _ => panic!("{text} is no list"),
+        }
+    }
+
+    fn ids(notes: &[Value]) -> Vec<&str> {
+        notes.iter().map(|note| id_of(note).unwrap_or("none")).collect()
+    }
+
+    #[test]
+    fn a_page_is_told_of_a_note_a_message_and_a_confidence_it_does_not_hold() {
+        let served = r#"[{"id": "n1", "messages": [{"author": "h", "at": "1", "text": "a"}], "confidence": null}]"#;
+        let mut known = Known::new();
+        remember_notes(&mut known, &notes(served));
+        let rows = [
+            (served, false),
+            // The author and the time make the message, not its text.
+            (r#"[{"id": "n1", "messages": [{"text": "b", "at": "1", "author": "h"}]}]"#, false),
+            (r#"[{"id": "n1", "messages": [{"author": "h", "at": "2", "text": "a"}]}]"#, true),
+            (r#"[{"id": "n1", "messages": [{"author": "", "at": "1"}]}]"#, true),
+            (r#"[{"id": "n1", "confidence": "high"}]"#, true),
+            (r#"[{"id": "n1", "confidence": null, "confidence_at": "3"}]"#, true),
+            (r#"[{"id": "n2"}]"#, true),
+            (r#"[{"messages": []}]"#, true),
+            (r#"["n2", 3]"#, false),
+        ];
+        for (text, is_more) in rows {
+            assert_eq!(holds_more(&notes(text), &[&known, &Known::new()]), is_more, "{text}");
+        }
+        let mut sent = Known::new();
+        remember_notes(&mut sent, &notes(rows[4].0));
+        assert!(!holds_more(&notes(rows[4].0), &[&known, &sent]));
+    }
+
+    #[test]
+    fn a_message_with_no_time_is_the_same_in_any_order_of_its_members() {
+        let mut known = Known::new();
+        remember_notes(&mut known, &notes(r#"[{"id": "n", "messages": [{"a": 1, "b": {"d": 1, "c": 2}}]}]"#));
+        assert!(!holds_more(&notes(r#"[{"id": "n", "messages": [{"b": {"c": 2, "d": 1}, "a": 1}]}]"#), &[&known]));
+    }
+
+    #[test]
+    fn a_page_sees_its_renamed_note_under_its_own_id_and_not_the_one_that_has_it() {
+        let id_map = HashMap::from([("n1".to_string(), "n4".to_string())]);
+        let file = r#"[{"x": 1, "id": "n1"}, {"id": "n2"}, {"x": 2, "id": "n4", "y": 3}, "odd", {"x": 4}]"#;
+        let shown = frame_notes(&id_map, notes(file));
+        assert_eq!(ids(&shown), ["n2", "n1", "none", "none"]);
+        assert_eq!(dumps(&shown[1], Form::Line).as_deref(), Some(r#"{"x": 2, "id": "n1", "y": 3}"#));
+        assert_eq!(frame_notes(&HashMap::new(), notes(file)).len(), 5);
+    }
+
+    #[test]
+    fn a_tour_is_told_by_its_steps_and_its_plan() {
+        let key = |text: &str| tour_key(loads(text).as_ref());
+        assert_eq!(key("{}"), tour_key(None));
+        assert_eq!(key(r#"{"tour": [], "tour_plan": [-1]}"#), key(r#"{"tour": "no", "tour_plan": [0.5]}"#));
+        assert_eq!(key(r#"{"tour": [{"a": 1, "b": 2}]}"#), key(r#"{"tour": [{"b": 2, "a": 1}]}"#));
+        assert_ne!(key(r#"{"tour": [1]}"#), key(r#"{"tour": [1], "tour_plan": [0]}"#));
+        assert_eq!(tour_plan(&loads(r#"{"tour_plan": [0, 2]}"#).unwrap()), [0, 2]);
+        assert!(tour_plan(&loads(r#"{"tour_plan": [0, true]}"#).unwrap()).is_empty());
+    }
+
+    #[test]
+    fn a_page_begins_with_what_its_notes_file_says() {
+        let text = r#"{"notes": [{"id": "n1", "proposal": {"card_id": "c", "at": "1"}}, {"id": "n2", "proposal": {}}],
+                       "status": {"state": "done"}, "tour": [1]}"#;
+        let body = loads(text);
+        let page = Page::new(Some(text), body.as_ref());
+        assert_eq!(page.text, Some(mark(text)));
+        assert_eq!(page.status, mark(r#"{"state": "done"}"#));
+        assert_eq!(page.base["n2"], r#"{"id": "n2", "proposal": {}}"#);
+        assert_eq!(page.proposals.iter().map(|move_| (&*move_.note, &*move_.card)).collect::<Vec<_>>(), [("n1", "c")]);
+        assert_ne!(page.tour, tour_key(None));
+        assert_eq!(Page::new(None, None).status, mark("null"));
+    }
+
+    #[test]
+    fn a_session_lasts_until_its_review_is_closed_or_gone() {
+        let folder = std::env::temp_dir().join(format!("compass-session-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        for name in ["a.request.json", "b.request.json", "b.closed", "ab.request.json"] {
+            std::fs::write(folder.join(name), "{}").unwrap();
+        }
+        let sessions = Sessions::default();
+        for id in ["a", "ab", "b", "c"] {
+            sessions.get(id, 0);
+        }
+        let open = || ["a", "ab", "b", "c"].map(|id| sessions.count(id));
+        sessions.take_changes(&folder, &["a.notes.0.json".to_string(), "a.request.json".to_string()]);
+        assert_eq!(open(), [1, 1, 1, 1]);
+        sessions.take_changes(&folder, &["b.closed".to_string()]);
+        assert_eq!(open(), [1, 1, 0, 1]);
+        sessions.take_changes(&folder, &[String::new()]);
+        assert_eq!(open(), [1, 1, 0, 0]);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_session_that_stays_held_is_given_up() {
+        let page = Mutex::new(Page::new(None, None));
+        let held = hold_within(&page, Duration::ZERO);
+        assert!(held.is_some() && hold_within(&page, Duration::from_millis(20)).is_none());
+        drop(held);
+        assert!(hold_within(&page, Duration::ZERO).is_some());
+    }
+}

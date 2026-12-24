@@ -2,9 +2,10 @@
 //! reads or writes, for a comparison with the Python modules it follows.
 
 use std::ffi::OsString;
-use std::io;
 use std::path::Path;
+use std::{fs, io};
 
+use crate::pyvalue::{self, Form};
 use crate::waiting::Project;
 use crate::{print, status};
 
@@ -15,6 +16,7 @@ type Run = fn(&[OsString]) -> Option<io::Result<()>>;
 pub const COMMANDS: &[(&str, &str, Run)] = &[
     ("waiting", "<vault>", print_waiting),
     ("open", "<vault>", print_open),
+    ("json", "<file>", print_json),
     ("status", "<vault> --now <seconds>", status::print_statuses),
 ];
 
@@ -38,4 +40,35 @@ fn print_open(args: &[OsString]) -> Option<io::Result<()>> {
         return None;
     };
     Some(print(&Project::open(Path::new(vault)).format_open()))
+}
+
+/// `parity json <file>`: for each line of `<file>`, a JSON text, the forms in
+/// which the service writes its value, and the `line` form of the value it reads
+/// from a request body. A form is the line `<name> <n>`, its `n` bytes and a line
+/// feed; one that does not exist is the line `<name> refused`.
+fn print_json(args: &[OsString]) -> Option<io::Result<()>> {
+    let [file] = args else {
+        return None;
+    };
+    Some(fs::read_to_string(file).and_then(|texts| {
+        let mut out = String::new();
+        for text in texts.strip_suffix('\n').unwrap_or(&texts).split('\n') {
+            let value = pyvalue::loads(text);
+            let write = |form| value.as_ref().and_then(|value| pyvalue::dumps(value, form));
+            let strict = pyvalue::loads_strict(text).and_then(|value| pyvalue::dumps(&value, Form::Line));
+            let forms = [
+                ("indent", write(Form::Indented)),
+                ("line", write(Form::Line)),
+                ("sorted", write(Form::Sorted)),
+                ("strict", strict),
+            ];
+            for (name, form) in forms {
+                out.push_str(&match form {
+                    Some(form) => format!("{name} {}\n{form}\n", form.len()),
+                    None => format!("{name} refused\n"),
+                });
+            }
+        }
+        print(&out)
+    }))
 }
