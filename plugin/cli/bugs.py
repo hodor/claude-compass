@@ -18,8 +18,8 @@ anew.
 the latest; `first_seen` and `last_seen` are UTC to the second. A crash is
 named by its error type, file and function. A record whose crash is named by
 its line joins the record of that crash, which keeps the older name in `was`
-(several names are separated by a space). `joining` names the joined records
-whose files are not removed yet.
+(several names are separated by a space). `joining` gives, for each joined
+record whose file is not removed yet, the number of its reports counted here.
 
 A record never holds an absolute path: `scrub` rewrites a path inside the
 plugin tree as `<plugin>/...` and every other path as `<path>`, so a record
@@ -33,6 +33,7 @@ only to read or write a record are imported inside the functions that do it.
 import contextlib
 import datetime
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -47,9 +48,11 @@ PATH_PLACEHOLDER = "<path>"
 EMAIL_PLACEHOLDER = "<email>"
 SECRET_PLACEHOLDER = "<secret>"
 # How long a writer waits for the project's other writers. A crash is recorded
-# before its message is printed, often in a hook with a limit of 15 seconds.
+# before its message is printed, often in a hook with a limit of 15 seconds, so
+# the search for its older records ends `CRASH_SECONDS` after its start.
 LOCK_SECONDS = 30
 CRASH_LOCK_SECONDS = 5
+CRASH_SECONDS = 7
 LOCK_NAME = "records.lock"
 
 # One character each, from Unicode's private use area, that stand for a
@@ -136,7 +139,12 @@ def _root_forms(path):
     sources = []
     for form in sorted(forms, key=len, reverse=True):
         pieces = [re.escape(piece) for piece in re.split(r"[\\/]+", form)]
-        sources.append(r"[\\/]+".join(pieces))
+        source = r"[\\/]+".join(pieces)
+        if not pieces[0]:
+            # A match starts at the first or second separator of a run, so a
+            # long run is searched once.
+            source = r"(?:(?<![\\/])|(?<=[A-Za-z0-9][\\/]))" + source
+        sources.append(source)
     return sources
 
 
@@ -206,14 +214,18 @@ def _clean(text):
     return text.replace(_EMAIL_MARK, EMAIL_PLACEHOLDER).replace(_SECRET_MARK, SECRET_PLACEHOLDER)
 
 
-def _bugs_dir(vault_root):
-    """The folder of the project's bug records. For a vault in a linked
-    worktree it is in the main checkout's vault, when that one exists."""
+def find_main_vault(vault_root):
+    """The vault that keeps the project's bugs: for a vault in a linked
+    worktree the main checkout's, when that one exists, else the vault itself."""
     vault = main = Path(os.path.abspath(vault_root))
     with contextlib.suppress(Exception):  # a broken module must not cost the report of its own crash
         import reviewprojects
         main = reviewprojects._main_of(vault.parent) / vault.name
-    return (main if main.is_dir() else vault) / "tmp" / "compass-bugs"
+    return main if main.is_dir() else vault
+
+
+def _bugs_dir(vault_root):
+    return find_main_vault(vault_root) / "tmp" / "compass-bugs"
 
 
 def _now():
@@ -249,43 +261,61 @@ def _hold_records(directory, seconds=LOCK_SECONDS):
     return reviewserve.hold_file_lock(directory / LOCK_NAME, seconds)
 
 
-def _retry(action):
-    """The result of `action`, tried again while Windows refuses it because the
-    file is in use; tried once when `reviewserve` cannot be loaded."""
-    try:
-        import reviewserve
-    except Exception:
-        return action()
-    return reviewserve.retry_while_open(action)
+def _pauses():
+    """The waits, one second in all, that the file operations given them share."""
+    return itertools.repeat(0.01, 100)
+
+
+def _retry(action, pauses):
+    """The result of `action`, tried again after each of `pauses` while Windows
+    refuses it because the file is in use."""
+    while True:
+        try:
+            return action()
+        except PermissionError:
+            pause = next(pauses, None)
+            if pause is None:
+                raise
+            time.sleep(pause)
 
 
 def _write(path, record):
     """Move `record` into place whole, from a draft of this process."""
     draft = path.with_name(f"{path.stem}.{os.getpid()}.tmp")
-    text = json.dumps(record, indent=2) + "\n"
-    _retry(lambda: draft.write_text(text, encoding="utf-8", newline="\n"))
-    _retry(lambda: os.replace(draft, path))
+    text = _format(record)
+    pauses = _pauses()
+    _retry(lambda: draft.write_text(text, encoding="utf-8", newline="\n"), pauses)
+    _retry(lambda: os.replace(draft, path), pauses)
 
 
-def _read(path):
-    """The record in the file `path`. ValueError when the file holds none,
-    OSError when it cannot be read."""
-    record = json.loads(_retry(path.read_bytes))
+def _format(record):
+    return json.dumps(record, indent=2) + "\n"
+
+
+def _read(path, pauses):
+    """The record in the file `path`. ValueError when the file holds none that
+    can be written again, OSError when it cannot be read."""
+    content = _retry(path.read_bytes, pauses)
+    try:
+        record = json.loads(content)
+        _format(record)
+    except RecursionError:
+        raise ValueError(f"{path.name} is nested too deep") from None
     if not isinstance(record, dict) or type(record.get("count")) is not int:
         raise ValueError(f"{path.name} holds no bug record")
     return {**record, "fingerprint": path.stem}
 
 
-def _read_or_set_aside(path):
+def _read_or_set_aside(path, pauses):
     """The record in `path`, None when there is none. A file that holds no
     record is moved aside, unchanged, to a name of its own."""
     try:
-        return _read(path)
+        return _read(path, pauses)
     except FileNotFoundError:
         return None
     except ValueError:
         aside = path.with_name(f"{path.stem}.{time.time_ns()}.unreadable")
-        _retry(lambda: os.replace(path, aside))
+        _retry(lambda: os.replace(path, aside), pauses)
         return None
 
 
@@ -293,10 +323,18 @@ def _was(record):
     return str(record.get("was") or "").split()
 
 
+def names_of(record):
+    """Every fingerprint the bug has had, the present one first."""
+    return [record["fingerprint"], *_was(record)]
+
+
 def _joining(record):
-    """The names of the records counted in `record` whose files may remain."""
-    names = (record or {}).get("joining")
-    return names if isinstance(names, list) else []
+    """`{name: reports}` of the records counted in `record` whose files may
+    remain."""
+    counted = (record or {}).get("joining")
+    if not isinstance(counted, dict):
+        return {}
+    return {name: count for name, count in counted.items() if type(count) is int}
 
 
 def _crash_signature(error, file, function):
@@ -316,9 +354,10 @@ def _signature_by_function(record):
     return None
 
 
-def _join(record, older):
-    """Add to `record` the reports of `older`, another record of its crash."""
-    record["count"] += older["count"]
+def _join(record, older, counted):
+    """Add to `record` the reports of `older`, another record of its crash, of
+    which `counted` are in it already. A smaller `older` was begun anew."""
+    record["count"] += older["count"] - (counted if counted <= older["count"] else 0)
     first, second = sorted((record, older), key=lambda one: str(one.get("first_seen")))
     record["version"] = first.get("version") or second.get("version")
     record["first_seen"] = first.get("first_seen")
@@ -326,26 +365,29 @@ def _join(record, older):
     record["issue_url"] = record.get("issue_url") or older.get("issue_url")
 
 
-def _join_older(directory, fp, record):
-    """`(record, files)`: the record of the crash `fp` with every record that
-    names this crash by line joined to it, and the files of those records. A
-    file named in `joining` is counted already: its writer ended, or was
-    refused, before the file was removed."""
-    joined = []
+def _join_older(directory, fp, record, pauses, stop):
+    """`(record, joined)`: the record of the crash `fp` with every record that
+    names this crash by line joined to it, and `{file: reports}` of those
+    records. A file named in `joining` was counted before: its writer ended, or
+    was refused, before the file was removed. The search ends at the time
+    `stop`, and a later crash joins the records it did not reach."""
+    joined = {}
     counted = _joining(record)
     for path in sorted(directory.glob("*.json")):
+        if time.monotonic() > stop:
+            break
         try:
-            older = _read(path)
+            older = _read(path, pauses)
         except (OSError, ValueError):
             continue
         signature = _signature_by_function(older)
         if signature is None or fingerprint(_clean(older.get("command")), _clean(signature)) != fp:
             continue
-        joined.append(path)
+        joined[path] = older["count"]
         if record is None:
             record = {**older, "was": path.stem}
-        elif path.stem not in counted:
-            _join(record, older)
+        else:
+            _join(record, older, counted.get(path.stem, 0))
             record["was"] = " ".join(dict.fromkeys([*_was(record), path.stem]))
     return record, joined
 
@@ -355,15 +397,17 @@ def capture(vault_root, command, signature, detail, version=None, is_crash=False
     `detail` is the human-readable body (a message or a traceback). `version`
     is read from the vault's `meta/plugin.yaml` when not given. For a crash,
     records that name it by line are joined to its record."""
+    stop = time.monotonic() + CRASH_SECONDS
     command, signature, detail = _clean(command), _clean(signature), _clean(detail)
     version = version or _read_version(vault_root)
     directory = _bugs_dir(vault_root)
     fp = fingerprint(command, signature)
     path = directory / f"{fp}.json"
     with _hold_records(directory, CRASH_LOCK_SECONDS if is_crash else LOCK_SECONDS):
-        record, joined = _read_or_set_aside(path), []
+        pauses = _pauses()
+        record, joined = _read_or_set_aside(path, pauses), {}
         if is_crash:
-            record, joined = _join_older(directory, fp, record)
+            record, joined = _join_older(directory, fp, record, pauses, stop)
         now = _now()
         if record is None:
             record = {"detail": detail, "version": version, "count": 0, "first_seen": now,
@@ -380,13 +424,14 @@ def capture(vault_root, command, signature, detail, version=None, is_crash=False
             "last_seen": now,
         }
         if is_crash:
-            record["joining"] = [older.stem for older in joined]
+            record["joining"] = {older.stem: count for older, count in joined.items()}
         _write(path, record)
         for older in joined:
             with contextlib.suppress(OSError):
                 older.unlink()
         if joined:
-            _write(path, {**record, "joining": [older.stem for older in joined if older.exists()]})
+            left = {older.stem: count for older, count in joined.items() if older.exists()}
+            _write(path, {**record, "joining": left})
     return fp
 
 
@@ -410,9 +455,10 @@ def load_all(vault_root):
     directory = _bugs_dir(vault_root)
     records = []
     unreadable = [path.name for path in directory.glob("*.unreadable")]
+    pauses = _pauses()
     for path in sorted(directory.glob("*.json")):
         try:
-            records.append(_read(path))
+            records.append(_read(path, pauses))
         except FileNotFoundError:
             continue
         except (OSError, ValueError):
@@ -424,15 +470,25 @@ def load_all(vault_root):
 
 
 def mark_filed(vault_root, fp, issue_url):
-    """Note the issue of the bug `fp`, also when its record has a new name."""
+    """Note the issue of the bug `fp`, also when its record has a new name.
+    OSError when no record is noted and one could not be read."""
     directory = _bugs_dir(vault_root)
     if not directory.is_dir():
         return
     with _hold_records(directory):
+        pauses, noted, refused = _pauses(), False, None
         for path in sorted(directory.glob("*.json")):
             try:
-                record = _read(path)
-            except (OSError, ValueError):
+                record = _read(path, pauses)
+            except FileNotFoundError:
                 continue
-            if fp == path.stem or fp in _was(record):
+            except OSError as error:
+                refused = error
+                continue
+            except ValueError:
+                continue
+            if fp in names_of(record):
                 _write(path, {**record, "filed": True, "issue_url": issue_url})
+                noted = True
+        if refused and not noted:
+            raise refused

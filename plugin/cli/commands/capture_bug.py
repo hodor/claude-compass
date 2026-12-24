@@ -8,13 +8,11 @@ internal crashes are captured automatically; this is the manual entry point.
 machine (`bugswitch`) after a person at a terminal types yes.
 """
 
-import os
 import sys
 
 import bugs
 import bugswitch
 import vaultlib
-
 
 USAGE = (
     'usage: compass capture-bug "<message>" [--command <name>]\n'
@@ -28,10 +26,10 @@ def _set_switch(words):
         return 1
     word = words[0]
     if word == "on":
-        vault = os.path.abspath(vaultlib.find_vault_root())
+        vault = bugs.find_main_vault(vaultlib.find_vault_root())
         if not bugswitch.holds_source(vault):
             sys.stderr.write(
-                f"compass capture-bug: {os.path.dirname(vault)} does not hold the source of the "
+                f"compass capture-bug: {vault.parent} does not hold the source of the "
                 "Compass plugin, so the developer switch stays as it is\n")
             return 1
         change = f"write {bugswitch.switch_path()}\n  naming the vault {vault}"

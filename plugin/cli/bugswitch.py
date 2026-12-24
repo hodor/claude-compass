@@ -2,11 +2,13 @@
 
 The switch is `meta/developer.json` in the Compass home (`COMPASS_HOME`, else
 `~/.compass`) and holds `{"vault": "<absolute path of a .compass folder>"}`,
-the vault of the project where Compass is developed. A file that is missing,
-unreadable or of another form, and a vault that is no folder, mean off. Every
-reader of the switch asks `developer_vault`.
+the vault of the project where Compass is developed. For `developer_vault` a
+file that is missing, unreadable or of another form, and a vault that is no
+folder, mean off. For `asks_before_post` only a missing file means off, so a
+switch that cannot be used never lets a public post through unasked.
 """
 
+import contextlib
 import json
 import os
 import sys
@@ -36,6 +38,18 @@ def developer_vault():
     return Path(vault)
 
 
+def asks_before_post():
+    """Whether a public post needs a person's yes: something is in the place of
+    the switch file, or nobody can tell."""
+    try:
+        os.lstat(switch_path())
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return True
+
+
 def holds_source(vault):
     """Whether the project of `vault` holds the source of the Compass plugin."""
     manifest = Path(vault).parent / "plugin" / ".claude-plugin" / "plugin.json"
@@ -60,8 +74,26 @@ def has_terminal():
         return False
 
 
+def _drop_typed_input():
+    """Empty the terminal's input, so that an answer is typed after the
+    question. A standard input with no file behind it is left as it is."""
+    with contextlib.suppress(OSError, ValueError):
+        handle = sys.stdin.fileno()
+        if sys.platform == "win32":
+            import ctypes
+            import msvcrt
+            console = os.open("CONIN$", os.O_RDWR)
+            try:
+                ctypes.windll.kernel32.FlushConsoleInputBuffer(ctypes.c_void_p(msvcrt.get_osfhandle(console)))
+            finally:
+                os.close(console)
+        else:
+            import termios
+            termios.tcflush(handle, termios.TCIFLUSH)
+
+
 def ask(question):
-    """Print `question` and read one line. True when the line is `yes`, False
+    """Print `question` and read one line typed after it. True when the line is `yes`, False
     for any other line, None when no person can answer: standard input is no
     terminal, or it ends at the question, as the null device of Windows does
     while it reports a terminal."""
@@ -69,6 +101,7 @@ def ask(question):
         return None
     sys.stdout.write(question)
     sys.stdout.flush()
+    _drop_typed_input()
     line = sys.stdin.readline()
     if not line:
         sys.stdout.write("\n")
