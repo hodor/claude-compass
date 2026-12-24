@@ -16,7 +16,7 @@ The lists behind the [README](../README.md): every slash command, every `compass
 | `/compass:index-sync` | Runs `compass sync` on demand (it already runs after every vault save). |
 | `/tree` | Prints the whole vault with each document's summary, at zero agent tokens. |
 | `/compass:annotate` | Manages notes attached to files, shown when the file is read. |
-| `/compass:report-bug` | Files a Compass bug as a GitHub issue, skipping duplicates. |
+| `/compass:report-bug` | Records a Compass bug in the project, once, with a count. |
 | `/compass:compass-usage` | Shows where Compass's tokens and cost went in this project, with `compass usage tokens`. |
 
 ### Capture and design

@@ -564,7 +564,7 @@ def write_info(compass_vault, info):
     temporary = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     try:
         temporary.write_text(json.dumps(info, indent=2), encoding="utf-8")
-        os.replace(temporary, path)
+        retry_while_open(lambda: os.replace(temporary, path))
     finally:
         temporary.unlink(missing_ok=True)
 
