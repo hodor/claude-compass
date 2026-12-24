@@ -121,6 +121,7 @@ pub fn parse_head(input: &[u8]) -> Parsed {
 /// What stands in the head of an answer beside the lines of every answer.
 pub struct Head<'a> {
     pub status: u16,
+    /// The value of `Content-Type`; with none, `headers` name one or the answer has none.
     pub kind: &'a str,
     /// The value of `Cache-Control`.
     pub cache: &'a str,
@@ -166,7 +167,10 @@ pub fn write_head(out: &mut Vec<u8>, head: &Head) {
     let _ = write!(out, "HTTP/1.1 {status} {}\r\n", reason_of(*status));
     // These two have no body and name none.
     if !matches!(status, 204 | 304) {
-        let _ = write!(out, "Content-Type: {kind}\r\nContent-Length: {length}\r\n");
+        if !kind.is_empty() {
+            let _ = write!(out, "Content-Type: {kind}\r\n");
+        }
+        let _ = write!(out, "Content-Length: {length}\r\n");
     }
     let _ = write!(
         out,

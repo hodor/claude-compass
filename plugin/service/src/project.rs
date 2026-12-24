@@ -742,7 +742,6 @@ pub struct Shared {
     /// The Compass home.
     #[allow(dead_code)]
     pub home: PathBuf,
-    #[cfg_attr(not(feature = "fault-injection"), allow(dead_code))]
     pub assets: Arc<Assets>,
     pub sessions: Sessions,
     pub table: Table,
@@ -806,7 +805,6 @@ impl FilePart {
     /// The `count` bytes from byte `first` of `file`, opened from `path`. The
     /// first of them are read now, and an end of the file before the last one is
     /// an error.
-    #[cfg_attr(not(feature = "fault-injection"), allow(dead_code))]
     pub fn new(path: PathBuf, mut file: File, first: u64, count: u64) -> io::Result<Self> {
         fault::tick();
         file.seek(SeekFrom::Start(first))?;

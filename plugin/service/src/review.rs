@@ -241,7 +241,6 @@ pub fn list_answer_ids(page: &str) -> Vec<String> {
 /// `{id: {"about", "choices"}}` for each answer of a page, in page order: the
 /// words answered and the values of its radio choices. A question, any answer
 /// but that of a marked guess, also offers `other`.
-#[allow(dead_code)]
 pub fn page_fields(page: &str) -> Value {
     let read = |text: &str| pyvalue::hold(unescape(text));
     let mut fields = Members::default();
