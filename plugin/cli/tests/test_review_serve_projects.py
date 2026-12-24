@@ -82,6 +82,7 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 OWNER_RANGE = range(8760, 8970)
 # The ports from the first one a test gives the service, as `reviewserve.PORT_TRIES` counts them.
 PORT_TRIES = 200
+ASSETS = servicebin.SERVICE / "assets"
 MACHINE_RECORD = "review-service.json"
 PORT_RECORD = "review-ports.json"
 PORT_LOCK = "review-ports.lock"
@@ -415,7 +416,16 @@ class World:
             with contextlib.suppress(OSError, ValueError, AttributeError):
                 self.read_record()
 
+    def place_assets(self):
+        """Puts the committed asset folder where a running service looks for it."""
+        record = ASSETS / "assets.json"
+        if record.is_file():
+            service = self.home / "service"
+            shutil.copytree(ASSETS, service / "assets" / json.loads(record.read_bytes())["digest"], dirs_exist_ok=True)
+            shutil.copy2(record, service / "assets.json")
+
     def start(self, project, *flags, cwd=None):
+        self.place_assets()
         done = self.ctl("attach", str(project.vault), *flags, cwd=cwd)
         assert done.returncode == 0, (done.returncode, done.stdout, done.stderr)
         self.read_record()
@@ -1397,7 +1407,6 @@ def test_no_call_starts_an_ended_watch_again(world, monkeypatch, shape):
         assert renames_within(project.folder), f"the folder is held again after {name}"
 
 
-@mark_served_by("TASK-803", "the end of an event stream after a Finish")
 @WINDOWS_ONLY
 def test_a_stream_the_service_ends_counts_as_a_page_leaving(world):
     """Adversarial where: only a client that closes its socket counts as gone,
@@ -1429,7 +1438,6 @@ def test_one_projects_watch_ends_while_another_keeps_its_page(world, count):
 
 # -- every route belongs to its project ----------------------------------------
 
-@mark_served_by("TASK-800", "the page and file routes, beside the bar routes of TASK-801")
 @pytest.mark.parametrize("count", COUNTS)
 def test_every_route_of_a_port_reads_and_writes_that_projects_files(world, count):
     """Adversarial where: a handler, or a helper under it, still reads the first
