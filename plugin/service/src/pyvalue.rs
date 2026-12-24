@@ -1,4 +1,4 @@
-//! Python's `str` and the values its `json` module reads.
+//! Python's `str` and the values its `json` module reads and writes.
 //!
 //! A Python string can hold a surrogate with no partner, which Rust's cannot.
 //! A string is held as a `String` in which `NUL` starts a pair: `NUL NUL` is
