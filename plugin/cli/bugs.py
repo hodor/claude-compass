@@ -19,7 +19,8 @@ the latest; `first_seen` and `last_seen` are UTC to the second. A crash is
 named by its error type, file and function. A record whose crash is named by
 its line joins the record of that crash, which keeps the older name in `was`
 (several names are separated by a space). `joining` gives, for each joined
-record whose file is not removed yet, the number of its reports counted here.
+record whose file is not removed yet, the number of its reports counted here
+and its `first_seen`, which tells it from a later file of the same name.
 
 A record never holds an absolute path: `scrub` rewrites a path inside the
 plugin tree as `<plugin>/...` and every other path as `<path>`, so a record
@@ -49,7 +50,7 @@ EMAIL_PLACEHOLDER = "<email>"
 SECRET_PLACEHOLDER = "<secret>"
 # How long a writer waits for the project's other writers. A crash is recorded
 # before its message is printed, often in a hook with a limit of 15 seconds, so
-# the search for its older records ends `CRASH_SECONDS` after its start.
+# the search for its older records ends `CRASH_SECONDS` after `capture` starts.
 LOCK_SECONDS = 30
 CRASH_LOCK_SECONDS = 5
 CRASH_SECONDS = 7
@@ -329,12 +330,17 @@ def names_of(record):
 
 
 def _joining(record):
-    """`{name: reports}` of the records counted in `record` whose files may
-    remain."""
+    """`{name: {"count", "first_seen"}}` of the records counted in `record`
+    whose files may remain."""
     counted = (record or {}).get("joining")
     if not isinstance(counted, dict):
         return {}
-    return {name: count for name, count in counted.items() if type(count) is int}
+    return {name: mark for name, mark in counted.items()
+            if isinstance(mark, dict) and type(mark.get("count")) is int}
+
+
+def _mark(older):
+    return {"count": older["count"], "first_seen": older.get("first_seen")}
 
 
 def _crash_signature(error, file, function):
@@ -355,9 +361,11 @@ def _signature_by_function(record):
 
 
 def _join(record, older, counted):
-    """Add to `record` the reports of `older`, another record of its crash, of
-    which `counted` are in it already. A smaller `older` was begun anew."""
-    record["count"] += older["count"] - (counted if counted <= older["count"] else 0)
+    """Add to `record` the reports of `older`, another record of its crash.
+    `counted` is the mark of those that are in it already, None when none are.
+    A smaller count or another `first_seen` shows that `older` was begun anew."""
+    known = counted and counted["first_seen"] == older.get("first_seen") and counted["count"] <= older["count"]
+    record["count"] += older["count"] - (counted["count"] if known else 0)
     first, second = sorted((record, older), key=lambda one: str(one.get("first_seen")))
     record["version"] = first.get("version") or second.get("version")
     record["first_seen"] = first.get("first_seen")
@@ -366,13 +374,15 @@ def _join(record, older, counted):
 
 
 def _join_older(directory, fp, record, pauses, stop):
-    """`(record, joined)`: the record of the crash `fp` with every record that
-    names this crash by line joined to it, and `{file: reports}` of those
-    records. A file named in `joining` was counted before: its writer ended, or
-    was refused, before the file was removed. The search ends at the time
-    `stop`, and a later crash joins the records it did not reach."""
+    """`(record, joined, unread)`: the record of the crash `fp` with every
+    record that names this crash by line joined to it, `{file: record}` of
+    those records, and the marks of the files that were counted before and not
+    read now. A file is counted and still there when its writer ended, or was
+    refused, before removing it. The search ends at the time `stop`, and a later
+    crash joins the records it did not reach."""
     joined = {}
     counted = _joining(record)
+    unread = dict(counted)
     for path in sorted(directory.glob("*.json")):
         if time.monotonic() > stop:
             break
@@ -380,16 +390,17 @@ def _join_older(directory, fp, record, pauses, stop):
             older = _read(path, pauses)
         except (OSError, ValueError):
             continue
+        unread.pop(path.stem, None)
         signature = _signature_by_function(older)
         if signature is None or fingerprint(_clean(older.get("command")), _clean(signature)) != fp:
             continue
-        joined[path] = older["count"]
+        joined[path] = older
         if record is None:
             record = {**older, "was": path.stem}
         else:
-            _join(record, older, counted.get(path.stem, 0))
+            _join(record, older, counted.get(path.stem))
             record["was"] = " ".join(dict.fromkeys([*_was(record), path.stem]))
-    return record, joined
+    return record, joined, {name: mark for name, mark in unread.items() if (directory / f"{name}.json").exists()}
 
 
 def capture(vault_root, command, signature, detail, version=None, is_crash=False):
@@ -407,7 +418,7 @@ def capture(vault_root, command, signature, detail, version=None, is_crash=False
         pauses = _pauses()
         record, joined = _read_or_set_aside(path, pauses), {}
         if is_crash:
-            record, joined = _join_older(directory, fp, record, pauses, stop)
+            record, joined, unread = _join_older(directory, fp, record, pauses, stop)
         now = _now()
         if record is None:
             record = {"detail": detail, "version": version, "count": 0, "first_seen": now,
@@ -424,14 +435,16 @@ def capture(vault_root, command, signature, detail, version=None, is_crash=False
             "last_seen": now,
         }
         if is_crash:
-            record["joining"] = {older.stem: count for older, count in joined.items()}
+            record["joining"] = {**unread, **{file.stem: _mark(older) for file, older in joined.items()}}
         _write(path, record)
-        for older in joined:
-            with contextlib.suppress(OSError):
-                older.unlink()
+        for file, older in joined.items():
+            with contextlib.suppress(OSError, ValueError):
+                # A Compass that takes no lock may have added a report since.
+                if _read(file, pauses) == older:
+                    file.unlink()
         if joined:
-            left = {older.stem: count for older, count in joined.items() if older.exists()}
-            _write(path, {**record, "joining": left})
+            left = {file.stem: _mark(older) for file, older in joined.items() if file.exists()}
+            _write(path, {**record, "joining": {**unread, **left}})
     return fp
 
 

@@ -125,12 +125,13 @@ def _issue_body(bug):
     # A code block ends only at a run of backticks as long as its fence.
     longest = max(map(len, re.findall("`+", detail)), default=0)
     fence = "`" * max(3, longest + 1)
+    first, last = _one_line(str(bug.get("first_seen"))), _one_line(str(bug.get("last_seen")))
     command = _one_line(bug.get("command")).replace("`", "'")
     return (
         "Auto-reported by `compass file-bugs`.\n\n"
         f"- fingerprint: `{bug['fingerprint']}`\n"
         f"- command: `{command}`\n"
-        f"- occurrences: {bug.get('count', 1)} (first {bug.get('first_seen')}, last {bug.get('last_seen')})\n"
+        f"- occurrences: {bug.get('count', 1)} (first {first}, last {last})\n"
         f"- compass version: {_one_line(str(bug.get('version')))}\n\n"
         f"{fence}\n{detail}\n{fence}\n"
     )

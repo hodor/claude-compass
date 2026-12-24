@@ -1,8 +1,6 @@
-"""Tests for faults of the bug store and of the road to GitHub.
-
-Each one states the behavior the plan or a docstring promises. The file runs
-from `plugin/cli/tests`, beside `test_bugs_report_road.py`, whose fixtures it
-uses.
+"""Tests for faults of the bug store and of the road to GitHub that need a
+rare state: input typed ahead, a removed worktree, an older name, a file that
+stays or cannot be opened, and text that GitHub or a terminal does not take.
 """
 
 import json

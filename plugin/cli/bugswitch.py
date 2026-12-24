@@ -8,7 +8,6 @@ folder, mean off. For `asks_before_post` only a missing file means off, so a
 switch that cannot be used never lets a public post through unasked.
 """
 
-import contextlib
 import json
 import os
 import sys
@@ -76,33 +75,42 @@ def has_terminal():
 
 def _drop_typed_input():
     """Empty the terminal's input, so that an answer is typed after the
-    question. A standard input with no file behind it is left as it is."""
-    with contextlib.suppress(OSError, ValueError):
+    question. Whether that was possible; a standard input with no file behind
+    it holds nothing to empty."""
+    try:
         handle = sys.stdin.fileno()
-        if sys.platform == "win32":
-            import ctypes
-            import msvcrt
+    except (OSError, ValueError):
+        return True
+    if sys.platform == "win32":
+        import ctypes
+        import msvcrt
+        try:
             console = os.open("CONIN$", os.O_RDWR)
-            try:
-                ctypes.windll.kernel32.FlushConsoleInputBuffer(ctypes.c_void_p(msvcrt.get_osfhandle(console)))
-            finally:
-                os.close(console)
-        else:
-            import termios
-            termios.tcflush(handle, termios.TCIFLUSH)
+        except OSError:
+            return False
+        try:
+            return bool(ctypes.windll.kernel32.FlushConsoleInputBuffer(ctypes.c_void_p(msvcrt.get_osfhandle(console))))
+        finally:
+            os.close(console)
+    import termios
+    try:
+        termios.tcflush(handle, termios.TCIFLUSH)
+    except termios.error:
+        return False
+    return True
 
 
 def ask(question):
-    """Print `question` and read one line typed after it. True when the line is `yes`, False
-    for any other line, None when no person can answer: standard input is no
-    terminal, or it ends at the question, as the null device of Windows does
-    while it reports a terminal."""
+    """Print `question` and read one line typed after it. True when the line is
+    `yes`, False for any other line, None when no person can answer: standard
+    input is no terminal, its waiting input cannot be emptied, or it ends at
+    the question, as the null device of Windows does while it reports a
+    terminal."""
     if not has_terminal():
         return None
     sys.stdout.write(question)
     sys.stdout.flush()
-    _drop_typed_input()
-    line = sys.stdin.readline()
+    line = sys.stdin.readline() if _drop_typed_input() else ""
     if not line:
         sys.stdout.write("\n")
         return None
