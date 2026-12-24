@@ -305,6 +305,9 @@ struct Server {
     /// Whether a proved attach arrived, from which on a process with no project
     /// ends.
     used: bool,
+    /// When a process that inherited projects counts as used with no attach: the
+    /// release time, which leaves its client's attach time to arrive.
+    used_at: Option<Instant>,
     times: Times,
     folders: Folders,
     /// Set once the process is ending: the time by which the loop ends.
@@ -1160,6 +1163,10 @@ impl Server {
         if self.handover.is_none() && self.pending.retry_at().is_some_and(|at| at <= now) {
             self.start_pending();
         }
+        if self.used_at.is_some_and(|at| at <= now) {
+            self.used_at = None;
+            self.used = true;
+        }
         if self.record_at.is_some_and(|at| at <= now) {
             self.keep_record();
         }
@@ -1200,6 +1207,7 @@ impl Server {
             .chain(self.handover.filter(|_| self.end_by.is_none()))
             .chain(self.pending.retry_at().filter(|_| self.handover.is_none()))
             .chain(self.drop_pending_at)
+            .chain(self.used_at)
             .chain(self.record_at.filter(|_| self.end_by.is_none()))
             .chain(self.end_by)
             .min();
@@ -1260,6 +1268,7 @@ fn serve_until_end(home: &Path, options: Options) -> io::Result<()> {
         pending: Pending::new(records::read_handover(home)),
         drop_pending_at: None,
         record_at: None,
+        used_at: None,
         secret: proof::new_secret()?,
         challenges: Challenges::new()?,
         table,
@@ -1274,6 +1283,7 @@ fn serve_until_end(home: &Path, options: Options) -> io::Result<()> {
         end_by: None,
     };
     server.listen(MAIN, options.port, socket)?;
+    server.used_at = (!server.pending.is_empty()).then(|| Instant::now() + server.times.release);
     server.write_record()?;
     server.start_pending();
 
