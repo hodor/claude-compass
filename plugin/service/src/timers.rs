@@ -70,7 +70,8 @@ pub struct Clock {
     age_at: Option<Instant>,
     /// Whether a reading of the reviews is awaited.
     reading: bool,
-    /// Whether the reviews could not be read when the release time was last over.
+    /// Whether the reviews could not be read when the release time was last over,
+    /// nor since.
     was_unread: bool,
 }
 
@@ -109,6 +110,7 @@ impl Clock {
         self.release_at = Some(now + times.release);
         self.age_at = None;
         self.reading = true;
+        self.was_unread = false;
     }
 
     /// The reviews are being read again for a timer that is due.
@@ -120,6 +122,7 @@ impl Clock {
     /// project is to be released. A project with a page takes nothing from it.
     pub fn read(&mut self, now: Instant, times: Times, open: Option<Open>) -> bool {
         self.reading = false;
+        self.was_unread &= matches!(open, None | Some(Open::Unread));
         if self.pages > 0 || self.release_at.is_none() {
             return false;
         }
@@ -162,9 +165,7 @@ impl Clock {
     fn expire(&mut self, now: Instant, times: Times, open: Open) -> bool {
         let due = self.release_at.is_some_and(|at| at <= now);
         let was_unread = self.was_unread;
-        if due {
-            self.was_unread = matches!(open, Open::Unread);
-        }
+        self.was_unread |= due && matches!(open, Open::Unread);
         match open {
             // The folder may be away for a moment, so the project stays for one more
             // release time.
@@ -223,6 +224,9 @@ mod tests {
         assert!(!read(2, Open::Reviews(None)));
         assert!(!read(3, Open::Unread), "it was read in between");
         assert!(read(4, Open::Unread));
+        clock.start_release(at(4), times);
+        assert!(!clock.read(at(4), times, Some(Open::Reviews(None))));
+        assert!(!clock.read(at(5), times, Some(Open::Unread)), "it was read as the release time began");
     }
 
     #[test]

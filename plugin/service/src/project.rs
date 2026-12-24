@@ -753,10 +753,9 @@ pub struct Memory {
     /// The review files as they were parsed, each read again once it changed.
     pub files: Project,
     pub list: WaitingList,
-    #[allow(dead_code)]
     pub viewers: Viewers,
     /// The names of the files of the review folder that changed since a job took
-    /// them from here; an empty name says that any file may have.
+    /// them from here, and `PAGES`; an empty name says that any file may have.
     pub changed: Vec<String>,
 }
 

@@ -132,7 +132,8 @@ struct Served {
     review: Option<PathBuf>,
     /// What the worker keeps, while no job has it.
     memory: Option<Box<Memory>>,
-    /// The files of the review folder that changed since a job was told.
+    /// The files of the review folder that changed since a job was told, and
+    /// `PAGES`.
     changed: Vec<String>,
     /// The reviews that changed last, whose checks come first.
     first: Vec<String>,
@@ -1125,6 +1126,10 @@ impl Server {
             if wakes {
                 self.guarded(port, |server| server.want_checks(port, |_| true));
             }
+            // While no job has the memory, none waits for it either.
+            if let Some(memory) = self.projects.get_mut(&port).and_then(|project| project.memory.as_mut()) {
+                memory.viewers.kept.rest();
+            }
         }
     }
 
@@ -1169,10 +1174,6 @@ impl Server {
                     self.take_news(token, port, found);
                 }
                 self.push_checks(port);
-                // The memory is here only when no further job has it.
-                if let Some(memory) = self.projects.get_mut(&port).and_then(|project| project.memory.as_mut()) {
-                    memory.viewers.kept.rest();
-                }
             }
             Some(Done::Left) => {}
             done => self.take_answer(ended.token, done),
@@ -1377,9 +1378,8 @@ impl Server {
                 for port in reviewed {
                     if let Some(project) = self.projects.get_mut(&port) {
                         note_change(&mut project.changed, name.clone());
-                        if let Some((review, _)) = name.split_once('.')
-                            && !project.first.iter().any(|held| held == review)
-                        {
+                        if let Some((review, _)) = name.split_once('.') {
+                            project.first.retain(|held| held != review);
                             project.first.truncate(FIRST_REVIEWS - 1);
                             project.first.insert(0, review.to_string());
                         }

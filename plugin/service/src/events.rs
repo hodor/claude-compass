@@ -14,7 +14,7 @@ use std::{fs, io, iter, mem};
 use sha2::{Digest, Sha256};
 
 use crate::http::{Head, write_head, write_stream_head};
-use crate::project::{Memory, PAGES, next_serial};
+use crate::project::{Memory, PAGES, next_serial, note_change};
 use crate::pyvalue::{Form, Value, dumps, loads, to_os, write_string};
 use crate::routes::{Access, Body, Call, Check, Ground, Hold, Lane, News, Route, Served, Shape};
 use crate::server::{Answer, decode_query};
@@ -88,7 +88,7 @@ fn open_stream(call: &mut Call<'_>) -> Result<Served, Answer> {
     // The questions on the pages of an answered review change with no file of
     // the review folder.
     let Memory { files, list, .. } = &mut *ground.memory;
-    ground.wakes |= list.version() > 0 && list.catch_up(files, true);
+    ground.wakes |= list.version() > 0 && (list.catch_up(files, true) || list.is_unlisted());
     let position = address.position.parse().map_err(|_| Answer::refusal(400))?;
     let served = read_field(&call.request.query, "page").filter(|hash| is_hash(hash));
     let document = served.and_then(|served| {
@@ -176,11 +176,16 @@ impl Kept {
     /// Keeps the changed files `names` until the review folder, which could not be
     /// listed now, can be, and returns the time until the next look.
     fn hold_back(&mut self, mut names: Vec<String>) -> Duration {
-        names.extend(self.unread.take().into_iter().flat_map(|(unread, _)| unread));
+        self.take_unread(&mut names);
         let pause = self.pause.next(true).unwrap_or_default();
         self.is_unlisted = true;
         self.unread = Some((names, Instant::now() + pause));
         pause
+    }
+
+    /// Adds the files that could not be read to the changed files `names`.
+    fn take_unread(&mut self, names: &mut Vec<String>) {
+        self.unread.take().into_iter().flat_map(|(unread, _)| unread).for_each(|name| note_change(names, name));
     }
 
     /// The seconds until what could not be read is read again.
@@ -234,9 +239,9 @@ struct FolderLook {
     /// Whether the waiting list took in the pages of the answered reviews.
     has_caught_up: bool,
     reviews: Vec<ReviewLook>,
-    /// The `replies` message of each notes file, for the pages that know every
-    /// note by its id in the file.
-    replies: Vec<(String, Arc<str>)>,
+    /// The `replies` message of the notes of each hash, for the pages that know
+    /// every note by its id in the file.
+    replies: Vec<(u64, Arc<str>)>,
 }
 
 impl FolderLook {
@@ -255,8 +260,8 @@ impl FolderLook {
         {
             return Err(left);
         }
-        if let Some((unread, _)) = kept.unread.take_if(|(_, at)| *at <= Instant::now()) {
-            names.extend(unread);
+        if kept.unread.as_ref().is_some_and(|(_, at)| *at <= Instant::now()) {
+            kept.take_unread(&mut names);
         }
         let now = files.now();
         if names.is_empty() && kept.next_end <= now {
@@ -279,7 +284,7 @@ impl FolderLook {
             kept.pause = Pause::default();
         }
         if is_new {
-            kept.unread.take().into_iter().for_each(|(unread, _)| names.extend(unread));
+            kept.take_unread(&mut names);
             files.forget(names.iter().map(String::as_str));
             kept.keep_unread(files.review_folder(), names.clone());
         }
@@ -289,7 +294,8 @@ impl FolderLook {
         if !names.is_empty() {
             kept.is_behind = false;
             list.take_changes(files, names.iter().map(String::as_str));
-            let Ok((open, _)) = files.list_open() else {
+            let open = if list.is_unlisted() { None } else { files.list_open().ok() };
+            let Some((open, _)) = open else {
                 return Err(kept.hold_back(names));
             };
             let is_open = |id: &str| open.iter().any(|(held, _)| held == id);
@@ -306,7 +312,8 @@ impl FolderLook {
         let age = self.at.elapsed();
         let is_due = |again: Option<f64>| again.is_some_and(|again| again <= age.as_secs_f64());
         let lasts = |review: &ReviewLook| {
-            !is_due(review.status.get().and_then(|(_, again)| *again)) && (!review.is_unread.get() || age < HELD_PAUSE)
+            let is_whole = !review.is_unread.get() && review.is_held.get() != Some(&true);
+            !is_due(review.status.get().and_then(|(_, again)| *again)) && (is_whole || age < HELD_PAUSE)
         };
         age < LOOK_LASTS && self.reviews.iter().all(lasts)
     }
@@ -322,14 +329,14 @@ fn find_review<'a>(reviews: &'a mut Vec<ReviewLook>, id: &str) -> &'a ReviewLook
     &reviews[at]
 }
 
-/// The `replies` message of `notes`, those of the file `file`, which `replies`
-/// keeps.
-fn tell_replies(replies: &mut Vec<(String, Arc<str>)>, file: &str, notes: Option<&Value>) -> Arc<str> {
-    if let Some((_, message)) = replies.iter().find(|(held, _)| held == file) {
+/// The `replies` message of `notes`, those of a file whose hash is `said`, which
+/// `replies` keeps.
+fn tell_replies(replies: &mut Vec<(u64, Arc<str>)>, said: u64, notes: Option<&Value>) -> Arc<str> {
+    if let Some((_, message)) = replies.iter().find(|(held, _)| *held == said) {
         return Arc::clone(message);
     }
     let message: Arc<str> = write_replies(notes).into();
-    replies.push((file.to_string(), Arc::clone(&message)));
+    replies.push((said, Arc::clone(&message)));
     message
 }
 
@@ -375,16 +382,20 @@ impl ReviewLook {
     }
 
     fn compass_works(&self, reader: &mut Reader<'_>) -> bool {
-        *self.works.get_or_init(|| reader.compass_works(&self.name))
+        let works = *self.works.get_or_init(|| reader.compass_works(&self.name));
+        self.is_unread(reader);
+        works
     }
 
     /// The state and the number of the human's answers; None when the request
     /// cannot be read.
     fn answer(&self, reader: &mut Reader<'_>) -> Option<(AnswerState, usize)> {
-        *self.answer.get_or_init(|| {
+        let answer = *self.answer.get_or_init(|| {
             let request = reader.request(&self.name)?;
             Some((reader.read_answer_state(&self.name), reader.read_answers(&self.name, &request).files.len()))
-        })
+        });
+        self.is_unread(reader);
+        answer
     }
 
     /// The status that the files say in place of the one Compass wrote.
@@ -393,11 +404,17 @@ impl ReviewLook {
     }
 
     fn status(&self, reader: &mut Reader<'_>) -> &(Option<Shown>, Option<f64>) {
-        self.status.get_or_init(|| reader.judge_status(&self.name))
+        let status = self.status.get_or_init(|| reader.judge_status(&self.name));
+        self.is_unread(reader);
+        status
     }
 
     fn mark(&self, reader: &mut Reader<'_>) -> &str {
-        self.mark.get_or_init(|| reader.mark_bar(&self.name))
+        // The mark holds the status, which says when time alone changes it.
+        self.status(reader);
+        let mark = self.mark.get_or_init(|| reader.mark_bar(&self.name));
+        self.is_unread(reader);
+        mark
     }
 
     /// The seconds until time alone may change the status.
@@ -482,8 +499,8 @@ struct Stream {
 struct Told {
     /// The status, by its mark, and the tour and the proposed moves of the notes.
     status: Mark,
-    /// Whether the page was served with a status.
-    had_status: bool,
+    /// The mark of the status that the page was served with.
+    served: Mark,
     tour: Mark,
     proposals: BTreeSet<Proposal>,
     /// The notes sent, beside those the session knows.
@@ -499,7 +516,7 @@ impl Told {
         let proposals = page.proposals.clone();
         Self {
             status: page.status,
-            had_status: page.status != mark("null"),
+            served: page.status,
             tour: page.tour,
             proposals,
             sent: Known::new(),
@@ -626,13 +643,14 @@ impl Stream {
                 let was_served = || {
                     // A note with no id is known by the text that the page was served with.
                     let path = reader.review.join(to_os(&self.notes));
+                    fault::tick();
                     told.notes.is_none()
                         && page.text.is_some_and(|text| fs::read_to_string(path).is_ok_and(|now| mark(&now) == text))
                 };
                 if holds_more(list, &[&page.known, &told.sent]) && !was_served() {
                     let replies = match renamed {
                         Some(_) => write_replies(notes).into(),
-                        None => tell_replies(messages, &self.notes, notes),
+                        None => tell_replies(messages, said, notes),
                     };
                     say(&mut out, &replies);
                     remember_notes(&mut told.sent, list);
@@ -650,7 +668,7 @@ impl Stream {
         if !is_held {
             let judged = review.judged(&mut reader);
             // A page whose notes were not read keeps the status it was served with.
-            if judged.is_some() || told.notes.is_some() || !told.had_status {
+            if judged.is_some() || told.notes.is_some() || told.status != told.served {
                 let notes = told.notes.clone();
                 let stored = notes.as_ref().and_then(|(body, _)| body.get("status"));
                 told.tell_status(&mut out, judged.or(stored.filter(|status| matches!(status, Value::Dict(_)))));
@@ -741,6 +759,10 @@ impl Bar {
             let is_behind = mem::take(&mut viewers.kept.is_behind);
             ground.wakes |=
                 if is_behind { list.take_changes(files, iter::once("")) } else { list.catch_up(files, true) };
+            if list.is_unlisted() {
+                *has_caught_up = false;
+                return Err(Some(viewers.kept.hold_back(vec![String::new()])));
+            }
         }
         if let Some(news) =
             self.seen.filter(|_| list.version() > 0).and_then(|seen| list.format_news(seen, Some(&self.review)))
@@ -1133,6 +1155,31 @@ mod tests {
         desk.check(&mut stream);
         let (text, ends, _) = desk.check(&mut bar);
         assert!(text.contains(other) && ends && desk.memory.list.count(Some(ID)) == 0, "{text}");
+    }
+
+    #[test]
+    fn what_a_bar_took_into_its_list_still_reaches_the_open_pages() {
+        let mut desk = Desk::new("drawn");
+        desk.put(".notes.0.json", NOTES);
+        let mut stream = desk.open(open_stream, "");
+        desk.check(&mut stream);
+        let seen = desk.memory.list.version();
+        let mut bar = desk.open(open_live, &format!("page=abcdefgh&seen={seen}"));
+        assert_eq!(desk.check(&mut bar).0, "");
+        desk.put(".notes.0.json", &NOTES.replace("\"1\"", "\"3\""));
+        let other = "20200101-101010-abcdef";
+        let request = format!(r#"{{"id": "{other}", "surface": "web", "file": "specs/a.html"}}"#);
+        write_file(&desk.project.vault, &format!("tmp/review/{other}.request.json"), &request);
+        desk.memory.changed.push(format!("{other}.request.json"));
+        for route in crate::bar::ROUTES {
+            let address = Address { id: ID.to_string(), position: String::new(), rest: String::new() };
+            let request = Request { query: "after=0".to_string(), ..Request::default() };
+            let _ = (route.run)(&mut Call { ground: desk.ground(), request, address });
+        }
+        assert!(desk.memory.list.version() > seen, "no route of the bar took the new review in");
+        assert_eq!(desk.hear(&mut stream), ["replies"]);
+        let (text, ends, _) = desk.check(&mut bar);
+        assert!(ends && text.contains(other), "{text}");
     }
 
     #[cfg(windows)]

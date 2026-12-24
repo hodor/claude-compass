@@ -742,8 +742,13 @@ impl Project {
             let Some(stem) = name.strip_suffix(REQUEST) else {
                 continue;
             };
-            match reader.standing(name, stem) {
+            let was_whole = std::mem::replace(&mut reader.is_whole, true);
+            let standing = reader.standing(name, stem);
+            let is_whole = std::mem::replace(&mut reader.is_whole, was_whole);
+            match standing {
                 Standing::Open(ends) => found.push((stem.to_string(), ends)),
+                // With a file that cannot be read now, nothing says that it is over.
+                _ if !is_whole => found.push((stem.to_string(), None)),
                 Standing::Aged(at) => last_aged = Some(last_aged.map_or(at, |last| last.max(at))),
                 Standing::Over => {}
             }

@@ -65,11 +65,18 @@ pub struct WaitingList {
     folder: Option<Option<Meta>>,
     /// Every review of the folder, in the order of its listing.
     held: Vec<Held>,
+    /// Whether the review folder could not be listed at the last look.
+    is_unlisted: bool,
 }
 
 impl WaitingList {
     pub fn version(&self) -> u64 {
         self.version
+    }
+
+    /// Whether the last look failed, so that a change of the folder may be missing.
+    pub fn is_unlisted(&self) -> bool {
+        self.is_unlisted
     }
 
     /// Takes in what changed, and says whether the list did. With `is_watched`,
@@ -107,7 +114,9 @@ impl WaitingList {
         }
         // Looked at first, so that a change during the reading shows.
         let folder = Meta::look(project.review_folder());
-        let listing = project.list_folder().inspect_err(|_| self.folder = None)?;
+        let listing = project.list_folder();
+        self.is_unlisted = listing.is_err();
+        let listing = listing.inspect_err(|_| self.folder = None)?;
         let is_settled = folder.is_none_or(Meta::is_settled);
         let before = self.version;
         let is_whole = self.judge_again(project, &listing);
