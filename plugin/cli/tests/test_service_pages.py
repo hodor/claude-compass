@@ -807,10 +807,12 @@ def test_the_files_of_a_page_are_those_of_the_folder_it_lies_in(open_side, revie
     assert {file: answer.body.decode() if answer.status == 200 else None for file, answer in seen.items()} == rows
 
 
-def test_a_review_that_ends_while_its_notes_are_awaited_is_shown_as_over(open_side, reviews):  # noqa: F811
+@pytest.mark.parametrize("seconds", [0.05, 0.4], ids=["during the wait", "after it"])
+def test_a_review_that_ends_while_its_notes_are_awaited_is_shown_as_over(open_side, reviews, seconds):  # noqa: F811
     """Adversarial where: the wait for a notes file that is half written ends with
     the folder as it was before, and the page of a review closed meanwhile takes
-    answers nobody reads."""
+    answers nobody reads. While the file cannot be read, the answer is the page
+    that loads itself again."""
     rid = write_review(reviews)
     side = open_side(reviews.vault.parent)
     folder = reviewlib.review_dir(side.vault)
@@ -821,12 +823,17 @@ def test_a_review_that_ends_while_its_notes_are_awaited_is_shown_as_over(open_si
         (folder / f"{rid}.closed").write_text("", encoding="utf-8")
         notes.write_text('{"notes": []}', encoding="utf-8")
 
-    writer = threading.Timer(0.4, finish)
+    writer = threading.Timer(seconds, finish)
     writer.start()
     try:
         answer = side.ask("GET", side.page(rid, 0))
+        while answer.status == 503 and writer.is_alive():
+            assert read_state(answer) is None
+            answer = side.ask("GET", side.page(rid, 0))
     finally:
         writer.join()
+    if answer.status == 503:
+        answer = side.ask("GET", side.page(rid, 0))
     assert answer.status == 200
     assert read_state(answer).get("finished") is True
     assert not (folder / f"{rid}.seen").exists()
