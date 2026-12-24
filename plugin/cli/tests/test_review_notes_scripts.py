@@ -4,8 +4,8 @@ the service's own message handler.
 
 The walk is that of `test_review_notes_model.py`, with a tracer field on every note. A post
 is stored, refused, lost on the way, stored with its answer lost, or held for some steps; the
-service goes away and comes back; a page's file changes, so the bar loads the page again when
-nothing waits. After each step no word may be in two notes or in another one, and a note that
+service goes away and comes back; a page's file changes, so the bar loads a new copy of the page
+when nothing waits and, some steps later, puts it in the page's place or keeps the page. After each step no word may be in two notes or in another one, and a note that
 the page calls Saved has its words in the file. At the end, once the bar made its posts again,
 every word that was written is in the file, on every page that shows its note, and, unless the
 service went away in between, each note is where it was last put.
@@ -50,7 +50,7 @@ function loadLayers(plugin) {
     "\nmodule.exports = { kit, startLayer, cardAreas };", file);
   return compiled.exports;
 }
-const kinds = JSON.parse(fs.readFileSync(process.env.KINDS, "utf8")).map((k) => ({ ...k, ...loadLayers(k.plugin) }));
+const kinds = JSON.parse(fs.readFileSync(process.env.KINDS, "utf8")).map((k) => ({ ...k, ...loadLayers(k.plugin), asks: k.relay.includes("compassWritten") }));
 const pages = new Map(), asked = new Map();
 let asks = 0;
 const say = (m) => process.stdout.write(JSON.stringify(m) + "\n");
@@ -70,12 +70,16 @@ const field = (p, id) => inside(p, id, (e) => e.localName === "textarea")[0];
 const ops = {
   open(a) {
     const kind = kinds[a.kind];
-    const p = { asked: 0, held: null };
+    const p = { asked: 0, held: null, written: null };
     p.bar = pageInBar({ host: kind.host, relay: kind.relay, state: a.state, fetch: (url, init) => new Promise((resolve, reject) => {
       asks += 1; p.asked += 1;
       asked.set(asks, { p, resolve, reject });
-      say({ ask: asks, page: a.page, message: JSON.parse(init.body) });
+      say({ ask: asks, page: a.page, message: init.body ? JSON.parse(init.body) : { type: "ping" } });
     }) });
+    // The bar notes what the page wrote so far when the page asks for its new copy.
+    p.bar.barWindow.addEventListener("message", (event) => {
+      if (event.data.type === "compass-reload") p.written = kind.asks ? p.bar.barWindow.compassWritten(p.bar.frame) : 0;
+    });
     p.layer = kind.startLayer({ options: { saved: a.state.saved, sends: a.state.sends || 0, host: { post: (m) => p.bar.layer.post(m) } } });
     p.bar.layer.listen((m) => p.layer.layer.receive(m));
     pages.set(a.page, p);
@@ -95,6 +99,13 @@ const ops = {
   tick(a, p) { for (const t of p.bar.barTimers.splice(0)) t.fn(); },
   release(a, p) { const h = p.held; p.held = null; if (h) { p.asked += 1; h(a.reply); } },
   leave(a, p) { p.bar.leave(); },
+  async swap(a, p) {
+    const written = p.written;
+    p.written = null;
+    // A bar of an older version puts the new copy in the page's place without asking.
+    if (!p.bar.barWindow.compassLeave) return "goes";
+    return new Promise((done) => p.bar.barWindow.compassLeave(p.bar.frame, written, () => done("goes"), () => done("stays")));
+  },
   look() {},
 };
 function answer(entry, reply) {
@@ -115,7 +126,7 @@ function look(p) {
       save: e.getAttribute("data-save"), offer: inside(p, id, (x) => hasClass(x, "cn-proposal") && !x.hidden).length > 0 };
   }
   return { notes, box: p.bar.box(), waits: p.bar.barTimers.length, held: !!p.held,
-    reloads: p.bar.toBar.filter((m) => m.type === "compass-reload").length };
+    asks: p.written !== null };
 }
 require("readline").createInterface({ input: process.stdin }).on("line", async (line) => {
   const a = JSON.parse(line);
@@ -123,7 +134,7 @@ require("readline").createInterface({ input: process.stdin }).on("line", async (
   let out = null;
   try {
     if (a.op !== "open" && a.now) pages.get(a.page).layer.clock.set(a.now);
-    out = ops[a.op](a, pages.get(a.page));
+    out = await ops[a.op](a, pages.get(a.page));
     const p = pages.get(a.page);
     await quiet(p);
     say({ done: true, out: out === undefined ? null : out, look: look(p) });
@@ -177,7 +188,12 @@ class Tabs:
 
     def close(self):
         self.node.stdin.close()
-        self.node.wait(20)
+        try:
+            self.node.wait(5)
+        except subprocess.TimeoutExpired:
+            # A walk that ended while a post waited for its answer leaves the process waiting too.
+            self.node.kill()
+            self.node.wait(20)
         self.node.stdout.close()
 
 
@@ -197,7 +213,10 @@ class Tab:
         self.view, saved = walk.host.load(walk.rng)
         self.uids = {n["id"]: n["uid"] for n in saved["notes"]}
         self.told = {n["id"]: {"place": place_of(n), "resolved": n["resolved"]} for n in saved["notes"]}
-        self.typed, self.waiting, self.stale, self.send_held = {}, None, False, False
+        # `copy` is the new copy of the page that has loaded and is not shown yet.
+        self.typed, self.waiting, self.stale, self.copy = {}, None, False, None
+        # The half typed texts the page was loaded with and those typed on it.
+        self.had = {*(saved.get("drafts") or {}).values(), saved.get("draft") or ""}
         state = {"saved": {k: saved.get(k) for k in ("notes", "drafts", "draft", "draft_note", "status")}, "page": "b" * 64}
         if kind == 0:
             state["view"] = self.view
@@ -207,6 +226,8 @@ class Tab:
 
     def do(self, op, **step):
         self.walk.count += 1
+        if op == "type":
+            self.had.add(step["text"])
         now = int(model.START.timestamp() * 1000) + 500 * 86400000 + self.walk.count * 100000
         out, self.look = self.walk.tabs.run(self.take, op=op, page=self.key, now=now, **step)
         return out
@@ -227,9 +248,9 @@ class Tab:
             note["uid"] = self.uids[note["id"]]
             for said in note["messages"]:
                 self.walk.text_at[(said["author"], said["at"])] = said["text"]
+        if message["type"] == "ping":
+            return {"status": 0 if self.walk.down else 200, "body": {}}
         fate = self.walk.fate(message)
-        # A refused send is not made again, and holds the load of a changed page until the next post.
-        self.send_held |= message["type"] == "send"
         if fate == "refused":
             return {"status": self.walk.rng.choice((409, 503)), "body": {"error": "refused"}}
         if fate == "lost":
@@ -258,7 +279,7 @@ class Tab:
                 self.told[note["id"]] = now
                 walk.put.setdefault(note["uid"], {}).update({k: v for k, v in now.items() if before.get(k) != v})
         elif status == 200 and message["type"] == "draft":
-            walk.drafts[self.uids[message["note"]]] = message["text"]
+            walk.take_draft(self, message)
         elif status == 200 and message["type"] == "send":
             missing = {m["text"] for n in message.get("of", []) for m in n["messages"] if m["author"] == "human"} - walk.gone
             if missing - set(walk.texts()):
@@ -273,11 +294,24 @@ class ScriptWalk(model.Walk):
         self.count, self.log, self.down, self.calm = 0, ["start"], False, False
         self.stored, self.gone, self.said, self.text_at = set(), set(), set(), {}
         self.forgets, self.forgot = forgets, False
+        self.drafts_by = {}
         self.put, self.drafts, self.bare, self.at_once = {}, {}, True, False
         self.pages = [Tab(self) for _ in range(pages or self.rng.randint(1, 3))]
         if older:
             self.pages.append(Tab(self, kind=1))
             host.restart()
+
+    def take_draft(self, page, message):
+        """The draft a note has after `message`. One with no text clears what the page itself wrote,
+        and of the texts of other pages only one the message lists; a page that lists none clears any."""
+        uid, text = page.uids[message["note"]], message["text"]
+        never_had = set(message.get("clears", ())) - page.had
+        if never_had:
+            raise model.Broken(f"the page lists {never_had}, which it was not loaded with and nobody typed on it")
+        by_another = self.drafts_by.get(uid) not in (None, page)
+        if not text and "clears" in message and by_another and self.drafts.get(uid) not in message["clears"]:
+            return
+        self.drafts[uid], self.drafts_by[uid] = text, page if text else None
 
     # -- the way to the service ---------------------------------------------------
 
@@ -304,10 +338,22 @@ class ScriptWalk(model.Walk):
 
     def step(self):
         super().step()
+        self.swap_pages(lambda page: self.rng.random() < 0.4)
+
+    def swap_pages(self, decides):
+        """Load a new copy for each page that asks for one, and where `decides(page)` let the bar
+        put it in the page's place."""
         for page in list(self.pages):
-            if page.look["reloads"]:
-                self.log.append(f"p{self.pages.index(page)} loads again by itself")
-                self.load_again(page)
+            if page.look["asks"] and not page.copy and not self.down:
+                page.copy = Tab(self, page.kind)
+            if page.copy and decides(page):
+                went = page.do("swap")
+                self.log.append(f"p{self.pages.index(page)} {went}")
+                if went == "goes":
+                    self.load_again(page)
+                else:
+                    page.copy.do("leave")
+                    page.copy = None
 
     def load_again(self, page):
         """The page is loaded again: nothing that was written on it may be only there."""
@@ -322,7 +368,7 @@ class ScriptWalk(model.Walk):
             if typed and uid in ids and self.last_typist.get(uid) is page and body.get("drafts", {}).get(ids.get(uid)) != typed:
                 raise model.Broken(f"after {self.log[-1]!r}: the half typed {typed!r} is on no page and in no file")
         page.do("leave")
-        self.pages[self.pages.index(page)] = Tab(self, page.kind)
+        self.pages[self.pages.index(page)] = page.copy or Tab(self, page.kind)
 
     last_typist = None
 
@@ -347,9 +393,7 @@ class ScriptWalk(model.Walk):
         page.do("say", id=note_id, text=text)
 
     def note(self, page):
-        note_id = self.mark(page)
-        if not page.look["reloads"]:
-            self.write(page, note_id)
+        self.write(page, self.mark(page))
 
     def say(self, page):
         note_id = self.choose(page)
@@ -426,6 +470,8 @@ class ScriptWalk(model.Walk):
             self.down = True
             for page in self.pages:
                 page.do("away")
+                if page.copy:
+                    page.copy.do("away")
 
     def back(self, _):
         if self.down:
@@ -435,6 +481,9 @@ class ScriptWalk(model.Walk):
                 self.host.restart()
             for page in self.rng.sample(self.pages, len(self.pages)):
                 page.do("back")
+            for page in self.pages:
+                if page.copy:
+                    page.copy.do("back")
 
     def restart(self, page):
         self.leave(page)
@@ -448,6 +497,9 @@ class ScriptWalk(model.Walk):
     def reload(self, page):
         """The person loads a page again that says all is saved."""
         if not self.down and page.is_quiet():
+            if page.copy:
+                page.copy.do("leave")
+                page.copy = None
             self.load_again(page)
 
     # -- the judge ----------------------------------------------------------------------
@@ -477,21 +529,17 @@ class ScriptWalk(model.Walk):
             for page in list(self.pages):
                 page.release()
                 page.do("tick")
-                if page.look["reloads"]:
-                    self.load_again(page)
+            self.swap_pages(lambda page: True)
         self.check("settle")
         texts, body = set(self.texts()), {n["uid"]: n for n in self.host.body()["notes"]}
         lost = self.said - texts - self.gone
         if lost:
             raise model.Broken(f"the words {lost} were written and are in no file")
         for number, page in enumerate(self.pages):
-            if not page.is_quiet() and not page.send_held:
+            if not page.is_quiet():
                 raise model.Broken(f"page {number} still says {page.look}")
-            if page.stale and not page.send_held:
-                raise model.Broken(f"page {number} has changed and was not loaded again")
             if page.stale:
-                # It hears nothing until it loads again.
-                continue
+                raise model.Broken(f"page {number} has changed and was not loaded again")
             self.hear(page)
             for note_id, note in page.look["notes"].items():
                 held = body[page.uids[note_id]]
