@@ -56,7 +56,8 @@ thread_local! {
 /// Whom a thread works for, which says where its panic is written.
 #[derive(Clone)]
 pub enum Context {
-    /// No `guard` covers the thread: its panic ends the process.
+    /// No `guard` covers the thread: its panic ends the process, where
+    /// `ends_process` says so.
     Outside,
     /// A thread that serves every project.
     Service,
@@ -320,11 +321,19 @@ fn on_panic(info: &PanicHookInfo<'_>) {
                 Err(TryLockError::Poisoned(held)) => note(&mut held.into_inner(), &message, &place),
                 Err(TryLockError::WouldBlock) => write_fault(&message, &place, 1),
             }
-            if matches!(context, Context::Outside) {
+            if matches!(context, Context::Outside) && ends_process(thread::current().name()) {
                 process::exit(1);
             }
         }
     }
+}
+
+/// Whether a panic on the thread `name`, which no `guard` covers, ends the
+/// process. The thread of `notify`'s inotify watcher ends alone: the folder
+/// watch finds its watcher gone and starts another. A dead FSEvents thread
+/// leaves its watcher looking alive, so its panic ends the process.
+pub fn ends_process(name: Option<&str>) -> bool {
+    name != Some("notify-rs inotify loop")
 }
 
 /// Writes every panic of the process from here on, with the month's log in the
@@ -449,4 +458,17 @@ pub mod inject {
     pub fn at_attach(_: &Path) {}
     pub fn at_serve(_: &Path) {}
     pub fn at_timer(_: &Path) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ends_process;
+
+    #[test]
+    fn only_a_panic_of_the_inotify_thread_leaves_the_process_running() {
+        assert!(!ends_process(Some("notify-rs inotify loop")));
+        for name in [Some("notify-rs fsevents loop"), Some("main"), None] {
+            assert!(ends_process(name), "{name:?}");
+        }
+    }
 }

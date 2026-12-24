@@ -34,8 +34,8 @@ struct Folder {
 /// The folders that are held, each watched once however many hold it. A folder
 /// that is removed, or that cannot be watched, is tried every second until the
 /// watch is in place or nothing holds it. The watch thread starts with the
-/// first folder held, and one that ended on an error is replaced when a watch
-/// is next needed.
+/// first folder held. The folders of a watcher that ended on an error are lost,
+/// and a new one watches them.
 pub struct Folders {
     waker: Arc<Waker>,
     watcher: Option<Watcher>,
@@ -141,6 +141,15 @@ impl Folders {
                     if folder.retry_at.is_none() {
                         tell(path, Told::Lost);
                     }
+                    folder.retry_at = Some(Instant::now() + REWATCH);
+                }
+            }
+        }
+        // Its watches ended with it, whether or not it told of them.
+        if watcher.is_gone() {
+            for (path, folder) in &mut self.held {
+                if folder.retry_at.is_none() {
+                    tell(path, Told::Lost);
                     folder.retry_at = Some(Instant::now() + REWATCH);
                 }
             }
@@ -610,12 +619,15 @@ mod portable {
                 // The system dropped records: any watched folder may have changed.
                 tell_any_file(&self.known, &self.changes, None);
             }
-            let mut known = lock(&self.known);
             let renamed = matches!(event.kind, EventKind::Modify(ModifyKind::Name(_)));
             for path in &event.paths {
+                let watched = lock(&self.known).contains_key(path);
                 // The folder itself was removed or renamed, and the folders
-                // under it went with it.
-                if known.contains_key(path) && (event.kind.is_remove() || renamed || !path.is_dir()) {
+                // under it went with it. A folder that does not answer is
+                // looked at with no lock held.
+                let over = watched && (event.kind.is_remove() || renamed || !path.is_dir());
+                let mut known = lock(&self.known);
+                if over {
                     known.retain(|folder, indexes| {
                         let gone = folder.starts_with(path);
                         if gone {
@@ -644,6 +656,11 @@ mod portable {
             if matches!(event.kind, EventKind::Access(_)) {
                 return;
             }
+            #[cfg(all(test, target_os = "linux"))]
+            if event.paths.iter().any(|path| path.ends_with(DEADLY)) {
+                *DIED_ON.lock().unwrap_or_else(PoisonError::into_inner) = thread::current().name().map(str::to_string);
+                panic!("the test ends notify's thread");
+            }
             if fault::guard(Context::Service, || self.tell(&event)).is_none() {
                 // The event is half told: any watched folder may have changed.
                 tell_any_file(&self.known, &self.changes, None);
@@ -653,15 +670,19 @@ mod portable {
     }
 
     impl Drop for Teller {
-        /// Nothing is watched any more, so each folder still watched is lost.
+        /// Nothing is watched any more.
         fn drop(&mut self) {
             self.gone.store(true, Ordering::Release);
-            for index in lock(&self.known).drain().flat_map(|(_, indexes)| indexes) {
-                let _ = self.changes.send((index, Change::Lost));
-            }
             let _ = self.waker.wake();
         }
     }
+
+    /// A file whose change ends `notify`'s thread in a test build, and the name
+    /// of the thread it ended.
+    #[cfg(all(test, target_os = "linux"))]
+    pub const DEADLY: &str = "ends-notify-thread";
+    #[cfg(all(test, target_os = "linux"))]
+    pub static DIED_ON: Mutex<Option<String>> = Mutex::new(None);
 
     /// Says of each watch but `except` that any file of its folder may have
     /// changed.
@@ -810,20 +831,18 @@ mod portable {
                 waker: Arc::clone(&waker),
                 gone: Arc::clone(&gone),
             };
+            let ended = Arc::clone(&gone);
             let inner = notify::recommended_watcher(teller).map_err(io::Error::other)?;
             let placed = HashMap::new();
             let mut system = System { inner, known, placed, changes: queue, waker, stopped: false };
-            // Whatever ends the thread drops the system's watcher, and with it
-            // the `Teller`, which reports the folders lost.
             let thread = thread::Builder::new().name("watch".into()).spawn(move || {
                 fault::guard(Context::Service, || system.serve(&command_queue));
-                // A watch still asked for is never put in place.
-                for command in command_queue.try_iter() {
-                    if let Command::Add { index, .. } = command {
-                        let _ = system.changes.send((index, Change::Lost));
-                    }
-                }
+                // A command sent from here on fails, so its sender knows.
+                drop(command_queue);
+                ended.store(true, Ordering::Release);
                 let _ = system.waker.wake();
+                // `notify` panics on dropping a watcher whose own thread died.
+                fault::guard(Context::Service, move || drop(system));
             })?;
             Ok(Self { commands, changes, thread, gone, late: None })
         }
@@ -885,9 +904,11 @@ mod tests {
 
     use mio::{Events, Poll, Token, Waker};
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     use super::Folders;
     use super::{Change, Watcher};
+    #[cfg(target_os = "linux")]
+    use super::{REWATCH, Told, portable};
 
     struct Rig {
         poll: Poll,
@@ -1038,6 +1059,39 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(moved.exists(), "a handle of the failed thread is still open");
+        rig.end();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_notify_thread_that_dies_leaves_the_process_running_and_its_folders_are_watched_again() {
+        let rig = Rig::new("notify-dies");
+        let (first, second) = (rig.folder("first"), rig.folder("second"));
+        let poll = Poll::new().unwrap();
+        let mut folders = Folders::new(Arc::new(Waker::new(poll.registry(), Token(0)).unwrap()));
+        folders.hold(&first);
+        folders.hold(&second);
+        // What `folders` tells, taken until `wanted` is among it `count` times.
+        let wait = |folders: &mut Folders, wanted: Told, count: usize| {
+            let end = Instant::now() + Duration::from_secs(5);
+            let mut told = 0;
+            while told < count && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(10));
+                folders.take_changes(|_, news| told += usize::from(news == wanted));
+            }
+            assert_eq!(told, count, "{wanted:?}");
+        };
+        write(&first, portable::DEADLY);
+        wait(&mut folders, Told::Lost, 2);
+        let died_on = portable::DIED_ON.lock().unwrap().clone();
+        assert!(!crate::fault::ends_process(died_on.as_deref()), "{died_on:?} would end the service");
+
+        // The watch thread meets the dead watcher while it gives a folder up.
+        folders.release(&second);
+        folders.retry(Instant::now() + REWATCH, |_, _| {});
+        assert_eq!(folders.next_retry(), None, "a folder is left unwatched");
+        write(&first, "after.json");
+        wait(&mut folders, Told::Changed("after.json".to_string()), 1);
         rig.end();
     }
 
