@@ -48,12 +48,12 @@ const RAW_ELEMENTS: [&str; 4] = ["<script", "<style", "<textarea", "<title"];
 /// of a page is its own.
 const CROSS_ORIGIN_READS: [&str; 2] = [".json", ".woff2"];
 
-fn refuse(status: u16, words: &str) -> Answer {
-    Answer::refusal_with(status, words)
+fn not_placed() -> Answer {
+    Answer::refusal_with(404, "the review's documents cannot be placed")
 }
 
-fn not_placed() -> Answer {
-    refuse(404, "the review's documents cannot be placed")
+fn not_found() -> Answer {
+    Answer::refusal_with(404, "not found")
 }
 
 /// The key that the frame of the page at `position` in the bar and the page
@@ -65,13 +65,13 @@ pub fn channel_key(secret: &str, id: &str, position: usize) -> String {
 /// The request file, the request and the position of the page that `address`
 /// names, of a review that may be over.
 fn find_page(reader: &mut Reader<'_>, address: &Address) -> Result<(String, Arc<Request>, usize), Answer> {
-    let (name, request) = reader.find(&address.id).ok_or_else(|| refuse(404, "no such review"))?;
+    let (name, request) = reader.find(&address.id).ok_or_else(|| Answer::refusal_with(404, "no such review"))?;
     let digits = &address.position;
     let is_number = (1..=6).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit());
     let position = digits.parse().ok().filter(|_| is_number);
-    let position: usize = position.ok_or_else(|| refuse(400, "the document index is a number"))?;
+    let position: usize = position.ok_or_else(|| Answer::refusal_with(400, "the document index is a number"))?;
     if position >= request.files.len() || !request.is_page(position) {
-        return Err(refuse(404, "the review has no such page"));
+        return Err(Answer::refusal_with(404, "the review has no such page"));
     }
     Ok((name, request, position))
 }
@@ -89,7 +89,7 @@ fn send_page(call: &mut Call<'_>) -> Result<Served, Answer> {
     let mut reader = files.read(&listing);
     let (name, request, position) = find_page(&mut reader, address)?;
     let path = reader.locate(&request, position).ok_or_else(not_placed)?;
-    let unread = |_| refuse(404, "the page or the note layer cannot be read");
+    let unread = |_| Answer::refusal_with(404, "the page or the note layer cannot be read");
     fault::tick();
     let bytes = fs::read(path).map_err(unread)?;
     let text = String::from_utf8_lossy(&bytes);
@@ -262,13 +262,13 @@ fn take_widgets(body: &mut Value) -> Vec<Value> {
     };
     let has_record = |entry: &Value| matches!(entry.get("record"), Some(Value::Dict(_)));
     let entries = widgets.iter().filter(|(_, entry)| has_record(entry));
-    let mut order: Vec<(String, String)> = entries.map(|(key, entry)| (read_time(entry), key.clone())).collect();
-    order::sort_by(&mut order, |(a, _), (b, _)| codes(a).cmp(codes(b)));
-    order.iter().filter_map(|(_, key)| widgets.get_mut(key)?.take("record")).collect()
+    let mut by_time: Vec<(String, String)> = entries.map(|(key, entry)| (format_at(entry), key.clone())).collect();
+    order::sort_by(&mut by_time, |(a, _), (b, _)| codes(a).cmp(codes(b)));
+    by_time.iter().filter_map(|(_, key)| widgets.get_mut(key)?.take("record")).collect()
 }
 
 /// The `at` of a widget's entry as Python's `str` writes it.
-fn read_time(entry: &Value) -> String {
+fn format_at(entry: &Value) -> String {
     match entry.get("at") {
         None => String::new(),
         Some(Value::Str(at)) => at.clone(),
@@ -284,12 +284,10 @@ fn build_page(text: &str, folder: &Folder, state: Option<String>, scripts: [&str
     let markup = Markup::read(text);
     let open_base = |at| folder.open_file("base.js").map(|file| (at, file));
     let base = markup.find_base_place().map(open_base).transpose()?;
-    let mut opened = Vec::with_capacity(scripts.len());
+    let opened: Vec<File> = scripts.iter().map(|name| folder.open_file(name)).collect::<io::Result<_>>()?;
     let mut size = text.len();
-    for name in scripts {
-        opened.push(folder.open_file(name)?);
-    }
     for file in opened.iter().chain(base.iter().map(|(_, file)| file)) {
+        fault::tick();
         size += file.metadata()?.len() as usize + SCRIPT_OPEN.len() + SCRIPT_CLOSE.len();
     }
     if let Some(state) = &state {
@@ -390,7 +388,7 @@ impl<'a> Markup<'a> {
     }
 
     /// The first character from `at` on that is no space.
-    fn next_word(&self, mut at: usize) -> Option<char> {
+    fn next_char(&self, mut at: usize) -> Option<char> {
         loop {
             let (c, next) = self.step(at)?;
             if !is_space(c) {
@@ -436,7 +434,7 @@ impl<'a> Markup<'a> {
             while let Some((c, next)) = self.step(at).filter(|&(c, _)| c != '>') {
                 if after_space
                     && let Some(length) = match_start(&self.text[at..], "href")
-                    && self.next_word(at + length) == Some('=')
+                    && self.next_char(at + length) == Some('=')
                 {
                     return true;
                 }
@@ -461,7 +459,7 @@ impl<'a> Markup<'a> {
 
     /// Where the last end tag of a body starts, the end of the page with none.
     fn find_body_end(&self) -> usize {
-        let closed = self.find_tags("</body").filter(|&(_, at)| self.next_word(at) == Some('>'));
+        let closed = self.find_tags("</body").filter(|&(_, at)| self.next_char(at) == Some('>'));
         closed.last().map_or(self.text.len(), |(at, _)| at)
     }
 }
@@ -548,7 +546,7 @@ fn find_file(folder: &Path, private: &Path, path: &str) -> Option<PathBuf> {
 /// `GET /r/<id>/<i>/<token>/files/<path>`: a file beside the page, or the part of
 /// it that is asked for.
 fn send_file(call: &mut Call<'_>) -> Result<Served, Answer> {
-    let Call { ground: Ground { project, memory, .. }, address, request: asked, .. } = call;
+    let Call { ground: Ground { project, memory, .. }, address, request: http, .. } = call;
     let files = &mut memory.files;
     files.forget(memory.changed.iter().map(String::as_str));
     let listing = files.list_folder();
@@ -556,13 +554,12 @@ fn send_file(call: &mut Call<'_>) -> Result<Served, Answer> {
     let (_, request, position) = find_page(&mut reader, address)?;
     // A script that sends the page to a place in it asks for its base address,
     // which names no file. The browser carries the place on.
-    if address.rest.is_empty() && asked.fetch_mode.as_deref() == Some("navigate") {
+    if address.rest.is_empty() && http.fetch_mode.as_deref() == Some("navigate") {
         let token = review_token(&project.secret, &address.id);
         let headers = format!("Location: /r/{}/{position}/{token}\r\n", address.id);
         return Ok(Served::Answer(Answer { headers, ..Answer::refusal(303) }));
     }
     let page = reader.locate(&request, position).ok_or_else(not_placed)?;
-    let not_found = || refuse(404, "not found");
     let folder = page.parent().ok_or_else(not_found)?;
     let target = find_file(folder, reader.review, &address.rest).ok_or_else(not_found)?;
     let extension = target.extension().map(|end| format!(".{}", end.to_string_lossy().to_lowercase()));
@@ -573,8 +570,12 @@ fn send_file(call: &mut Call<'_>) -> Result<Served, Answer> {
     let file = File::open(&target).map_err(|_| not_found())?;
     let meta = file.metadata().map_err(|_| not_found())?;
     let size = meta.len();
-    let changed = meta.modified().ok().and_then(|at| at.duration_since(UNIX_EPOCH).ok()).unwrap_or_default();
-    let tag = format!("\"{:x}-{size:x}\"", changed.as_nanos());
+    let changed = match meta.modified().map(|at| at.duration_since(UNIX_EPOCH)) {
+        Ok(Ok(after)) => format!("{:x}", after.as_nanos()),
+        Ok(Err(before)) => format!("-{:x}", before.duration().as_nanos()),
+        Err(_) => "0".to_string(),
+    };
+    let tag = format!("\"{changed}-{size:x}\"");
 
     let mut headers = format!("ETag: {tag}\r\n");
     if CROSS_ORIGIN_READS.contains(&&*extension) {
@@ -582,12 +583,12 @@ fn send_file(call: &mut Call<'_>) -> Result<Served, Answer> {
     }
     // `headers` name the type of a file.
     let answer = |status, headers| Answer { kind: "", cache: "no-cache", headers, ..Answer::refusal(status) };
-    let held = asked.none_match.as_deref().unwrap_or_default();
+    let held = http.none_match.as_deref().unwrap_or_default();
     if held.split(',').map(strip).any(|held| held == tag || held == "*") {
         return Ok(Served::Answer(answer(304, headers)));
     }
-    let is_same = asked.if_range.as_ref().is_none_or(|held| *held == tag);
-    let span = asked.range.as_deref().filter(|_| is_same).map_or(Span::Whole, |line| read_range(line, size));
+    let is_same = http.if_range.as_ref().is_none_or(|held| *held == tag);
+    let span = http.range.as_deref().filter(|_| is_same).map_or(Span::Whole, |line| read_range(line, size));
     let (status, first, count) = match span {
         Span::Whole => (200, 0, size),
         Span::Part(first, last) => {
@@ -613,7 +614,6 @@ fn send_file(call: &mut Call<'_>) -> Result<Served, Answer> {
 /// bytes names, so a browser keeps it for as long as it likes.
 fn send_asset(call: &mut Call<'_>) -> Result<Served, Answer> {
     let name = &call.address.rest;
-    let not_found = || refuse(404, "not found");
     let (digest, extension) = name.split_once('.').ok_or_else(not_found)?;
     let kind = match extension {
         "js" => "text/javascript; charset=utf-8",
