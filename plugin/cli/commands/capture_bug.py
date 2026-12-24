@@ -1,35 +1,72 @@
 """`compass capture-bug "<message>" [--command <name>]` - record a Compass bug.
 
 For an agent or human who notices Compass misbehaving (a CLI quirk, a validate
-false positive, a skill bug) and wants it logged for a GitHub issue. The same
-message dedups to one local record. CLI internal crashes are captured
-automatically; this is the manual entry point. File the queue with
-`compass file-bugs`.
+false positive, a skill bug). The same message dedups to one local record. CLI
+internal crashes are captured automatically; this is the manual entry point.
+
+`compass capture-bug --developer on|off` sets the developer switch of this
+machine (`bugswitch`) after a person at a terminal types yes.
 """
 
-import re
 import sys
 
 import bugs
+import bugswitch
 import vaultlib
 
-
-def _version(vault_root):
-    path = vault_root / "meta" / "plugin.yaml"
-    if path.is_file():
-        match = re.search(r"^\s*version:\s*(\S+)", path.read_text(encoding="utf-8"), re.MULTILINE)
-        if match:
-            return match.group(1)
-    return None
+USAGE = (
+    'usage: compass capture-bug "<message>" [--command <name>]\n'
+    "       compass capture-bug --developer on|off\n"
+)
 
 
-USAGE = 'usage: compass capture-bug "<message>" [--command <name>]\n'
+def _set_switch(words):
+    if words not in (["on"], ["off"]):
+        sys.stderr.write(f"compass capture-bug: --developer takes on|off and nothing else\n{USAGE}")
+        return 1
+    word = words[0]
+    if word == "on":
+        vault = bugs.find_main_vault(vaultlib.find_vault_root())
+        if not bugswitch.holds_source(vault):
+            sys.stderr.write(
+                f"compass capture-bug: {vault.parent} does not hold the source of the "
+                "Compass plugin, so the developer switch stays as it is\n")
+            return 1
+        change = f"write {bugswitch.switch_path()}\n  naming the vault {vault}"
+    else:
+        vault = bugswitch.developer_vault()
+        change = f"remove {bugswitch.switch_path()}\n  naming " + (f"the vault {vault}" if vault else "no vault")
+    answer = bugswitch.ask(
+        f"developer switch {word}, for every project on this machine:\n  {change}\ntype yes to do it: ")
+    if answer is None:
+        sys.stderr.write(
+            "compass capture-bug: the developer switch changes only when a person types yes in a terminal\n")
+        return 1
+    if not answer:
+        sys.stdout.write("developer switch unchanged\n")
+        return 0
+    try:
+        if word == "on":
+            bugswitch.turn_on(vault)
+        else:
+            bugswitch.turn_off()
+    except OSError as exc:
+        sys.stderr.write(
+            f"compass capture-bug: the developer switch stays as it is, {bugswitch.switch_path()} "
+            f"cannot be changed: {exc.strerror or exc}\n")
+        return 1
+    sys.stdout.write(f"developer switch {word}\n")
+    return 0
 
 
 def run(args):
     if "-h" in args or "--help" in args:
         sys.stdout.write(USAGE)
         return 0
+
+    if "--developer" in args:
+        i = args.index("--developer")
+        return _set_switch(args[:i] + args[i + 1:])
 
     command = "manual"
     if "--command" in args:
@@ -49,7 +86,9 @@ def run(args):
         return 1
 
     vault_root = vaultlib.find_vault_root()
-    fp = bugs.capture(vault_root, command, message, message, _version(vault_root))
-    sys.stdout.write(f"captured bug {fp}: {message}\n")
-    sys.stdout.write("file it to GitHub with: compass file-bugs --apply\n")
+    fp = bugs.capture(vault_root, command, message, message)
+    sys.stdout.write(f"captured bug {fp}\n")
+    if bugswitch.developer_vault() is None:
+        sys.stdout.write(
+            "to make it a public GitHub issue, ask the user first, then run `compass file-bugs`\n")
     return 0

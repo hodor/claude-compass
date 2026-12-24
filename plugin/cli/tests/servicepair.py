@@ -191,22 +191,27 @@ def open_python(folder, secret, own_process):
         service = reviewserve.Service(vault, port=port, idle_seconds=None)
         service.start()
         return Side("python", folder, secret, os.getpid()), lambda: stop_service(service)
-    process = subprocess.Popen(
-        [sys.executable, str(COMPASS), "review", "--serve", "--port", str(port)], cwd=folder,
-        env={**os.environ, "CLAUDE_PROJECT_DIR": str(folder)}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
-
-    def is_ready():
-        info = reviewserve.read_info(vault)
-        return process.poll() is not None or bool(info["pid"] and proves(info["port"], secret))
+    # The service prints its address once it holds the port. Its `serve.json` is not looked at before: Windows
+    # refuses to replace a file that another process has open, and the start would fail.
+    said = folder.with_name(folder.name + ".out")
+    with open(said, "wb") as out:
+        process = subprocess.Popen(
+            [sys.executable, str(COMPASS), "review", "--serve", "--port", str(port)], cwd=folder,
+            env={**os.environ, "CLAUDE_PROJECT_DIR": str(folder)}, stdin=subprocess.DEVNULL, stdout=out,
+            stderr=subprocess.STDOUT, creationflags=NO_WINDOW)
 
     def end():
         kill_pid(process.pid)
         process.wait(10)
 
-    if not wait_until(is_ready, START_SECONDS) or process.poll() is not None:
+    def has_started():
+        return process.poll() is not None or said.read_bytes().startswith(b"http://")
+
+    if not (wait_until(has_started, START_SECONDS) and process.poll() is None
+            and wait_until(lambda: proves(reviewserve.read_info(vault)["port"], secret), START_SECONDS)):
         end()
-        raise AssertionError(f"the Python service did not serve {folder} (exit {process.returncode})")
+        raise AssertionError(f"the Python service did not serve {folder} (exit {process.returncode}): "
+                             f"{said.read_text(encoding='utf-8', errors='replace')[-800:]}")
     return Side("python", folder, secret, reviewserve.read_info(vault)["pid"]), end
 
 
