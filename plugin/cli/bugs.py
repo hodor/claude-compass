@@ -10,14 +10,16 @@ there is one, so it outlives the worktree.
 
 A record is read, changed and moved into place under one lock per project, so
 writers in several processes lose no report and a writer that ends part way
-harms no record. A file that holds no record is moved aside to a name that
-ends in `.unreadable`.
+harms no record. When a bug is reported whose file holds no record, that file
+is moved aside to a name that ends in `.unreadable` and the bug is recorded
+anew.
 
 `version` is the first Compass version seen with the bug and `last_version`
 the latest; `first_seen` and `last_seen` are UTC to the second. A crash is
 named by its error type, file and function. A record whose crash is named by
 its line joins the record of that crash, which keeps the older name in `was`
-(several names are separated by a space).
+(several names are separated by a space). `joining` names the joined records
+whose files are not removed yet.
 
 A record never holds an absolute path: `scrub` rewrites a path inside the
 plugin tree as `<plugin>/...` and every other path as `<path>`, so a record
@@ -44,8 +46,10 @@ PLUGIN_PLACEHOLDER = "<plugin>"
 PATH_PLACEHOLDER = "<path>"
 EMAIL_PLACEHOLDER = "<email>"
 SECRET_PLACEHOLDER = "<secret>"
-# How long a writer waits for the project's other writers.
+# How long a writer waits for the project's other writers. A crash is recorded
+# before its message is printed, often in a hook with a limit of 15 seconds.
 LOCK_SECONDS = 30
+CRASH_LOCK_SECONDS = 5
 LOCK_NAME = "records.lock"
 
 # One character each, from Unicode's private use area, that stand for a
@@ -53,20 +57,30 @@ LOCK_NAME = "records.lock"
 # one is still read as one path.
 _EMAIL_MARK = "\ue000"
 _SECRET_MARK = "\ue001"
+# Set after a line break that is spelled out as `\n`, so that its letter is not
+# read as the start of the word after it.
+_BREAK_MARK = "\ue002"
+_SPELLED_BREAK = re.compile(r"(\\[nrt])")
 
 # The last name of a path runs until white space, a quote or a bracket. A
-# folder name may hold spaces, since the separator after it shows its end.
+# folder name may hold spaces, since the separator after it shows its end. A
+# word with one of these file extensions ends a path: what follows is text.
 _PATH_BODY = r"""[^\s"'`<>|*?()\[\]{},;]"""
 _PATH_NAME = r"""[^\s\\/:"'`<>|*?()\[\]{},;]+"""
-_FOLDER_BODY = r"""(?:[^\\/:"'`<>|*?\x00-\x1f]|(?<=\w)')"""
+_FILE_END = (
+    r"\.(?i:cfg|cmd|css|csv|exe|html?|ini|jsonl?|lock|log|md|png|ps1|pyc?|rs|sh|svg|tmp|toml|ts|txt|ya?ml)"
+    r"(?:[ ,;)]|\.\s)")
+_FOLDER_BODY = rf"""(?:(?!{_FILE_END})[^\\/:"'`<>|*?\x00-\x1f]|(?<=\w)')"""
 _PATH_TAIL = rf"(?:{_FOLDER_BODY}*[\\/])*{_PATH_BODY}*"
-# How an absolute path starts: a drive, a share, the home mark, or a root
-# folder with a separator after it.
+# No letter or digit before, save that of a line break spelled out as `\n`.
+_EDGE = r"(?:(?<![A-Za-z0-9])|(?<=\\[nrt]))"
+# How an absolute path starts: a drive, a share, a home mark, or a root folder
+# with a separator after it.
 _PATH_START = (
-    r"(?:(?<![A-Za-z0-9])[A-Za-z]:[\\/]"
+    rf"(?:{_EDGE}[A-Za-z]:[\\/]"
     r"|(?<![A-Za-z0-9\\])\\{2,}(?:[?.]\\+(?:UNC\\+)?)?[A-Za-z0-9_.$-]+[\\/]"
-    r"|(?<![A-Za-z0-9_.])~[\\/]"
-    rf"|(?:(?<![A-Za-z0-9_.:/<>~\\-])/{{1,2}}|(?:(?<=:)|(?<=file://))/){_PATH_NAME}/)"
+    r"|(?:(?<![A-Za-z0-9_.])|(?<=\\[nrt]))~(?:[A-Za-z_][\w.-]*)?[\\/]"
+    rf"|(?:(?<![A-Za-z0-9_.:/<>~\\-])/{{1,2}}|(?:(?<=:)|(?<=file://)|(?<=\\[nrt]))/){_PATH_NAME}/)"
 )
 _UNQUOTED_PATH = re.compile(_PATH_START + _PATH_TAIL)
 # An apostrophe with a letter after it belongs to a name. The length limit keeps
@@ -114,7 +128,8 @@ def scrub(text, plugin_root=None, home=None):
     with forward slashes; the home directory and every other absolute path
     (drive, Git Bash, POSIX, UNC or `~`) becomes `<path>`. A quoted path ends
     at its closing quote. An unquoted one ends with the first word after its
-    last separator on the line, so spaces in its folder names are part of it.
+    last separator on the line, so spaces in its folder names are part of it;
+    one inside the plugin tree ends at its first space.
     A non-string gives an empty string."""
     if not isinstance(text, str):
         return ""
@@ -127,7 +142,7 @@ def scrub(text, plugin_root=None, home=None):
 
     for source in _root_forms(root):
         text = re.sub(
-            rf"(?<![A-Za-z0-9]){source}(?:(?P<rest>[\\/]{_PATH_BODY}*)|(?![\w.-]|{_FOLDER_BODY}*[\\/]))",
+            rf"{_EDGE}{source}(?:(?P<rest>[\\/]{_PATH_BODY}*)|(?![\w.-]|{_FOLDER_BODY}*[\\/]))",
             keep_rest, text, flags=re.IGNORECASE)
 
     def quoted(match):
@@ -140,7 +155,7 @@ def scrub(text, plugin_root=None, home=None):
     text = _QUOTED_PATH.sub(rf"\g<quote>{PATH_PLACEHOLDER}\g<quote>", text)
     for source in _root_forms(base):
         text = re.sub(
-            rf"(?<![A-Za-z0-9]){source}(?:(?:{_FOLDER_BODY}*[\\/])+{_PATH_BODY}*|(?![\w-]|\.\w))",
+            rf"{_EDGE}{source}(?:(?:{_FOLDER_BODY}*[\\/])+{_PATH_BODY}*|(?![\w-]|\.\w))",
             PATH_PLACEHOLDER, text, flags=re.IGNORECASE)
     return _UNQUOTED_PATH.sub(PATH_PLACEHOLDER, text)
 
@@ -157,22 +172,24 @@ def _clean(text):
         allowed = privacy._is_email_allowed(match.group(0), match.group("domain"), frozenset())
         return match.group(0) if allowed else _EMAIL_MARK
 
+    text = _SPELLED_BREAK.sub(rf"\1{_BREAK_MARK}", text)
     # The last patterns match a whole assignment or header, which may hold a
     # credential of an earlier kind.
     for name, pattern in reversed(privacy._TOKEN_PATTERNS):
         if name == "private-key":
             pattern = re.compile(pattern.pattern + _KEY_REST, re.DOTALL)
         text = pattern.sub(_SECRET_MARK, text)
-    text = scrub(privacy._EMAIL.sub(hide_address, text))
+    text = scrub(privacy._EMAIL.sub(hide_address, text).replace(_BREAK_MARK, ""))
     return text.replace(_EMAIL_MARK, EMAIL_PLACEHOLDER).replace(_SECRET_MARK, SECRET_PLACEHOLDER)
 
 
 def _bugs_dir(vault_root):
     """The folder of the project's bug records. For a vault in a linked
     worktree it is in the main checkout's vault, when that one exists."""
-    import reviewprojects
-    vault = Path(os.path.abspath(vault_root))
-    main = reviewprojects._main_of(vault.parent) / vault.name
+    vault = main = Path(os.path.abspath(vault_root))
+    with contextlib.suppress(Exception):  # a broken module must not cost the report of its own crash
+        import reviewprojects
+        main = reviewprojects._main_of(vault.parent) / vault.name
     return (main if main.is_dir() else vault) / "tmp" / "compass-bugs"
 
 
@@ -197,27 +214,40 @@ def fingerprint(command, signature):
     return hashlib.sha1(norm.encode("utf-8", "replace")).hexdigest()[:8]
 
 
-def _hold_records(directory):
-    """The lock every writer of the records in `directory` holds."""
-    import reviewserve
-    return reviewserve.hold_file_lock(directory / LOCK_NAME, LOCK_SECONDS)
+def _hold_records(directory, seconds=LOCK_SECONDS):
+    """The lock every writer of the records in `directory` holds. A writer goes
+    on without it when `reviewserve` cannot be loaded, so that a crash caused
+    by that module is recorded too."""
+    directory.mkdir(parents=True, exist_ok=True)
+    try:
+        import reviewserve
+    except Exception:
+        return contextlib.nullcontext()
+    return reviewserve.hold_file_lock(directory / LOCK_NAME, seconds)
+
+
+def _retry(action):
+    """The result of `action`, tried again while Windows refuses it because the
+    file is in use; tried once when `reviewserve` cannot be loaded."""
+    try:
+        import reviewserve
+    except Exception:
+        return action()
+    return reviewserve.retry_while_open(action)
 
 
 def _write(path, record):
-    """Move `record` into place whole. The caller holds the lock, so one draft
-    name per record is enough and a later write reuses a draft left behind."""
-    import reviewserve
-    draft = path.with_suffix(".tmp")
+    """Move `record` into place whole, from a draft of this process."""
+    draft = path.with_name(f"{path.stem}.{os.getpid()}.tmp")
     text = json.dumps(record, indent=2) + "\n"
-    reviewserve.retry_while_open(lambda: draft.write_text(text, encoding="utf-8", newline="\n"))
-    reviewserve.retry_while_open(lambda: os.replace(draft, path))
+    _retry(lambda: draft.write_text(text, encoding="utf-8", newline="\n"))
+    _retry(lambda: os.replace(draft, path))
 
 
 def _read(path):
     """The record in the file `path`. ValueError when the file holds none,
     OSError when it cannot be read."""
-    import reviewserve
-    record = json.loads(reviewserve.retry_while_open(path.read_bytes))
+    record = json.loads(_retry(path.read_bytes))
     if not isinstance(record, dict) or type(record.get("count")) is not int:
         raise ValueError(f"{path.name} holds no bug record")
     return {**record, "fingerprint": path.stem}
@@ -226,19 +256,24 @@ def _read(path):
 def _read_or_set_aside(path):
     """The record in `path`, None when there is none. A file that holds no
     record is moved aside, unchanged, to a name of its own."""
-    import reviewserve
     try:
         return _read(path)
     except FileNotFoundError:
         return None
     except ValueError:
         aside = path.with_name(f"{path.stem}.{time.time_ns()}.unreadable")
-        reviewserve.retry_while_open(lambda: os.replace(path, aside))
+        _retry(lambda: os.replace(path, aside))
         return None
 
 
 def _was(record):
     return str(record.get("was") or "").split()
+
+
+def _joining(record):
+    """The names of the records counted in `record` whose files may remain."""
+    names = (record or {}).get("joining")
+    return names if isinstance(names, list) else []
 
 
 def _crash_signature(error, file, function):
@@ -271,9 +306,10 @@ def _join(record, older):
 def _join_older(directory, fp, record):
     """`(record, files)`: the record of the crash `fp` with every record that
     names this crash by line joined to it, and the files of those records. A
-    file whose name is in `was` was joined by a writer that ended before it
-    removed the file, so its reports are counted already."""
+    file named in `joining` is counted already: its writer ended, or was
+    refused, before the file was removed."""
     joined = []
+    counted = _joining(record)
     for path in sorted(directory.glob("*.json")):
         try:
             older = _read(path)
@@ -285,9 +321,9 @@ def _join_older(directory, fp, record):
         joined.append(path)
         if record is None:
             record = {**older, "was": path.stem}
-        elif path.stem not in _was(record):
+        elif path.stem not in counted:
             _join(record, older)
-            record["was"] = " ".join([*_was(record), path.stem])
+            record["was"] = " ".join(dict.fromkeys([*_was(record), path.stem]))
     return record, joined
 
 
@@ -301,7 +337,7 @@ def capture(vault_root, command, signature, detail, version=None, is_crash=False
     directory = _bugs_dir(vault_root)
     fp = fingerprint(command, signature)
     path = directory / f"{fp}.json"
-    with _hold_records(directory):
+    with _hold_records(directory, CRASH_LOCK_SECONDS if is_crash else LOCK_SECONDS):
         record, joined = _read_or_set_aside(path), []
         if is_crash:
             record, joined = _join_older(directory, fp, record)
@@ -320,11 +356,14 @@ def capture(vault_root, command, signature, detail, version=None, is_crash=False
             "count": record["count"] + 1,
             "last_seen": now,
         }
+        if is_crash:
+            record["joining"] = [older.stem for older in joined]
         _write(path, record)
-        # A file that stays is not counted again: its name is in `was`.
         for older in joined:
             with contextlib.suppress(OSError):
                 older.unlink()
+        if joined:
+            _write(path, {**record, "joining": [older.stem for older in joined if older.exists()]})
     return fp
 
 
@@ -357,7 +396,7 @@ def load_all(vault_root):
             unreadable.append(path.name)
     for name in sorted(unreadable):
         sys.stderr.write(f"compass: no bug record can be read from tmp/compass-bugs/{name} in the vault\n")
-    joined = {name for record in records for name in _was(record)}
+    joined = {name for record in records for name in _joining(record)}
     return [record for record in records if record["fingerprint"] not in joined]
 
 
