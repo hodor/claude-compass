@@ -875,6 +875,13 @@ impl Server {
         }
         if self.handover.is_none() {
             self.handover = Some(Instant::now() + HANDOVER_WAIT);
+            // The successor attaches the inherited projects, which no client
+            // waits for.
+            for token in self.pending.halt() {
+                self.attaches.cancel(token);
+            }
+            // A client that waits behind one of them is told to ask again.
+            self.start_attaches();
             // Written at once, so that a process ended before its wait is over
             // has named its projects.
             self.keep_record();

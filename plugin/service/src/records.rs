@@ -58,8 +58,9 @@ fn retry_while_open<T>(mut action: impl FnMut() -> io::Result<T>) -> io::Result<
 
 /// Writes `text` beside `path` and renames it over `path`, so a reader meets
 /// the old file or the new one. A `private` file is for this user alone where
-/// the system has file modes.
-fn replace_whole(path: &Path, text: &str, private: bool) -> io::Result<()> {
+/// the system has file modes. `may_replace` is asked before each try, and a file
+/// it refuses to replace is an error of the kind `ResourceBusy`.
+fn replace_whole(path: &Path, text: &str, private: bool, may_replace: impl Fn() -> bool) -> io::Result<()> {
     let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
     let tail = proof::hex(&proof::random::<4>()?);
     let draft = path.with_file_name(format!("{name}.{}.{tail}.tmp", std::process::id()));
@@ -72,10 +73,12 @@ fn replace_whole(path: &Path, text: &str, private: bool) -> io::Result<()> {
     #[cfg(not(unix))]
     let _ = private;
     fault::tick();
-    let done = options
-        .open(&draft)
-        .and_then(|mut file| file.write_all(text.as_bytes()))
-        .and_then(|()| retry_while_open(|| fs::rename(&draft, path)));
+    let done = options.open(&draft).and_then(|mut file| file.write_all(text.as_bytes())).and_then(|()| {
+        retry_while_open(|| match may_replace() {
+            true => fs::rename(&draft, path),
+            false => Err(io::Error::new(io::ErrorKind::ResourceBusy, "the file changed meanwhile")),
+        })
+    });
     if done.is_err() {
         let _ = fs::remove_file(&draft);
     }
@@ -114,7 +117,7 @@ pub fn write_machine_record(
         text.push(']');
     }
     text.push_str("\n}");
-    replace_whole(&home.join(MACHINE_RECORD), &text, true)
+    replace_whole(&home.join(MACHINE_RECORD), &text, true, || true)
 }
 
 fn read_machine(home: &Path) -> Option<Value> {
@@ -184,9 +187,18 @@ fn as_port(value: &Value) -> Option<u16> {
     }
 }
 
-pub fn read_info(vault: &Path) -> Info {
-    let Some(body) = read_text(&info_path(vault)).ok().flatten().and_then(|text| pyvalue::loads(&text)) else {
-        return Info::default();
+/// Reads the `serve.json` of the project at `vault`, empty when there is none
+/// or it holds no JSON object. The error, of the kind `ResourceBusy`, says that
+/// the file is there and could not be read, so what it names is not known.
+pub fn read_info(vault: &Path) -> io::Result<Info> {
+    let text = match read_text(&info_path(vault)) {
+        Err(error) if !matches!(error.kind(), io::ErrorKind::InvalidData | io::ErrorKind::NotADirectory) => {
+            return Err(io::Error::new(io::ErrorKind::ResourceBusy, format!("serve.json cannot be read: {error}")));
+        }
+        text => text.ok().flatten(),
+    };
+    let Some(body) = text.and_then(|text| pyvalue::loads(&text)) else {
+        return Ok(Info::default());
     };
     let port = body.get("port").and_then(as_port);
     // A string holding `NUL` or a surrogate is held with `NUL`, and is no secret.
@@ -200,13 +212,15 @@ pub fn read_info(vault: &Path) -> Info {
         Some(Value::Int(digits)) => digits.parse().ok().filter(|pid| *pid > 0),
         _ => None,
     };
-    Info { port, secret, pid, whole }
+    Ok(Info { port, secret, pid, whole })
 }
 
 /// Writes the `serve.json` of the project at `vault`, which exists, naming this
-/// process.
+/// process. A file that another process writes meanwhile is left.
 pub fn write_info(vault: &Path, port: u16, secret: &str) -> io::Result<()> {
     let path = info_path(vault);
+    fault::tick();
+    let before = fs::read(&path).ok();
     if let Some(folder) = path.parent() {
         fault::tick();
         fs::create_dir_all(folder)?;
@@ -214,7 +228,7 @@ pub fn write_info(vault: &Path, port: u16, secret: &str) -> io::Result<()> {
     let mut text = format!("{{\n  \"port\": {port},\n  \"pid\": {},\n  \"secret\": ", std::process::id());
     pyvalue::write_string(&mut text, secret);
     text.push_str("\n}");
-    replace_whole(&path, &text, false)
+    replace_whole(&path, &text, false, || fs::read(&path).ok() == before)
 }
 
 /// The members of `text`, a whole JSON object, each with its key and the text
@@ -533,5 +547,5 @@ fn write_port(target: &Path, mine: Option<(&str, u16)>, gone: &HashSet<String>) 
         text.push_str(value);
     }
     text.push_str("\n}");
-    replace_whole(target, &text, false)
+    replace_whole(target, &text, false, || true)
 }
