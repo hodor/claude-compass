@@ -23,6 +23,7 @@ from tests.servicepair import open_side, rust_service  # noqa: F401
 from tests.test_review_notes import make_message, make_note
 from tests.test_review_page_writes import TORN_TEXT
 from tests import test_review_web_edit_links
+from tests.test_service_pages import read_state
 from tests.test_service_writes_parity import (
     FILES, PAGE, QUESTIONS, compare_both, files_of, leftovers, make_project, message, notes_of, record_of, words)
 
@@ -146,6 +147,24 @@ def test_a_review_whose_request_is_held_is_no_unknown_review(open_side, project)
     assert [(answer.status, words(answer)) for answer in answers] == [
         (409, word_unread(f"{held[1].name} is held open by another process"))] * 3
     assert "drafts" not in notes_of(side, ids[1])
+
+
+def test_a_page_whose_notes_are_held_is_not_shown_as_one_without_notes(open_side, project):
+    """Adversarial where: the page is drawn empty over a file that holds words, and
+    the human believes that they are lost."""
+    side, ids = open_answered(open_side, project, 2)
+    held = [find_notes_file(side, rid) for rid in ids]
+    with hold_by_another(held[0], 0, 0.3):
+        short = side.ask("GET", side.page(ids[0], PAGE))
+    with hold_by_another(held[1], 0, 4):
+        long = side.ask("GET", side.page(ids[1], PAGE))
+    again = side.ask("GET", side.page(ids[1], PAGE))
+    if side.name == "python" and long.status == 200:
+        pytest.xfail("the Python service shows a page whose notes are held as one without notes")
+    assert (long.status, words(long)) == (503, "the notes of this page cannot be read now")
+    for rid, answer in ((ids[0], short), (ids[1], again)):
+        shown = [note["id"] for note in read_state(answer)["saved"]["notes"]]
+        assert shown and shown == [note["id"] for note in notes_of(side, rid)["notes"]]
 
 
 def test_a_decision_that_waits_holds_up_no_other_request(open_side, project):

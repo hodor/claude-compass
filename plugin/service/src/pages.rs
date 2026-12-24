@@ -12,6 +12,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use sha2::{Digest, Sha256};
 
 use crate::assets::Folder;
+use crate::locks::is_held;
 use crate::project::FilePart;
 use crate::proof::{hex, random, review_token};
 use crate::pypath::plain;
@@ -122,6 +123,9 @@ fn send_page(call: &mut Call<'_>) -> Result<Served, Answer> {
 
     let review = reader.review.to_path_buf();
     let notes = Notes::read(&review.join(beside(&name, &format!(".notes.{position}.json"))));
+    if notes.is_held {
+        return Err(Answer::refusal_with(503, "the notes of this page cannot be read now"));
+    }
     // The wait for the notes is long enough for the other files to change.
     let listing = if notes.waited { files.list_folder().map_err(refuse_unlisted)? } else { listing };
     let mut reader = files.read(&listing).in_any_case().for_one();
@@ -169,20 +173,24 @@ struct Notes {
     body: Option<Value>,
     /// Whether it was read more than once.
     waited: bool,
+    /// Whether another program kept it from being read at the last try.
+    is_held: bool,
 }
 
 impl Notes {
     /// Reads the file at `path`, and again while a program that writes it holds
     /// it or has left it half written.
     fn read(path: &Path) -> Self {
-        let mut notes = Self { text: None, body: None, waited: false };
+        let mut notes = Self { text: None, body: None, waited: false, is_held: false };
         for attempt in 0..READ_TRIES {
             if attempt > 0 {
                 fault::rest(READ_REST);
                 notes.waited = true;
             }
             fault::tick();
-            notes.text = match fs::read_to_string(path) {
+            let read = fs::read_to_string(path);
+            notes.is_held = read.as_ref().is_err_and(is_held);
+            notes.text = match read {
                 Ok(text) => Some(text),
                 Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidData) => {
                     return Self { text: None, ..notes };
