@@ -193,8 +193,6 @@ def test_a_held_record_is_saved_once_it_is_free_or_left_as_it_was(open_side, pro
     with held_by_another(record_of(side, 1), share, 4):
         answer = side.ask("POST", side.bar(ids[1], "/record"), body)
     assert (answer.status, record_of(side, 1).read_bytes()) == (503, b"# Record\n"), words(answer)
-    if side.name == "python" and linked and share:
-        pytest.xfail("the copy of the old text stays beside a record that could not be opened")
     assert leftovers(side) == []
 
 
