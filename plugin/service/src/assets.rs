@@ -34,7 +34,6 @@ const MARKS: [&str; 4] = [
 ];
 
 /// The names of the files that a bar loads.
-#[allow(dead_code)]
 pub struct BarFiles {
     pub style: String,
     /// The style of a bar that shows the band of a review at work.
@@ -104,7 +103,6 @@ impl Folder {
 
     /// The names of the files that a bar loads, each found by its first line. An
     /// error unless each is there once.
-    #[allow(dead_code)]
     pub fn list_bar_files(&self) -> io::Result<BarFiles> {
         fault::tick();
         let mut found = [const { None }; MARKS.len()];

@@ -752,7 +752,6 @@ pub struct Shared {
 pub struct Memory {
     /// The review files as they were parsed, each read again once it changed.
     pub files: Project,
-    #[allow(dead_code)]
     pub list: WaitingList,
     #[allow(dead_code)]
     pub viewers: Viewers,
