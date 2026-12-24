@@ -4208,7 +4208,7 @@
   function frames() { return Array.prototype.slice.call(document.querySelectorAll(".stage iframe")); }
   function linkOf(frame) {
     for (var k = 0; k < links.length; k++) if (links[k].frame === frame) return links[k];
-    var link = { frame: frame, turn: Promise.resolve(), unsaved: false, source: null, instance: null, open: false };
+    var link = { frame: frame, turn: Promise.resolve(), unsaved: false, notesUnsaved: false, source: null, instance: null, open: false };
     links.push(link);
     return link;
   }
@@ -4219,6 +4219,9 @@
   function close(link) {
     if (link.source) link.source.close();
     link.source = null;
+    if (link.retry) clearTimeout(link.retry);
+    link.retry = 0;
+    link.refused = 0;
   }
   // The page in the frame is gone: what its frame shows next is told nothing until it asks.
   function leave(link) {
@@ -4236,19 +4239,33 @@
   function lost(status) {
     return status >= 500 || status === 403 || status === 404 || status === 410;
   }
-  // A changed page loads again once what it posted is saved; one whose last post failed stays.
+  // A changed page loads again once what it posted is saved. One whose last post failed stays, and so
+  // does one whose last save of notes failed: a draft that is saved after it does not hold their words.
   function reloadWhenSaved(link) {
     var waited = link.turn;
     waited.then(function () {
       if (link.turn !== waited) reloadWhenSaved(link);
-      else if (!link.unsaved) tell(link, { type: "compass-reload-now" });
+      else if (!link.unsaved && !link.notesUnsaved) tell(link, { type: "compass-reload-now" });
     });
   }
-  function listen(link, served) {
+  // A browser connects a dropped stream again by itself, and ends one that is refused for good. A
+  // refused one is opened again here, later each time, until its page leaves.
+  function listenAgain(link, served, view) {
+    var wait = Math.min(1000 * Math.pow(2, link.refused), 30000);
+    link.refused += 1;
+    link.retry = setTimeout(function () {
+      link.retry = 0;
+      listen(link, served, view);
+    }, wait);
+  }
+  function listen(link, served, view) {
     var dropped = false;
-    var source = new EventSource(link.frame.getAttribute("src") + "/events" + (served ? "?page=" + served : ""));
+    var asked = [served && "page=" + served, view && "view=" + view].filter(Boolean).join("&");
+    var source = new EventSource(link.frame.getAttribute("src") + "/events" + (asked ? "?" + asked : ""));
     link.source = source;
+    dropped = link.refused > 0;
     source.onopen = function () {
+      link.refused = 0;
       notice(link, false);
       if (dropped) tell(link, { type: "connection", state: "connected" });
       dropped = false;
@@ -4257,6 +4274,7 @@
       notice(link, true);
       if (!dropped) tell(link, { type: "connection", state: "reconnecting" });
       dropped = true;
+      if (source.readyState === 2 && link.source === source && !link.retry) listenAgain(link, served, view);
     };
     source.onmessage = function (event) {
       var message;
@@ -4268,6 +4286,10 @@
         reloadWhenSaved(link);
       } else if (message.type === "finished") close(link);
     };
+  }
+  function markSaved(link, type, saved) {
+    link.unsaved = !saved;
+    if (type === "notes") link.notesUnsaved = !saved;
   }
   // The posts of one page follow one another, in the order the page made them.
   function post(link, message) {
@@ -4284,7 +4306,7 @@
         referrerPolicy: "no-referrer"
       }).then(function (response) {
         notice(link, lost(response.status));
-        link.unsaved = !response.ok;
+        markSaved(link, message.type, response.ok);
         if (!response.ok) {
           if (message.type !== "send") return null;
           return response.json().catch(function () { return null; }).then(function (refusal) {
@@ -4297,7 +4319,7 @@
         });
       });
     }).catch(function () {
-      link.unsaved = true;
+      markSaved(link, message.type, false);
       notice(link, true);
       failed("the review service did not answer");
     });
@@ -4318,7 +4340,8 @@
       link.instance = data.instance;
       link.open = true;
       var served = typeof data.page === "string" && /^[0-9a-f]{64}$/.test(data.page) ? data.page : "";
-      if (data.finished !== true) listen(link, served);
+      var view = typeof data.view === "string" && /^[A-Za-z0-9]{8,40}$/.test(data.view) ? data.view : "";
+      if (data.finished !== true) listen(link, served, view);
     } else if (data.type === "compass-bye") leave(link);
     else if (data.type === "compass-post" && data.message && typeof data.message === "object" &&
              RELAYED.indexOf(data.message.type) >= 0) {
