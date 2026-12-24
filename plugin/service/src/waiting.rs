@@ -22,6 +22,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fs, io};
 
 use crate::fault;
+use crate::order;
 use crate::pypath::{self, Resolver, plain};
 use crate::pytext::{parse_iso, read_number};
 use crate::pyvalue::{self, Value, codes, from_os, to_os};
@@ -127,7 +128,7 @@ impl Listing {
                 Some(Entry { fold: fold(&name).into_owned(), meta: metadata.ok().map(|m| Meta::of(&m)), name })
             })
             .collect();
-        entries.sort_unstable_by(|a, b| (&a.fold, &a.name).cmp(&(&b.fold, &b.name)));
+        order::sort_by(&mut entries, |a, b| (&a.fold, &a.name).cmp(&(&b.fold, &b.name)));
         Self(entries)
     }
 
@@ -180,20 +181,13 @@ impl Listing {
 
     /// `(n, name)` of each `<prefix><n>.json`, by `n`.
     pub fn numbered(&self, prefix: &str) -> Vec<((usize, String), String)> {
-        let mut found = Vec::new();
-        for name in self.starting(prefix) {
-            if let Some(number) = name[prefix.len()..].strip_suffix(".json").and_then(read_number) {
-                insert_sorted(&mut found, (number, name.to_string()), |a, b| a.0 <= b.0);
-            }
-        }
+        let mut found: Vec<_> = self
+            .starting(prefix)
+            .filter_map(|name| Some((read_number(name[prefix.len()..].strip_suffix(".json")?)?, name.to_string())))
+            .collect();
+        order::sort_by(&mut found, |a, b| a.0.cmp(&b.0));
         found
     }
-}
-
-/// Puts `item` into `sorted`, behind each item that `may_precede` it.
-pub fn insert_sorted<T>(sorted: &mut Vec<T>, item: T, may_precede: impl Fn(&T, &T) -> bool) {
-    let at = sorted.partition_point(|held| may_precede(held, &item));
-    sorted.insert(at, item);
 }
 
 /// The name of the request file `name` without `.request.json`.
@@ -615,7 +609,7 @@ impl Project {
         sort_waiting(&mut waiting);
         let row = |held: Waiting| Row { id: held.id.to_string(), title: held.title, at: held.sent as f64 / 1e9 };
         rows.waiting = waiting.into_iter().map(row).collect();
-        over.sort_by(|a, b| b.0.total_cmp(&a.0));
+        order::sort_by(&mut over, |a, b| b.0.total_cmp(&a.0));
         let mut ended: Vec<(Row, Files)> = Vec::new();
         for (written, name) in over {
             if ended.len() >= most && ended.last().is_some_and(|(last, _)| last.at > written + CLOCK_SLACK) {
@@ -743,7 +737,7 @@ pub fn is_filed(stem: &str) -> bool {
 
 /// Sorts the waiting reviews, the newest request first.
 fn sort_waiting(found: &mut [Waiting]) {
-    found.sort_by(compare_waiting);
+    order::sort_by(found, compare_waiting);
 }
 
 /// The order of two waiting reviews, the newest request first.
@@ -1001,9 +995,10 @@ impl<'a> Reader<'a> {
                 && let Some(answer) = self.object(file)
                 && Self::covered(&answer, request).is_some_and(|covered| covered == [position])
             {
-                insert_sorted(&mut found, (position, number, file, answer), |a, b| (a.0, &a.1) <= (b.0, &b.1));
+                found.push((position, number, file, answer));
             }
         }
+        order::sort_by(&mut found, |a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
         found.into_iter().map(|(position, _, file, answer)| (position, file.to_string(), answer)).collect()
     }
 

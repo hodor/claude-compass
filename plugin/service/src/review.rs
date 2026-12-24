@@ -6,11 +6,10 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::order;
 use crate::pytext::{is_word, read_number, unescape};
 use crate::pyvalue::{self, Members, Value};
-use crate::waiting::{
-    REQUEST, REVISE_SECONDS, Reader, Request, Standing, Verdict, beside, insert_sorted, stamp_of, stem_of, strip,
-};
+use crate::waiting::{REQUEST, REVISE_SECONDS, Reader, Request, Standing, Verdict, beside, stamp_of, stem_of, strip};
 
 /// The choice of a question that is explained in words.
 const OTHER: &str = "other";
@@ -234,8 +233,9 @@ pub fn list_answer_ids(page: &str) -> Vec<String> {
             cards.push(card.to_string());
             cards.len() - 1
         });
-        insert_sorted(&mut listed, (place, number, id), |a, b| (a.0, &a.1) <= (b.0, &b.1));
+        listed.push((place, number, id));
     }
+    order::sort_by(&mut listed, |a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
     listed.into_iter().map(|(_, _, id)| id).collect()
 }
 
