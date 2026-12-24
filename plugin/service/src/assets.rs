@@ -5,12 +5,12 @@
 //! folder placed later is shown at the next request.
 
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use crate::pyvalue::{self, Value};
-use crate::{fault, order, records};
+use crate::{fault, records};
 
 /// The assets of one Compass home.
 pub struct Assets {
@@ -24,9 +24,16 @@ pub struct Assets {
 /// The folder of the assets that one page or bar is made with.
 pub struct Folder(PathBuf);
 
-/// The names of the files that a bar loads. The two styles and the two scripts
-/// are told apart by their sizes: the style of the band and the note layer are
-/// in the longer ones alone.
+/// The first line of each file that a bar loads, in the order of the members of
+/// `BarFiles`. `web._mark_bar_text` writes them.
+const MARKS: [&str; 4] = [
+    "/* compass bar: style */\n",
+    "/* compass bar: band style */\n",
+    "/* compass bar: script */\n",
+    "/* compass bar: reading script */\n",
+];
+
+/// The names of the files that a bar loads.
 #[allow(dead_code)]
 pub struct BarFiles {
     pub style: String,
@@ -95,34 +102,29 @@ impl Folder {
         if is_file_name(name) { fs::read(self.0.join(name)) } else { Err(not_found()) }
     }
 
-    /// The names of the files that a bar loads.
+    /// The names of the files that a bar loads, each found by its first line. An
+    /// error unless each is there once.
     #[allow(dead_code)]
     pub fn list_bar_files(&self) -> io::Result<BarFiles> {
         fault::tick();
-        let (mut styles, mut scripts) = (Vec::new(), Vec::new());
+        let mut found = [const { None }; MARKS.len()];
         for entry in fs::read_dir(&self.0)? {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let Some((digest, extension)) = name.split_once('.') else {
-                continue;
-            };
-            if digest.len() != 16 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            let is_digest = |digest: &str| digest.len() == 16 && digest.bytes().all(|byte| byte.is_ascii_hexdigit());
+            if !name.split_once('.').is_some_and(|(digest, _)| is_digest(digest)) {
                 continue;
             }
-            match extension {
-                "css" => styles.push((entry.metadata()?.len(), name)),
-                "js" => scripts.push((entry.metadata()?.len(), name)),
-                _ => {}
+            let mut start = Vec::new();
+            self.open_file(&name)?.take(64).read_to_end(&mut start)?;
+            let at = MARKS.iter().position(|mark| start.starts_with(mark.as_bytes())).ok_or_else(not_found)?;
+            if found[at].replace(name).is_some() {
+                return Err(not_found());
             }
         }
-        order::sort(&mut styles);
-        order::sort(&mut scripts);
-        let (Ok([style, band_style]), Ok([reading_script, script])) =
-            (<[_; 2]>::try_from(styles), <[_; 2]>::try_from(scripts))
-        else {
+        let [Some(style), Some(band_style), Some(script), Some(reading_script)] = found else {
             return Err(not_found());
         };
-        Ok(BarFiles { style: style.1, band_style: band_style.1, script: script.1, reading_script: reading_script.1 })
+        Ok(BarFiles { style, band_style, script, reading_script })
     }
 }
 
@@ -164,5 +166,37 @@ mod tests {
         let holds = |name: &str, text: &str| String::from_utf8(folder.read(name).unwrap()).unwrap().contains(text);
         assert!(holds(&files.band_style, ".review-band") && !holds(&files.style, ".review-band"));
         assert!(holds(&files.script, "createWidgetRegistry") && !holds(&files.reading_script, "createWidgetRegistry"));
+    }
+
+    #[test]
+    fn the_files_of_a_bar_are_found_by_their_first_lines_whatever_their_sizes() {
+        let home = std::env::temp_dir().join(format!("compass-bar-files-{}", std::process::id()));
+        fs::create_dir_all(&home).unwrap();
+        let assets = Assets::new(&home);
+        let names = ["00000000000000aa.css", "00000000000000bb.css", "00000000000000cc.js", "00000000000000dd.js"];
+        let folder = |digest: char, sizes: [usize; 4]| {
+            let texts: Vec<String> =
+                MARKS.iter().zip(sizes).map(|(mark, size)| mark.to_string() + &"x".repeat(size)).collect();
+            let files: Vec<(&str, &str)> = names.into_iter().zip(texts.iter().map(String::as_str)).collect();
+            place(&home, digest, &files);
+            assets.open().unwrap()
+        };
+        for (digest, sizes) in [('a', [1, 900, 900, 1]), ('b', [900, 1, 1, 900]), ('c', [5; 4])] {
+            let files = folder(digest, sizes).list_bar_files().unwrap();
+            assert_eq!([files.style, files.band_style, files.script, files.reading_script], names, "{sizes:?}");
+        }
+        let faults = [
+            ('d', names[1], "x".repeat(900)),
+            ('e', names[1], MARKS[0].to_string()),
+            ('f', "00000000000000ee.css", MARKS[1].to_string()),
+        ];
+        for (digest, name, text) in faults {
+            let folder = folder(digest, [1; 4]);
+            fs::write(folder.0.join(name), &text).unwrap();
+            assert!(folder.list_bar_files().is_err(), "{name} holds {text:?}");
+        }
+        fs::remove_file(folder('0', [1; 4]).0.join(names[3])).unwrap();
+        assert!(Folder(assets.open().unwrap().0).list_bar_files().is_err(), "a file is missing");
+        fs::remove_dir_all(&home).unwrap();
     }
 }

@@ -1,3 +1,4 @@
+/* compass bar: script */
 // Note layer of the Compass Review add-on.
 //
 // Anchoring: a mark is recorded against a plain-data model of a page:
