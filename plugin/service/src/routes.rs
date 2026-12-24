@@ -136,6 +136,12 @@ pub struct Hold {
 pub trait Check: Send {
     fn check(&mut self, ground: &mut Ground<'_>) -> News;
 
+    /// Whether it is of a page or a bar of `review`, whose changes it is the
+    /// first to hear.
+    fn shows(&self, _review: &str) -> bool {
+        false
+    }
+
     /// The client closed the connection.
     fn leave(&mut self, _ground: &mut Ground<'_>) {}
 

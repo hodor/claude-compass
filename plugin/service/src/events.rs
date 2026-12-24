@@ -3,11 +3,10 @@
 //! service keeps what the page has heard and looks at the files again, so a page
 //! that is slow to read hears the newest state and not each one before it.
 
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hasher};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use std::{fs, io, iter, mem};
@@ -15,7 +14,7 @@ use std::{fs, io, iter, mem};
 use sha2::{Digest, Sha256};
 
 use crate::http::{Head, write_head, write_stream_head};
-use crate::project::{Memory, next_serial};
+use crate::project::{Memory, PAGES, next_serial};
 use crate::pyvalue::{Form, Value, dumps, loads, to_os, write_string};
 use crate::routes::{Access, Body, Call, Check, Ground, Hold, Lane, News, Route, Served, Shape};
 use crate::server::{Answer, decode_query};
@@ -57,7 +56,8 @@ const AFTER_END_SECONDS: f64 = 0.01;
 /// The most bytes of replies that may wait for a page when more are told. Its
 /// stream then ends, and the browser opens another.
 const BACKLOG: u64 = 16 * 1024 * 1024;
-/// How long one look at the review folder serves the checks that follow it.
+/// How long one look at the review folder serves the checks that follow it,
+/// while nothing changes.
 const LOOK_LASTS: Duration = Duration::from_millis(100);
 
 /// The folder of the document of the page that `call` addresses, a page of a
@@ -153,9 +153,16 @@ pub struct Kept {
     /// Whether the review folder could not be listed at the last look.
     is_unlisted: bool,
     pause: Pause,
+    /// The last look, for the next check.
+    look: Option<Box<FolderLook>>,
 }
 
 impl Kept {
+    /// Lets go of what only serves checks that follow each other.
+    pub fn rest(&mut self) {
+        self.look = None;
+    }
+
     /// Keeps those of the changed files `names` that nobody can read yet, which
     /// the waiting list lacks until then.
     fn keep_unread(&mut self, review: &Path, mut names: Vec<String>) {
@@ -219,23 +226,17 @@ impl KeptPage {
     }
 }
 
-thread_local! {
-    /// The last look of this thread. The worker runs each job on a thread of its
-    /// own, whose end lets the look go.
-    static LOOK: RefCell<Option<Rc<FolderLook>>> = const { RefCell::new(None) };
-}
-
-/// One look at the review folder, for the checks of one job. What the files say
-/// of a review is found out once, when the first check asks for it.
+/// One look at the review folder, for the checks that follow each other. What the
+/// files say of a review is found out once, when the first check asks for it.
 struct FolderLook {
     at: Instant,
     listing: Listing,
     /// Whether the waiting list took in the pages of the answered reviews.
-    has_caught_up: Cell<bool>,
-    reviews: RefCell<Vec<Rc<ReviewLook>>>,
+    has_caught_up: bool,
+    reviews: Vec<ReviewLook>,
     /// The `replies` message of each notes file, for the pages that know every
     /// note by its id in the file.
-    replies: RefCell<Vec<(String, Rc<str>)>>,
+    replies: Vec<(String, Arc<str>)>,
 }
 
 impl FolderLook {
@@ -243,7 +244,7 @@ impl FolderLook {
     /// brings the waiting list up to date with them. The error is the time until
     /// the next look at a folder that cannot be listed now: until then all that is
     /// known of the reviews stands.
-    fn take(ground: &mut Ground<'_>) -> Result<Rc<Self>, Duration> {
+    fn take(ground: &mut Ground<'_>) -> Result<Box<Self>, Duration> {
         let Memory { files, list, viewers, changed } = &mut *ground.memory;
         let kept = &mut viewers.kept;
         let mut names = mem::take(changed);
@@ -262,7 +263,8 @@ impl FolderLook {
             names.push(String::new());
         }
         let is_new = !names.is_empty();
-        let held = LOOK.take().filter(|look| !is_new && look.at.elapsed() < LOOK_LASTS);
+        let held = kept.look.take().filter(|look| !is_new && look.is_fresh());
+        names.retain(|name| name != PAGES);
         let look = match held {
             Some(look) => look,
             None => {
@@ -270,13 +272,7 @@ impl FolderLook {
                 let Ok(listing) = files.list_folder() else {
                     return Err(kept.hold_back(names));
                 };
-                Rc::new(Self {
-                    at,
-                    listing,
-                    has_caught_up: Cell::default(),
-                    reviews: RefCell::default(),
-                    replies: RefCell::default(),
-                })
+                Box::new(Self { at, listing, has_caught_up: false, reviews: Vec::new(), replies: Vec::new() })
             }
         };
         if mem::take(&mut kept.is_unlisted) {
@@ -302,31 +298,39 @@ impl FolderLook {
             let ends = open.iter().filter_map(|(_, ends)| *ends);
             kept.next_end = ends.filter(|&end| end > now).fold(f64::INFINITY, f64::min);
         }
-        LOOK.set(Some(Rc::clone(&look)));
         Ok(look)
     }
 
-    fn review(&self, id: &str) -> Rc<ReviewLook> {
-        let name = format!("{id}{REQUEST}");
-        let mut reviews = self.reviews.borrow_mut();
-        if let Some(review) = reviews.iter().find(|review| review.name == name) {
-            return Rc::clone(review);
-        }
-        let review = Rc::new(ReviewLook { name, ..ReviewLook::default() });
-        reviews.push(Rc::clone(&review));
-        review
+    /// Whether what it found still stands when no file changed.
+    fn is_fresh(&self) -> bool {
+        let age = self.at.elapsed();
+        let is_due = |again: Option<f64>| again.is_some_and(|again| again <= age.as_secs_f64());
+        let lasts = |review: &ReviewLook| {
+            !is_due(review.status.get().and_then(|(_, again)| *again)) && (!review.is_unread.get() || age < HELD_PAUSE)
+        };
+        age < LOOK_LASTS && self.reviews.iter().all(lasts)
     }
+}
 
-    /// The `replies` message of `notes`, those of the file `file`.
-    fn tell_replies(&self, file: &str, notes: Option<&Value>) -> Rc<str> {
-        let mut replies = self.replies.borrow_mut();
-        if let Some((_, message)) = replies.iter().find(|(held, _)| held == file) {
-            return Rc::clone(message);
-        }
-        let message: Rc<str> = write_replies(notes).into();
-        replies.push((file.to_string(), Rc::clone(&message)));
-        message
+/// What `reviews` holds of the review `id`, added when it is asked for first.
+fn find_review<'a>(reviews: &'a mut Vec<ReviewLook>, id: &str) -> &'a ReviewLook {
+    let is_named = |review: &ReviewLook| review.name.strip_suffix(REQUEST) == Some(id);
+    let at = reviews.iter().position(is_named).unwrap_or_else(|| {
+        reviews.push(ReviewLook { name: format!("{id}{REQUEST}"), ..ReviewLook::default() });
+        reviews.len() - 1
+    });
+    &reviews[at]
+}
+
+/// The `replies` message of `notes`, those of the file `file`, which `replies`
+/// keeps.
+fn tell_replies(replies: &mut Vec<(String, Arc<str>)>, file: &str, notes: Option<&Value>) -> Arc<str> {
+    if let Some((_, message)) = replies.iter().find(|(held, _)| held == file) {
+        return Arc::clone(message);
     }
+    let message: Arc<str> = write_replies(notes).into();
+    replies.push((file.to_string(), Arc::clone(&message)));
+    message
 }
 
 /// Whether the file `name` holds only what Compass and the human say on the pages
@@ -548,21 +552,35 @@ impl Told {
 
 impl Check for Stream {
     fn check(&mut self, ground: &mut Ground<'_>) -> News {
-        let look = match FolderLook::take(ground) {
+        let mut look = match FolderLook::take(ground) {
             Ok(look) => look,
             Err(pause) => return News { again: Some(pause), ..News::default() },
         };
-        let Memory { files, viewers, .. } = &mut *ground.memory;
+        let news = self.find_news(ground.memory, &mut look);
+        ground.memory.viewers.kept.look = Some(look);
+        news
+    }
+
+    fn shows(&self, review: &str) -> bool {
+        self.review == review
+    }
+}
+
+impl Stream {
+    /// What the page has not heard of what `look` found.
+    fn find_news(&mut self, memory: &mut Memory, look: &mut FolderLook) -> News {
+        let Memory { files, viewers, .. } = memory;
+        let FolderLook { listing, reviews, replies: messages, .. } = look;
         let kept = viewers.kept.pages.entry(self.notes.clone()).or_default();
-        let mut reader = files.read(&look.listing);
-        let review = look.review(&self.review);
+        let mut reader = files.read(listing);
+        let review = find_review(reviews, &self.review);
         let mut out = Vec::new();
         let end = |bytes| News { bytes, ends: true, again: None };
         let ends = match reader.standing(&review.name, &self.review) {
             Standing::Open(ends) => ends,
             Standing::Aged(_) | Standing::Over => {
                 // A review that was withdrawn is not finished.
-                if look.listing.has(&review.name) {
+                if reader.listing.has(&review.name) {
                     say(&mut out, r#"{"type": "finished"}"#);
                 }
                 return end(out);
@@ -614,7 +632,7 @@ impl Check for Stream {
                 if holds_more(list, &[&page.known, &told.sent]) && !was_served() {
                     let replies = match renamed {
                         Some(_) => write_replies(notes).into(),
-                        None => look.tell_replies(&self.notes, notes),
+                        None => tell_replies(messages, &self.notes, notes),
                     };
                     say(&mut out, &replies);
                     remember_notes(&mut told.sent, list);
@@ -707,11 +725,19 @@ impl Bar {
             let token = proof::review_token(&ground.project.secret, &self.review);
             return Ok(format!("{{\"move\": \"/r/{}/{token}?go={target}\"}}", self.review));
         }
-        let look = FolderLook::take(ground).map_err(Some)?;
+        let mut look = FolderLook::take(ground).map_err(Some)?;
+        let news = self.look_at(ground, &mut look);
+        ground.memory.viewers.kept.look = Some(look);
+        news
+    }
+
+    /// The news of the bar in what `look` found.
+    fn look_at(&mut self, ground: &mut Ground<'_>, look: &mut FolderLook) -> Result<String, Option<Duration>> {
         let Memory { files, list, viewers, .. } = &mut *ground.memory;
+        let FolderLook { listing, reviews, has_caught_up, .. } = look;
         // The questions on the pages of an answered review change with no file of
         // the review folder.
-        if self.seen.is_some() && !look.has_caught_up.replace(true) {
+        if self.seen.is_some() && !mem::replace(has_caught_up, true) {
             let is_behind = mem::take(&mut viewers.kept.is_behind);
             ground.wakes |=
                 if is_behind { list.take_changes(files, iter::once("")) } else { list.catch_up(files, true) };
@@ -721,12 +747,12 @@ impl Bar {
         {
             return Ok(format!("{{\"move\": null, \"waiting\": {news}}}"));
         }
-        let mut reader = files.read(&look.listing);
+        let mut reader = files.read(listing);
         let kept = &viewers.kept;
         let end = self.seen.map(|_| wait_for_end(kept.next_end, reader.now));
         let mut again = [end, self.seen.and_then(|_| kept.read_again()), None, None];
         if let Some(mark) = &self.mark {
-            let review = look.review(&self.review);
+            let review = find_review(reviews, &self.review);
             let is_held = review.is_held(&mut reader);
             if !is_held {
                 let present = review.mark(&mut reader);
@@ -759,6 +785,10 @@ impl Check for Bar {
         };
         ground.wakes |= viewers.take_moved();
         news
+    }
+
+    fn shows(&self, review: &str) -> bool {
+        self.review == review
     }
 
     /// The page was left or its tab closed.
@@ -1163,8 +1193,8 @@ mod tests {
         let seen = desk.memory.list.version();
         let mut bar = desk.open(open_live, &format!("page=abcdefgh&seen={seen}"));
         assert_eq!(desk.check(&mut bar).0, "");
-        std::thread::sleep(LOOK_LASTS);
         write_file(&vault, "specs/b.html", PAGE);
+        desk.memory.changed.push(PAGES.to_string());
         let (text, ends, _) = desk.check(&mut bar);
         assert!(text.contains(other) && ends && desk.wakes, "{text}");
     }

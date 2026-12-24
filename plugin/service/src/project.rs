@@ -761,6 +761,8 @@ pub struct Memory {
     pub changed: Vec<String>,
 }
 
+/// Among the names of changed files: a file of the folder of an open page.
+pub const PAGES: &str = ".";
 /// The most names kept of changed files, past which any may have changed.
 const MAX_CHANGED: usize = 64;
 
