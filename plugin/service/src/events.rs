@@ -877,6 +877,17 @@ mod tests {
     }
 
     #[test]
+    fn a_page_whose_notes_file_is_gone_keeps_the_status_it_was_served_with() {
+        let mut desk = Desk::new("vanished");
+        desk.put(".notes.0.json", NOTES);
+        desk.serve_page();
+        fs::remove_file(desk.project.vault.join(format!("tmp/review/{ID}.notes.0.json"))).unwrap();
+        desk.memory.changed.push(format!("{ID}.notes.0.json"));
+        let mut stream = desk.open(open_stream, "");
+        assert_eq!(desk.hear(&mut stream), ["answer-state"]);
+    }
+
+    #[test]
     fn a_bar_with_a_move_is_answered_with_the_address_that_leads_to_the_new_review() {
         let mut desk = Desk::new("move");
         let mut bar = desk.open(open_live, "page=abcdefgh&at=");

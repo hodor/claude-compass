@@ -38,6 +38,7 @@ import json
 import os
 import re
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -731,6 +732,69 @@ def test_the_page_of_a_folder_made_again_is_told(open_side, tmp_path):
         assert list_types(stream.read_to("page-changed", 3)) == ["page-changed"]
 
 
+@contextlib.contextmanager
+def refused_to_be_listed(folder):
+    """Has `folder` refuse to be listed until the block ends; the files in it can
+    be opened by their names."""
+    def change(deny):
+        if sys.platform != "win32":
+            return folder.chmod(0o300 if deny else 0o700)
+        rule = ["/deny", "*S-1-1-0:(RD)"] if deny else ["/remove:d", "*S-1-1-0"]
+        subprocess.run(["icacls", str(folder), *rule], check=True, capture_output=True,
+                       creationflags=subprocess.CREATE_NO_WINDOW)
+
+    change(True)
+    try:
+        yield
+    finally:
+        change(False)
+
+
+def test_a_review_folder_that_cannot_be_listed_once_closes_no_page(open_side, tmp_path):
+    """Adversarial where: a listing that failed is taken for an empty folder, so
+    every review counts as withdrawn: the streams end, and the bars are told that
+    all the reviews that wait are gone."""
+    side = open_side(build_project(tmp_path / "project", 2))
+    review = Review(side)
+    seen, mark, _ = read_drawn(side)
+    with open_pages(review.open(), Bar(side, 1, seen, mark)) as (stream, bar):
+        stream.read_to("answer-state")
+        assert not bar.is_answered(0.1)
+        with refused_to_be_listed(review.path.parent):
+            try:
+                os.listdir(review.path.parent)
+                pytest.skip("this user may list every folder")
+            except PermissionError:
+                pass
+            review.path.with_name("other.json").write_bytes(b"{}")
+            time.sleep(0.5)
+        assert not stream.has_ended(0.2), "the stream of an open review ended"
+        news = bar.read(QUIET)
+        assert news is None, f"the bar was told of a change that no review had: {news}"
+        review.reply("once it can be listed")
+        assert list_types(stream.read_to("replies")) == ["replies"]
+
+
+def test_notes_written_again_with_the_same_words_are_told_once(open_side, tmp_path):
+    """Adversarial where: a note that is not whole counts as news at each look, so
+    a page is given the same notes whenever their file is written."""
+    side = open_side(build_project(tmp_path / "project"))
+
+    def case(side):
+        review = Review(side)
+        with open_pages(review.open()) as (stream,):
+            told = [stream.read_to("answer-state")]
+            review.change(lambda body: body["notes"].append({**make_note(), "id": 7}))
+            told += [stream.read_to("replies", settle=QUIET)]
+            for _ in range(3):
+                write_whole(review.notes, review.notes.read_bytes())
+                told += [stream.listen()]
+            return told
+
+    told = compare(side, case)
+    assert [list_types(part) for part in told] == [OPENING, ["replies"], [], [], []]
+
+
 # -- the live request of a bar ------------------------------------------------
 
 def ask_while_away(side, first, count, waiting):
@@ -859,7 +923,8 @@ def probing(*paths):
 def test_no_file_is_read_while_nothing_changes(open_side, tmp_path, left):
     """Adversarial where: the service looks at the files on a clock in place of
     waiting for a change, or the look a page waited for still comes once the page
-    is gone. The end shows that the probes see a page that opens."""
+    is gone. The end shows that the probes see a look: a notes file with another
+    time of change is read again for the page that opens, kept in memory or not."""
     side = open_side(build_project(tmp_path / "project"))
     review = Review(side)
     due = time.time() + STALL_LEAD
@@ -877,6 +942,7 @@ def test_no_file_is_read_while_nothing_changes(open_side, tmp_path, left):
         with probing(review.path, review.notes) as probes:
             time.sleep(max(2.0, due + 1.5 - time.time()) if left else 2.0)
             assert [probe.is_opened() for probe in probes] == [False, False], "a file was read with nothing to tell"
+            os.utime(review.notes)  # opens the file for its times alone, which no probe reports
             with contextlib.closing(connect(side.port, side.page(review.rid, 0, "/events"))):
                 assert wait_until(lambda: any(probe.is_opened() for probe in probes), 5), "the probes see nothing"
 
