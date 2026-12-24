@@ -63,8 +63,8 @@ const END_WAIT: Duration = Duration::from_secs(1);
 /// The longest a handover waits for the answers being made, below the time a
 /// client gives the process to end.
 const HANDOVER_WAIT: Duration = Duration::from_secs(4);
-/// How long the changes to the projects are gathered into one write of the
-/// machine record.
+/// The longest a change to the projects waits for the attaches under way, so
+/// that a burst of them is one write of the machine record.
 const RECORD_WAIT: Duration = Duration::from_millis(100);
 /// The longest a connection may take to send a whole request.
 const REQUEST_WAIT: Duration = Duration::from_secs(30);
@@ -1167,7 +1167,9 @@ impl Server {
             self.used_at = None;
             self.used = true;
         }
-        if self.record_at.is_some_and(|at| at <= now) {
+        // With no attach under way the record is written now, before the answer
+        // that made the change is sent.
+        if self.record_at.is_some_and(|at| at <= now || !self.attaches.is_waiting()) {
             self.keep_record();
         }
         if self.end_by.is_none() {
@@ -1177,9 +1179,6 @@ impl Server {
                 self.hand_over();
                 self.end(now);
             } else if self.used && self.projects.is_empty() && !self.attaches.is_waiting() && self.pending.is_empty() {
-                if self.record_at.is_some() {
-                    self.keep_record();
-                }
                 self.end(now);
             }
         }
