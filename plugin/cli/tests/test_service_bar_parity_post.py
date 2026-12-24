@@ -212,6 +212,17 @@ def test_an_answer_that_was_held_is_read_once_it_is_let_go(open_side, tmp_path):
     assert compare(open_side(tmp_path / "project"), case) == [1, 1, 0, 0]
 
 
+def test_a_request_that_names_another_review_is_not_listed(open_side, tmp_path):  # noqa: F811
+    """Adversarial where: a copy of a request under another file name puts its
+    review on the list a second time, or one that has no bar to open."""
+    reviews = Reviews(tmp_path / "project")
+    first = reviews.request(1, ["specs/a.md"])
+    reviews.request(2, ["specs/b.md"], id=first)
+    reviews.request(3, ["specs/c.md"], id="elsewhere")
+    seen = compare(open_side(tmp_path / "project"), lambda side: list_rest(side, "nobody"))
+    assert seen == {"items": [[first, "Review 1"]], "count": 1}
+
+
 # -- names --------------------------------------------------------------------
 
 FOLDERS = ["\u5ead & <b>'x' \U0001f33f", "\u0645\u0634\u0631\u0648\u0639 \u05d2\u05df", "e\u0301 \u00e9 \u0130\u1e9e",
