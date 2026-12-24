@@ -148,11 +148,16 @@ def test_a_stream_of_requests_is_answered_the_same_wherever_it_is_cut(world, sta
         wanted = [(404, None), (200, b'{"size": 21}'), (200, data), (200, b'{"size": 21}'), (200, ping), (200, ping)]
         return None if (found, closed) == (wanted, False) else f"{[s for s, _ in answers]}, closed: {closed}"
 
-    faults = {"whole": find_fault([stream]), "each byte alone": find_fault([bytes([byte]) for byte in stream])}
-    for at in range(1, len(stream)):
-        faults[f"cut at {at}"] = find_fault([stream[:at], stream[at:]])
-    faults = {name: fault for name, fault in faults.items() if fault}
-    assert not faults, f"{len(faults)} of {len(stream) + 1} cuts: {list(faults.items())[:5]}"
+    cuts = {"whole": [stream], "each byte alone": [bytes([byte]) for byte in stream]}
+    cuts.update({f"cut at {at}": [stream[:at], stream[at:]] for at in range(1, len(stream))})
+    faults = []
+    for name, pieces in cuts.items():
+        fault = find_fault(pieces)
+        if fault:
+            faults.append(f"{name}: {fault}")
+        if len(faults) == 3:  # each can take the whole wait for an answer
+            break
+    assert not faults, "\n".join(faults)
 
 
 def test_a_connection_ends_after_its_answer_when_the_client_asks_and_only_then(world, start_faulty):  # noqa: F811
