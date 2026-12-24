@@ -190,7 +190,6 @@ impl Members {
         self.find(key).map(|at| &self.list[at].1)
     }
 
-    #[allow(dead_code)]
     pub fn get_mut(&mut self, key: &str) -> Option<&mut Value> {
         self.find(key).map(|at| &mut self.list[at].1)
     }

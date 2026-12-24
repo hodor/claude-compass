@@ -245,7 +245,9 @@ class FileRoute(ServeProject):
         self.git("commit", "-q", "-m", "root page")
         rid = self.send(str(root_page))["id"]
         service = self.serve()
-        for relative in ("tmp/review/serve.json", f"tmp/review/{rid}.request.json", "tmp/Review/serve.json"):
+        (self.vault / "tmp" / "serve-python.json").write_text('{"secret": "x"}', encoding="utf-8")
+        for relative in ("tmp/review/serve.json", f"tmp/review/{rid}.request.json", "tmp/Review/serve.json",
+                         "tmp/serve-python.json", "tmp/Serve-Python.json"):
             with self.subTest(relative):
                 status, _, body = http_request(service.port, "GET", self.path(0, rid=rid, tail="/files/" + relative))
                 self.assertEqual(status, 404)

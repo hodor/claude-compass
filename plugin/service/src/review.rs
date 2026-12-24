@@ -162,7 +162,7 @@ fn is_given(answer: Option<&Value>) -> bool {
 /// The length of `wanted`, a text in lower case, at the start of `text`, matched
 /// as Python's `re.I` matches it: the dotted and dotless `i` and the long `s`
 /// are letters of it.
-fn match_start(text: &str, wanted: &str) -> Option<usize> {
+pub fn match_start(text: &str, wanted: &str) -> Option<usize> {
     let mut chars = text.chars();
     let matched = wanted.chars().all(|wanted| {
         chars.next().is_some_and(|c| {
@@ -241,7 +241,6 @@ pub fn list_answer_ids(page: &str) -> Vec<String> {
 /// `{id: {"about", "choices"}}` for each answer of a page, in page order: the
 /// words answered and the values of its radio choices. A question, any answer
 /// but that of a marked guess, also offers `other`.
-#[allow(dead_code)]
 pub fn page_fields(page: &str) -> Value {
     let read = |text: &str| pyvalue::hold(unescape(text));
     let mut fields = Members::default();
