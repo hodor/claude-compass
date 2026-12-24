@@ -917,7 +917,8 @@ def write_whole(path, data, base):
     uniquely named sibling backup and synced, the new bytes go over the old
     ones and the file is cut to their length, and the backup is removed once
     the new bytes are synced. A backup that cannot be written is an OSError
-    with nothing written to `path`; a failure while writing in place leaves
+    with nothing written to `path`, and so is a `path` that cannot be opened,
+    whose backup is removed; a failure while writing in place leaves
     the backup and says its name in the OSError. Either way the bytes of `path`
     are hashed again just before the change; a hash other than `base` is a
     Refusal 409 that leaves `path` as it is. While another process holds `path`
@@ -937,21 +938,26 @@ def write_whole(path, data, base):
             with contextlib.suppress(OSError):
                 backup.unlink()
             raise
+        begun = False
         try:
             with reviewlib._when_released(lambda: open(path, "r+b")) as handle:
                 if hashlib.sha256(handle.read()).hexdigest() != base:
-                    with contextlib.suppress(OSError):
-                        backup.unlink()
                     raise Refusal(409, "the record changed since this page loaded it")
                 handle.seek(0)
+                begun = True
                 handle.write(data)
                 handle.truncate()
                 handle.flush()
                 os.fsync(handle.fileno())
+            begun = False
         except OSError as error:
+            if not begun:
+                raise
             raise OSError(f"the record may be half written; its old text is kept in {backup.name} ({error})") from error
-        with contextlib.suppress(OSError):
-            backup.unlink()
+        finally:
+            if not begun:
+                with contextlib.suppress(OSError):
+                    backup.unlink()
         return hash_saved(path, data)
     staged = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.compass-save")
 
