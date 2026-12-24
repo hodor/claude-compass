@@ -220,6 +220,8 @@ struct Known {
     kept: Option<Box<Kept>>,
     /// Whether a look at it is waiting or at work.
     busy: bool,
+    /// Whether that look is over its limit.
+    late: bool,
     /// Until when it is left alone.
     rests: Option<Instant>,
 }
@@ -228,6 +230,9 @@ struct Known {
 struct Round {
     /// The projects it waits for.
     awaited: HashSet<String>,
+    /// Those of them whose look began before the round, and which it looks at
+    /// once more.
+    again: HashSet<String>,
     since: Instant,
     /// Whether the pages were sent the list before its end.
     told: bool,
@@ -461,13 +466,15 @@ impl Home {
     }
 
     fn take_look(&mut self, key: String, look: Option<Look>, late: bool, now: Instant) {
-        if let Some(current) = &mut self.current {
+        let again = self.current.as_mut().is_some_and(|current| {
             current.awaited.remove(&key);
-        }
+            current.again.remove(&key)
+        });
         let Some(known) = self.known.get_mut(&key) else {
             return;
         };
         known.busy = false;
+        known.late = false;
         if late {
             // It was listed as not reachable, and the next look reads it anew.
             return;
@@ -490,6 +497,16 @@ impl Home {
         if text.is_some() && text != known.text {
             known.text = text;
             self.changed = true;
+        }
+        if again
+            && known.rests.is_none_or(|until| until <= now)
+            && let (Some(entry), Some(current)) = (self.list.find(&key), &mut self.current)
+        {
+            known.busy = true;
+            let (entry, kept, parsed) = (Arc::clone(entry), known.kept.take(), !self.pages.is_empty());
+            lock(&self.desk).tasks.push_back(Task::Look { entry, kept, parsed });
+            current.awaited.insert(key);
+            self.staff(THREADS);
         }
     }
 
@@ -526,8 +543,10 @@ impl Home {
                 Of::Project(key) => {
                     if let Some(current) = &mut self.current {
                         current.awaited.remove(&key);
+                        current.again.remove(&key);
                     }
                     if let (Some(known), Some(entry)) = (self.known.get_mut(&key), self.list.find(&key)) {
+                        known.late = true;
                         known.text = Some(projects::format_unreachable(entry));
                         self.changed = true;
                     }
@@ -543,12 +562,18 @@ impl Home {
         let list = &self.list;
         self.known.retain(|key, known| known.busy || list.find(key).is_some());
         let mut awaited = HashSet::new();
+        let mut again = HashSet::new();
         let mut unread = 0;
         let parsed = !self.pages.is_empty();
         {
             let mut desk = lock(&self.desk);
             for entry in &self.list.entries {
                 let known = self.known.entry(entry.key.clone()).or_default();
+                if known.busy && !known.late && !self.asked.is_empty() {
+                    // A request is for the project as it is after the request.
+                    awaited.insert(entry.key.clone());
+                    again.insert(entry.key.clone());
+                }
                 if known.busy || known.rests.is_some_and(|until| until > now) {
                     continue;
                 }
@@ -559,7 +584,7 @@ impl Home {
                 awaited.insert(entry.key.clone());
             }
         }
-        self.current = Some(Round { awaited, since: now, told: false });
+        self.current = Some(Round { awaited, again, since: now, told: false });
         // Projects read before take one thread a moment.
         self.staff(if unread > 1 { THREADS } else { 1 });
     }
