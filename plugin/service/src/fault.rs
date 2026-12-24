@@ -146,7 +146,6 @@ pub fn tick() {
 
 /// Sleeps for `time` while another program holds a lock: no read waits for the
 /// project's folder meanwhile, however long the thread goes on resting.
-#[cfg_attr(not(feature = "fault-injection"), allow(dead_code))]
 pub fn rest(time: Duration) {
     PROGRESS.with(|current| {
         if let Some(progress) = current.borrow().as_ref() {

@@ -13,15 +13,17 @@ use std::{fs, mem};
 
 use crate::assets::Assets;
 use crate::locks::{Fault, LOCK_TIME, REST, TRIES, name_of, refusal, take_turn, write_new, write_whole};
+use crate::pages::UNLISTED;
 use crate::pytext::read_number;
 use crate::pyvalue::{self, Form, Members, Value, codes, dumps, loads_strict, write_string};
 use crate::review::{page_fields, word_open_questions};
 use crate::routes::{Access, Body, Call, Lane, Route, Run, Served, Shape};
 use crate::server::Answer;
-use crate::session::{Mark, Page, hold_within, is_true, message_key};
+use crate::session::{Mark, Page, hold_within, is_true, is_view, message_key, page_ids};
 use crate::status::read_moment;
 use crate::waiting::{
-    Project, REQUEST, Reader, Request, Verdict, beside, holds_notes, join_words, read_object as read_file, strip,
+    Listing, Project, REQUEST, Reader, Request, Verdict, beside, holds_notes, join_words, read_object as read_file,
+    strip,
 };
 use crate::{fault, order, record};
 
@@ -104,10 +106,15 @@ pub fn find_review(reader: &mut Reader<'_>, id: &str) -> Result<(String, Arc<Req
     }
 }
 
+/// The review folder as it is now.
+pub fn list_folder(files: &Project) -> Result<Listing, Fault> {
+    files.list_folder().map_err(|_| refusal(503, UNLISTED))
+}
+
 /// `find_review` of a review that is not over, as a reading of its own finds it.
 /// Its request is waited for while it is held.
 pub fn find_open(files: &mut Project, id: &str) -> Result<(String, Arc<Request>), Fault> {
-    let listing = files.list_folder();
+    let listing = list_folder(files)?;
     let mut reader = files.read(&listing);
     reader.decide(true);
     let found = find_review(&mut reader, id)?;
@@ -142,7 +149,7 @@ pub fn answer_review(
     let _turn = take_turn(&files.review_folder().join(beside(name, ".answer")))?;
     let mut left = LOOKS;
     loop {
-        let listing = files.list_folder();
+        let listing = list_folder(files)?;
         let mut reader = files.read(&listing);
         reader.decide(is_deciding);
         let done = refuse_ended(&mut reader, name).and_then(|()| act(&mut reader));
@@ -504,8 +511,7 @@ const PAGES_KEPT: usize = 64;
 
 /// The name of the page load that `message` comes from, "" when it gives none.
 fn read_view(message: &Value) -> &str {
-    let is_name = |view: &&str| (8..=40).contains(&view.len()) && view.bytes().all(|byte| byte.is_ascii_alphanumeric());
-    read_named(message, "view").filter(is_name).unwrap_or_default()
+    read_named(message, "view").filter(|view| is_view(view)).unwrap_or_default()
 }
 
 /// What a message says of the page load that it comes from.
@@ -528,7 +534,7 @@ impl<'a> Origin<'a> {
 }
 
 /// The file's id of each note that a page load knows by an id of its own, by that
-/// id, as `page_ids` of the notes file holds them. Only this type reads and writes
+/// id, as `page_ids` of the notes file holds them. Only this type changes
 /// them there.
 struct Names<'a> {
     origin: &'a Origin<'a>,
@@ -538,12 +544,8 @@ struct Names<'a> {
 impl<'a> Names<'a> {
     fn read(body: &Members, origin: &'a Origin<'a>) -> Self {
         let mut ids = Members::default();
-        if let Some(Value::Dict(held)) = body.get("page_ids").and_then(|pages| pages.get(origin.view)) {
-            for (id, file_id) in held.iter() {
-                if let Some(file_id) = file_id.as_str() {
-                    set(&mut ids, id, as_text(file_id));
-                }
-            }
+        for (id, file_id) in page_ids(body.get("page_ids"), origin.view) {
+            set(&mut ids, id, as_text(file_id));
         }
         Self { origin, ids }
     }
@@ -1045,7 +1047,7 @@ fn take_message(call: &mut Call<'_>) -> Result<String, Fault> {
     let kind = read_named(&message, "type").unwrap_or_default().to_string();
     call.ground.wakes = true;
     answer_review(files, &name, false, &mut |reader| {
-        let session = call.ground.project.sessions.get_load(id, position, read_view(&message));
+        let session = call.ground.project.sessions.get(id, position, read_view(&message));
         let Some(mut page) = hold_within(&session, LOCK_TIME) else {
             return refuse(503, "another message of the page is being saved");
         };
@@ -1053,7 +1055,7 @@ fn take_message(call: &mut Call<'_>) -> Result<String, Fault> {
             let path = reader.locate(&request, position);
             fault::tick();
             let text = path.and_then(|path| fs::read(path).ok());
-            page.fields = text.map(|text| page_fields(&String::from_utf8_lossy(&text)));
+            page.fields = text.map(|text| Arc::new(page_fields(&String::from_utf8_lossy(&text))));
         }
         let document = Document { review: reader.review, id, position, file: &request.files[position] };
         let rev = save_message(&document, reader, &mut page, &kind, &mut message)?;
@@ -1109,14 +1111,14 @@ fn save_message(
         }
         "answer" => {
             let part = |key| message.get(key);
-            let mut given = check_answer(part("id"), part("choice"), part("text"), page.fields.as_ref())?;
+            let mut given = check_answer(part("id"), part("choice"), part("text"), page.fields.as_deref())?;
             let id = read_named(message, "id").unwrap_or_default();
             change_notes(document, &mut |body| {
                 put_in(body, "answers", id, mem::take(&mut given));
                 Ok(())
             })?;
         }
-        "widget" => save_widget(document, message.take("record").unwrap_or(Value::Null), page.fields.as_ref())?,
+        "widget" => save_widget(document, message.take("record").unwrap_or(Value::Null), page.fields.as_deref())?,
         "send" => {
             let names = message.get("notes").and_then(Value::as_list);
             let names: Option<Vec<&str>> = names.and_then(|names| names.iter().map(Value::as_str).collect());

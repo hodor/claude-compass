@@ -300,7 +300,8 @@ def test_compass_validate_does_not_read_a_card_file_as_an_artifact(tmp_path):
 def commit_pool(project, count, page):
     """`count` commits that each hold the page, made in one fast-import run;
     returns their full hashes."""
-    stream = bytearray()
+    blob = count + 1
+    stream = bytearray(b"blob\nmark :%d\ndata %d\n" % (blob, len(page))) + page + b"\n"
     for i in range(1, count + 1):
         message = ("pool %d" % i).encode()
         stream += (b"commit refs/heads/pool\nmark :%d\n"
@@ -308,14 +309,15 @@ def commit_pool(project, count, page):
                    % (i, 1700000000 + i, len(message), message))
         if i > 1:
             stream += b"from :%d\n" % (i - 1)
-        stream += (b"M 100644 inline %s\ndata %d\n"
-                   % (PAGE_PATH.encode(), len(page))) + page + b"\n"
+        else:
+            stream += b"M 100644 :%d %s\n" % (blob, PAGE_PATH.encode())
     marks = project.root / "pool-marks.txt"
     subprocess.run(
         ["git", "fast-import", "--quiet", "--export-marks=%s" % marks],
         cwd=str(project.root), input=bytes(stream), check=True,
         capture_output=True, env=clean_environment(project.root))
-    return [line.split()[1] for line in marks.read_text().splitlines()]
+    named = (line.split() for line in marks.read_text().splitlines())
+    return [full for mark, full in named if mark != ":%d" % blob]
 
 
 def test_a_since_page_still_checks_when_its_short_commit_is_shared(tmp_path):
@@ -323,9 +325,10 @@ def test_a_since_page_still_checks_when_its_short_commit_is_shared(tmp_path):
     first seven hex digits and `deck check` resolves that prefix again. A
     repository holding a second commit with the same seven digits (a pair in
     about thirty thousand commits) makes git refuse the prefix, so a page built
-    correctly fails its check with "names no commit"."""
+    correctly fails its check with "names no commit". A hundred thousand commits
+    hold about eighteen such pairs."""
     project = built_project(tmp_path)
-    hashes = commit_pool(project, 40000, project.page.read_bytes())
+    hashes = commit_pool(project, 100000, project.page.read_bytes())
     by_prefix = {}
     for full in hashes:
         by_prefix.setdefault(full[:7], []).append(full)

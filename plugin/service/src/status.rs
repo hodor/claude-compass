@@ -396,7 +396,9 @@ impl Reader<'_> {
         let file = beside(name, ".owner");
         let text = self.listing.get(&file).and_then(|_| {
             fault::tick();
-            String::from_utf8(fs::read(self.review.join(to_os(&file))).ok()?).ok()
+            let read = fs::read(self.review.join(to_os(&file)));
+            self.is_whole &= !read.as_ref().is_err_and(|error| error.kind() != io::ErrorKind::NotFound);
+            String::from_utf8(read.ok()?).ok()
         });
         let named = text.map(pyvalue::hold);
         let named = named.as_deref().map(strip).filter(|owner| !owner.is_empty());
@@ -422,7 +424,8 @@ impl Reader<'_> {
         }
         let name = format!("{session}.json");
         let path = self.review.parent()?.join("turns").join(&name);
-        let body = self.read_settled(&name, false, &|| read_object(&path)).ok()??;
+        let body = self.read_settled(&name, false, &|| read_object(&path));
+        let body = body.inspect_err(|_| self.is_whole = false).ok()??;
         let at = read_seconds(body.get("at"))?;
         let state = body.get("state").and_then(Value::as_str);
         let is_dead =
@@ -654,7 +657,6 @@ impl Reader<'_> {
     /// The words of Compass's `working` status of the review, empty when it has
     /// none; None when Compass reports no work under way. Of a review that is
     /// over, the status is the one its files hold.
-    #[allow(dead_code)]
     pub fn working_text(&mut self, name: &str) -> Option<String> {
         let shown =
             if self.has_ended(name) { self.read_held(name).map(Shown::Held) } else { self.judge_status(name).0 };
@@ -729,7 +731,6 @@ fn cut_words(text: &str) -> String {
 
 /// What a page says of a `shown` status that waits on the human, from `words`,
 /// the object of `words.json`; None for any other status.
-#[allow(dead_code)]
 pub fn word_status(shown: &Value, words: &Value) -> Option<String> {
     let state = shown.get("state")?.as_str()?;
     let words = words.get("waiting_states")?.get(state)?.as_str()?;
@@ -755,7 +756,10 @@ pub fn open_at(args: &[OsString]) -> Option<Project> {
 /// each request file of the vault.
 pub fn print_statuses(args: &[OsString]) -> Option<io::Result<()>> {
     let mut project = open_at(args)?;
-    let listing = project.list_folder();
+    let listing = match project.list_folder() {
+        Ok(listing) => listing,
+        Err(error) => return Some(Err(error)),
+    };
     let mut reader = project.read(&listing);
     let entries: Vec<String> = listing.requests().map(|name| format_entry(&mut reader, name)).collect();
     Some(print(&format_list(&entries, |out, entry| out.push_str(entry))))
@@ -890,7 +894,7 @@ mod tests {
         let put = |suffix: &str, text: &str| write(&vault, &format!("tmp/review/{ID}.{suffix}"), text);
         let read = |now: f64| {
             let mut project = Project::open(&vault).at(now);
-            let listing = project.list_folder();
+            let listing = project.list_folder().unwrap();
             project.read(&listing).working_text(&format!("{ID}{REQUEST}"))
         };
         let now = parse_iso("2026-12-24T10:00:00Z").unwrap();

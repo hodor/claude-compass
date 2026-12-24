@@ -1199,7 +1199,6 @@ def test_stop_ends_the_streams_of_its_project_alone(world):
         assert renames_within(stopped.folder), "the stopped project's folder is still held"
 
 
-@mark_served_by("TASK-803", "what the event stream carries")
 def test_a_stop_leaves_another_projects_stream_telling_its_page(world):
     """Adversarial where: `/stop` drops the watch or the stream table of the whole
     process, so another project's page stays open and hears nothing."""
@@ -1329,7 +1328,6 @@ def test_a_page_that_returns_keeps_the_watch_and_one_that_comes_later_restarts_i
     assert not try_rename(project.folder), "the watch did not start again"
 
 
-@mark_served_by("TASK-803", "what the event stream carries")
 @WINDOWS_ONLY
 def test_a_watch_started_again_tells_its_page_what_changed(world):
     """Adversarial where: the watch is started again and its changes are not
@@ -1733,21 +1731,20 @@ def test_only_the_reviews_own_token_makes_a_page(world):
         "a refused request keeps the project"
 
 
-@pytest.mark.parametrize("case", ["an event stream that is reset", "a live request for a review that is gone"])
+@pytest.mark.parametrize("case", ["a live request for a closed review", "a live request for a review that is gone"])
 def test_a_page_keeps_its_own_project_until_it_is_gone(world, case):
-    """Adversarial where: only one of the two page requests counts for the
-    release, a page needs a request file, a connection dropped by a reset is
-    never seen as gone, or one page count covers every project."""
+    """Adversarial where: a page counts for the release only while its review is
+    open or has a request file, a connection dropped by a reset is never seen as
+    gone, or one page count covers every project. A live request is the page that
+    outlives its review: the stream of one that is over ends."""
     world.start(world.project(), *SHORT)
-    streamed = case.startswith("an event")
-    project = world.attach(world.project(bare=not streamed))
+    closed = case.endswith("closed review")
+    project = world.attach(world.project(bare=not closed))
     bare = world.attach(world.project(bare=True))
     port, bare_port = project.port, bare.port
-    if streamed:
-        page = connect_page(world, project)
+    page = open_live(world, project, project.rid if closed else reviewlib.new_id())
+    if closed:
         close_review(project)
-    else:
-        page = open_live(world, project, reviewlib.new_id())
     time.sleep(IDLE_SECONDS + 2)
     assert port_open(port), "released with a page connected"
     assert not port_open(bare_port), "one project's page keeps another"
@@ -1756,6 +1753,28 @@ def test_a_page_keeps_its_own_project_until_it_is_gone(world, case):
     sleep_until(since + IDLE_SECONDS - 2)
     assert port_open(port), "released before its time after the page left"
     assert wait_port_closed(port, 2 + SLACK), "a page dropped by a reset still keeps its project"
+
+
+@WINDOWS_ONLY
+def test_a_stream_keeps_the_watch_of_its_own_project_until_it_is_reset(world):
+    """Adversarial where: a stream does not count as a page, one that is dropped
+    by a reset is never seen as gone, or one page count covers every project.
+    The review stays open, so the stream does too and the project is kept: what
+    the page alone keeps is the watch."""
+    other = world.start(world.project(), *SHORT)
+    project = world.attach(world.project())
+    connect_page(world, other).leave()
+    page = connect_page(world, project)
+    time.sleep(WATCH_SECONDS + 1.5)
+    assert not page.ends(0.2), "the stream of an open review ended"
+    assert not try_rename(project.folder), "the watch ended with a stream connected"
+    assert renames_within(other.folder, 5), "one project's page keeps the watch of another"
+    since = time.monotonic()
+    reset(page)
+    sleep_until(since + WATCH_SECONDS - 1.5)
+    assert not try_rename(project.folder), "the watch ended before its time after the page left"
+    assert renames_within(project.folder, 5), "a page dropped by a reset still keeps the watch"
+    assert project.answers(), "a project with an open review was released"
 
 
 def test_every_page_that_comes_and_goes_starts_the_release_time_anew(world):
@@ -1878,6 +1897,45 @@ def test_no_release_or_age_timer_starts_an_ended_watch_again(world):
     assert project.answers()
 
 
+@contextlib.contextmanager
+def refused_to_be_listed(folder):
+    """Has `folder` refuse to be listed until the block ends; the files in it can
+    be opened by their names."""
+    def change(deny):
+        if sys.platform != "win32":
+            return folder.chmod(0o300 if deny else 0o700)
+        rule = ["/deny", "*S-1-1-0:(RD)"] if deny else ["/remove:d", "*S-1-1-0"]
+        subprocess.run(["icacls", str(folder), *rule], check=True, capture_output=True,
+                       creationflags=subprocess.CREATE_NO_WINDOW)
+
+    change(True)
+    try:
+        try:
+            os.listdir(folder)
+        except PermissionError:
+            pass
+        else:
+            pytest.skip("this user may list every folder")
+        yield
+    finally:
+        change(False)
+
+
+def test_a_review_folder_that_cannot_be_listed_when_the_release_is_due_keeps_its_project(world):
+    """Adversarial where: a listing that failed is taken for a folder with no
+    review, so a project with an open review is released at that moment."""
+    world.start(world.project(), *times(2, 3))
+    project = world.attach(world.project())
+    port = project.port
+    connect_page(world, project).leave()
+    left = time.monotonic()
+    sleep_until(left + 2)
+    with refused_to_be_listed(reviewlib.review_dir(project.vault)):
+        sleep_until(left + 4)
+    assert not reviewlib.has_ended(project.request_file())
+    assert not wait_port_closed(port, 1), "a project with an open review was released"
+
+
 def test_a_stopped_projects_timers_do_not_act_on_its_next_attach(world):
     """Adversarial where: the release or watch timer armed before `/stop` is kept
     under the port, which the next attach takes again, so it releases the new
@@ -1916,16 +1974,18 @@ def test_a_stopped_projects_timers_do_not_act_on_its_next_attach(world):
 def test_a_page_stays_a_page_longer_than_a_request_may_take(world):
     """Adversarial where: the 30 s a connection has to send its request also run
     for a stream or a live request the service holds, so an open page is dropped
-    and its watch and its project go with it."""
+    and its watch and its project go with it. The stream is of an open review and
+    the live request of a closed one, whose project only the page keeps."""
     world.start(world.project(), *SHORT)
-    project = world.attach(world.project())
-    pages = {"events": connect_page(world, project), "live": connect_page(world, project, "live")}
-    close_review(project)
+    projects = {kind: world.attach(world.project()) for kind in ("events", "live")}
+    pages = {kind: connect_page(world, project, kind) for kind, project in projects.items()}
+    close_review(projects["live"])
     time.sleep(33)
     assert {name: page.ends(0.2) for name, page in pages.items()} == {"events": False, "live": False}
-    assert project.answers()
-    if sys.platform == "win32":
-        assert not try_rename(project.folder), "the watch ended under an open page"
+    for kind, project in projects.items():
+        assert project.answers(), f"the project went under an open page: {kind}"
+        if sys.platform == "win32":
+            assert not try_rename(project.folder), f"the watch ended under an open page: {kind}"
 
 
 def test_the_watch_time_is_sixty_seconds_when_no_flag_sets_it(world):

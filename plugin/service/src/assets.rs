@@ -34,7 +34,6 @@ const MARKS: [&str; 4] = [
 ];
 
 /// The names of the files that a bar loads.
-#[allow(dead_code)]
 pub struct BarFiles {
     pub style: String,
     /// The style of a bar that shows the band of a review at work.
@@ -82,7 +81,6 @@ impl Assets {
     }
 
     /// The file `name` of the folder placed last, or of the one shown before it.
-    #[allow(dead_code)]
     pub fn open_file(&self, name: &str) -> io::Result<File> {
         self.open()?.open_file(name).or_else(|error| {
             let before = self.shown.lock().unwrap_or_else(PoisonError::into_inner)[1].clone();
@@ -92,7 +90,7 @@ impl Assets {
 }
 
 impl Folder {
-    fn open_file(&self, name: &str) -> io::Result<File> {
+    pub fn open_file(&self, name: &str) -> io::Result<File> {
         fault::tick();
         if is_file_name(name) { File::open(self.0.join(name)) } else { Err(not_found()) }
     }
@@ -105,7 +103,6 @@ impl Folder {
 
     /// The names of the files that a bar loads, each found by its first line. An
     /// error unless each is there once.
-    #[allow(dead_code)]
     pub fn list_bar_files(&self) -> io::Result<BarFiles> {
         fault::tick();
         let mut found = [const { None }; MARKS.len()];

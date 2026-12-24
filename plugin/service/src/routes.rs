@@ -39,21 +39,18 @@ pub enum Shape {
     #[allow(dead_code)]
     Fixed(&'static str),
     /// `/static/<name>`
-    #[allow(dead_code)]
     Static,
     /// `/r/<id>/<token>[/<tail>]`
     Bar(&'static str),
     /// `/r/<id>/<i>/<token>[/<tail>]`
     Page(&'static str),
     /// `/r/<id>/<i>/<token>/files/<path>`
-    #[allow(dead_code)]
     PageFiles,
 }
 
 /// Who may call a route.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Access {
-    #[allow(dead_code)]
     Anyone,
     /// A holder of the review's token.
     Token,
@@ -109,7 +106,6 @@ pub struct Call<'a> {
 
 /// What a route and a check work with.
 pub struct Ground<'a> {
-    #[cfg_attr(not(feature = "fault-injection"), allow(dead_code))]
     pub project: &'a Arc<Shared>,
     /// What the read lane keeps between its jobs. On the write lane it is a new
     /// one, so a post reads its files anew and finds no bar viewer.
@@ -121,10 +117,8 @@ pub struct Ground<'a> {
 
 /// What a route gives.
 pub enum Served {
-    #[cfg_attr(not(feature = "fault-injection"), allow(dead_code))]
     Answer(Answer),
     /// The answer whose body is that part of a file.
-    #[allow(dead_code)]
     File(Answer, FilePart),
     /// The connection stays open.
     Hold(Hold),
@@ -145,6 +139,12 @@ pub struct Hold {
 /// While its client has much yet to take, it waits.
 pub trait Check: Send {
     fn check(&mut self, ground: &mut Ground<'_>) -> News;
+
+    /// Whether it is of a page or a bar of `review`, whose changes it is the
+    /// first to hear.
+    fn shows(&self, _review: &str) -> bool {
+        false
+    }
 
     /// The client closed the connection.
     fn leave(&mut self, _ground: &mut Ground<'_>) {}

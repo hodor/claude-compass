@@ -17,8 +17,8 @@ use crate::routes::Call;
 use crate::server::decode_query;
 use crate::waiting::{Reader, Request, strip};
 use crate::writes::{
-    POSITION, answer_review, find_open, find_review, read_digits, read_named, read_object, read_position, refuse,
-    refuse_reading, refuse_unread,
+    POSITION, answer_review, find_open, find_review, list_folder, read_digits, read_named, read_object, read_position,
+    refuse, refuse_reading, refuse_unread,
 };
 
 /// The files that a save of this process has the turn for, each by its volume
@@ -81,7 +81,7 @@ fn read_query(query: &str) -> Option<usize> {
 /// of its bytes.
 pub fn load(call: &mut Call<'_>) -> Result<String, Fault> {
     let files = &mut call.ground.memory.files;
-    let listing = files.list_folder();
+    let listing = list_folder(files)?;
     let mut reader = files.read(&listing);
     let (_, request) = find_review(&mut reader, &call.address.id)?;
     let position = read_query(&call.request.query).ok_or_else(|| refusal(400, POSITION))?;
