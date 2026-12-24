@@ -32,6 +32,8 @@ import json
 import os
 import sys
 import threading
+from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -155,6 +157,32 @@ class OpenQuestions(web_tests.WebProject):
         name = self.notes_file(1).name
         self.assert_refused_as_unreadable(*self.route("done", {}), name)
         self.assert_refused_as_unreadable(*self.verdict_answer(1, "approved"), name)
+        self.assertEqual(self.written(), [])
+        self.assertFalse(reviewlib.closed_path(self.request_file()).exists())
+
+    def test_the_question_of_a_page_that_is_held_is_not_passed_over(self):
+        """Adversarial where: a held page reads as one with no question, so the
+        review is approved or finished over a question nobody answered."""
+        self.start(self.plan, self.page)
+        routes = (("done", {}), ("verdict", {"document": 1, "verdict": "approved"}))
+        for tail, body in routes:
+            def refuse_open():
+                status, answer = self.route(tail, body)
+                self.assertEqual((status, answer.get("error")), (409, "Answer the 1 open question first."))
+
+            with self.subTest(tail, held="a moment"):
+                each_read_refused(self, self.page.name, refuse_open, self.service.thread)
+        real = Path.read_text
+
+        def read_text(path, *args, **kwargs):
+            if path.name == self.page.name and threading.current_thread() is not self.service.thread:
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", read_text):
+            for tail, body in routes:
+                with self.subTest(tail, held="always"):
+                    self.assert_refused_as_unreadable(*self.route(tail, body), self.page.name)
         self.assertEqual(self.written(), [])
         self.assertFalse(reviewlib.closed_path(self.request_file()).exists())
 

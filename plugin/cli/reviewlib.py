@@ -1264,14 +1264,26 @@ def read_json(path):
     try:
         return read_released_json(path)
     except PermissionError as error:
-        raise FileUnreadable(f"{Path(path).name} is held open by another process") from error
+        raise _held_open(path) from error
+
+
+def _held_open(path):
+    return FileUnreadable(f"{Path(path).name} is held open by another process")
 
 
 def _read_object(path):
     """`read_json` of the file as it is at this moment."""
     try:
-        value = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+        return _parse_object(Path(path).read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
+        return None
+
+
+def _parse_object(text):
+    """The JSON object `text` holds, or None."""
+    try:
+        value = json.loads(text or "")
+    except ValueError:
         return None
     return value if isinstance(value, dict) else None
 
@@ -1895,11 +1907,12 @@ def _finds_work_beside(request_path, request, documents):
     return _has_untaken(_list_answering(request_path, request, answers, left), mine)
 
 
-def waits_on_human(request_path, request, lifecycle=None):
+def waits_on_human(request_path, request, lifecycle=None, held=None):
     """Whether the review waits on the human: a document of it has no answer,
     or, with every document answered and the review not over, a document no
     newer review took over holds an open question. `lifecycle` is its state
-    when the caller has read it. A page to read never waits."""
+    when the caller has read it. A page to read never waits. `held` is that of
+    `open_questions`."""
     if is_read_only(request):
         return False
     if lifecycle is None:
@@ -1908,7 +1921,7 @@ def waits_on_human(request_path, request, lifecycle=None):
         return lifecycle in WAITING_LIFECYCLES
     taken_over = taken_over_positions(request_path, request)
     positions = [i for i in range(len(request_files(request))) if i not in taken_over]
-    return bool(open_questions(vault_of_request(request_path), request_path, request, positions))
+    return bool(open_questions(vault_of_request(request_path), request_path, request, positions, held))
 
 
 def read_review_title(request, review_id):
@@ -3254,33 +3267,54 @@ def _given(answer):
     return (isinstance(choice, str) and choice.strip() not in ("", "-")) or written
 
 
-def open_questions(compass_vault, request_path, request, positions):
+def open_questions(compass_vault, request_path, request, positions, held=None):
     """`{position: [answer id]}` for the documents among `positions` whose
     `.html` page holds a question (a `data-answer-id` fieldset) with no answer
     in the document's notes file, in page order; a document with none is left
     out. An answer is given once it holds a choice or a text, `other` once it
-    holds a text. Inside `deciding()` a notes file that stays unreadable is a
-    `FileUnreadable`; elsewhere it holds no answer."""
+    holds a text. Inside `deciding()` a page or a notes file that stays
+    unreadable is a `FileUnreadable`. Elsewhere such a page has no question and
+    such a notes file has no answer; the list `held` takes the path of each one
+    that another process keeps from being read."""
+    held = [] if held is None else held
     located = locate(compass_vault, request)
     if located is None:
         return {}
     found = {}
     for position in positions:
         rel, path = located[1][position]
-        if not rel.lower().endswith(".html"):
+        # A folder of that name is no page, now or later.
+        if not rel.lower().endswith(".html") or os.path.isdir(path):
             continue
-        try:
-            page_text = Path(path).read_text(encoding="utf-8", errors="replace")
-        except OSError:
+        page_text = _read_or_name(path, held, encoding="utf-8", errors="replace")
+        if page_text is None:
             continue
         notes = notes_path(request_path, position)
-        body = read_notes(notes) if _is_deciding() else read_json(notes)
-        held = body.get("answers") if isinstance(body, dict) else None
-        held = held if isinstance(held, dict) else {}
-        ids = [answer_id for answer_id, _ in page_answers(page_text) if not _given(held.get(answer_id))]
+        body = read_notes(notes) if _is_deciding() else _parse_object(_read_or_name(notes, held, encoding="utf-8-sig"))
+        answers = body.get("answers") if isinstance(body, dict) else None
+        answers = answers if isinstance(answers, dict) else {}
+        ids = [answer_id for answer_id, _ in page_answers(page_text) if not _given(answers.get(answer_id))]
         if ids:
             found[position] = ids
     return found
+
+
+def _read_or_name(path, held, **how):
+    """The text of `path` read with `how`, None when it cannot be read. A file
+    another process holds open is waited for inside `deciding()`,
+    `FileUnreadable` when it stays held; elsewhere `held` takes its path."""
+    def read():
+        return Path(path).read_text(**how)
+
+    try:
+        return _when_released(read) if _is_deciding() else read()
+    except PermissionError as error:
+        if _is_deciding():
+            raise _held_open(path) from error
+        held.append(path)
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def open_questions_words(count):

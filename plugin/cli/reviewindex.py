@@ -25,7 +25,8 @@ HISTORY = 4096
 # A folder changed twice within one tick of the file system's clock keeps the time of the first
 # change, so a listing stands for that time only once the time is this old.
 SETTLED_NS = 100_000_000
-# The `synced` of a folder that has to be listed again; no folder time and no missing folder equals it.
+# The `synced` of a folder that has to be listed again, and the time of a page or a notes file that
+# has to be read again; no time of a file and no missing file equals it.
 UNSETTLED = object()
 
 
@@ -49,7 +50,7 @@ class ReviewIndex:
         self.open = set()
         self.ends = {}
         # `{review id: {page path: modification time}}` of the answered reviews, whose open
-        # questions come from their pages.
+        # questions come from their pages, and of the files held when they were judged.
         self.pages = {}
         self.waiting = {}
         # Counting from the clock, a version a page holds from before a restart is never a current one.
@@ -236,9 +237,14 @@ class ReviewIndex:
                 located = reviewlib.locate(self.vault, request)
                 pages = {page: self._stamp(page) for rel, page in (located[1] if located else ())
                          if rel.lower().endswith(".html")}
+            held = []
             with self.reading(rid):
-                if reviewlib.waits_on_human(path, request, lifecycle):
+                if reviewlib.waits_on_human(path, request, lifecycle, held):
                     waiting = self._waiting_entry(rid, request)
+            if held:
+                # The review stays as it was, and the next `sync` reads these files.
+                waiting = self.waiting.get(rid)
+                pages.update(dict.fromkeys(held, UNSETTLED))
         if unended:
             self.open.add(rid)
         else:
