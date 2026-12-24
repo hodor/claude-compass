@@ -10,6 +10,8 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write;
 
+use crate::order;
+
 const MARK: u32 = 0x4E00;
 /// The most digits Python's `int` reads.
 const MAX_DIGITS: usize = 4300;
@@ -279,7 +281,7 @@ pub fn dumps(value: &Value, form: Form) -> Option<String> {
                     out.push('{');
                     let mut listed: Vec<_> = members.iter().collect();
                     if form == Form::Sorted {
-                        listed.sort_by(|(a, _), (b, _)| codes(a).cmp(codes(b)));
+                        order::sort_by(&mut listed, |(a, _), (b, _)| codes(a).cmp(codes(b)));
                     }
                     open.push(Rest::Dict(listed.into_iter()));
                 }

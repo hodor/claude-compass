@@ -19,6 +19,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::fault;
+use crate::order;
 use crate::pypath::{self, Resolver, plain};
 use crate::pytext::{is_word, parse_iso, read_number, unescape};
 use crate::pyvalue::{self, Value, codes, from_os, to_os};
@@ -101,7 +102,7 @@ impl Listing {
                 Some(Entry { fold: fold(&name).into_owned(), meta: metadata.ok().map(|m| Meta::of(&m)), name })
             })
             .collect();
-        entries.sort_unstable_by(|a, b| (&a.fold, &a.name).cmp(&(&b.fold, &b.name)));
+        order::sort_by(&mut entries, |a, b| (&a.fold, &a.name).cmp(&(&b.fold, &b.name)));
         Some(Self(entries))
     }
 
@@ -153,7 +154,7 @@ impl Listing {
             .starting(prefix)
             .filter_map(|name| Some((read_number(name[prefix.len()..].strip_suffix(".json")?)?, name.to_string())))
             .collect();
-        found.sort_by(|a, b| a.0.cmp(&b.0));
+        order::sort_by(&mut found, |a, b| a.0.cmp(&b.0));
         found
     }
 }
@@ -444,7 +445,7 @@ impl Project {
         }
         sort_waiting(&mut waiting);
         rows.waiting = waiting.into_iter().map(|(ns, id, title)| Row { id, title, at: ns as f64 / 1e9 }).collect();
-        over.sort_by(|a, b| b.0.total_cmp(&a.0));
+        order::sort_by(&mut over, |a, b| b.0.total_cmp(&a.0));
         let mut ended: Vec<(Row, Files)> = Vec::new();
         for (written, name) in over {
             if ended.len() >= most && ended.last().is_some_and(|(last, _)| last.at > written + CLOCK_SLACK) {
@@ -568,7 +569,7 @@ impl Project {
 
 /// Sorts `(time, id, title)` of the waiting reviews, the newest request first.
 fn sort_waiting(found: &mut [(i128, String, String)]) {
-    found.sort_by(|a, b| {
+    order::sort_by(found, |a, b| {
         b.0.cmp(&a.0).then_with(|| codes(&b.1).cmp(codes(&a.1))).then_with(|| codes(&b.2).cmp(codes(&a.2)))
     });
 }

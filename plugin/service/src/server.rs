@@ -50,6 +50,7 @@ use crate::assets::Assets;
 use crate::fault::{self, Context, Progress};
 use crate::home::{self, Act, Home, Take};
 use crate::http::{Head, Parsed, Request, parse_head, write_head, write_stream_head};
+use crate::order;
 use crate::pending::Pending;
 use crate::posts::Posts;
 use crate::project::{
@@ -1267,7 +1268,7 @@ impl Server {
             }
         }
         // Those checked longest ago come first.
-        wanted.sort_unstable();
+        order::sort(&mut wanted);
         self.check_turn += 1;
         let mut checks = Vec::new();
         for (_, token) in wanted.into_iter().take(CHECKS) {
