@@ -574,20 +574,50 @@ def _kill_service(pid):
     return True
 
 
+def _list_served(service):
+    """`[vault, port]` of each project of the port record whose `serve.json` names
+    the service `service`."""
+    import reviewserve
+
+    try:
+        recorded = reviewserve.read_ports(reviewserve.ports_path())
+    except (OSError, ValueError):
+        return []
+    found = []
+    for vault in recorded:
+        info = reviewserve.read_info(Path(vault))
+        if info is not None and info["pid"] == service["pid"]:
+            found.append([vault, info["port"]])
+    return found
+
+
+def _hand_on(service, projects):
+    """Name `projects` in the machine record of the ended service `service`, for
+    the next one to serve, when that record names none itself."""
+    held = _read_record_file()
+    if projects and held and held.get("pid") == service["pid"] and not held.get("handover"):
+        with contextlib.suppress(OSError):
+            _write_record({**held, "handover": projects})
+
+
 def _end_service(service, challenge):
     """Have the service `service`, which gave `challenge` with its proof, hand
     its projects over and end; whether its process has ended. One that knows no
-    handover (404), or accepts it and does not end within `HANDOVER_SECONDS`, is
-    stopped. One that gives no other answer is waited for and left running."""
+    handover (404) is stopped, and its projects are handed on for it. One that
+    accepts it and does not end within `HANDOVER_SECONDS` is stopped. One that
+    gives no other answer is waited for and left running."""
     import reviewserve
 
     pid = service["pid"]
     was_service = _is_service_process(pid)
     answer = reviewserve.post_call(service, "handover", {}, challenge, HANDOVER_SECONDS)
     status = None if answer is None else answer[0]
+    served = _list_served(service) if status == 404 else []
     ended = status != 404 and wait_for_end(pid, was_service, HANDOVER_SECONDS)
     if not ended and status in (200, 404):
         ended = (_kill_service(pid) and wait_for_end(pid, was_service, HANDOVER_SECONDS)) or _has_ended(pid, was_service)
+    if ended:
+        _hand_on(service, served)
     log(f"the review service, process {pid}, " + ("ended for a handover" if ended else "did not end"))
     return ended
 
