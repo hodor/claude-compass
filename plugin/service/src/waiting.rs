@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::fault;
 use crate::pypath::{self, Resolver, plain};
 use crate::pytext::{is_word, parse_iso, read_number, unescape};
 use crate::pyvalue::{self, Value, codes, from_os, to_os};
@@ -74,10 +75,12 @@ struct Listing(Vec<Entry>);
 
 impl Listing {
     fn read(folder: &Path) -> Option<Self> {
+        fault::tick();
         let mut entries: Vec<Entry> = fs::read_dir(folder)
             .ok()?
             .filter_map(Result::ok)
             .filter_map(|entry| {
+                fault::tick();
                 let name = from_os(&entry.file_name());
                 // A link has the size and time of the file it names, as `stat` gives them.
                 let linked = entry.file_type().is_ok_and(|kind| kind.is_symlink());
@@ -231,6 +234,8 @@ fn split_extension(name: &str) -> (&str, &str) {
 
 /// The parsed object at `path`, or None when absent or not a whole JSON object.
 fn read_object(path: &Path) -> Option<Value> {
+    fault::tick();
+    fault::inject::at_read(path);
     let bytes = fs::read(path).ok()?;
     let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
     let value = pyvalue::loads(std::str::from_utf8(text).ok()?)?;
@@ -281,6 +286,7 @@ pub struct Project {
 impl Project {
     /// The project whose `.compass` folder is `vault`, which may not exist.
     pub fn open(vault: &Path) -> Self {
+        fault::tick();
         let vault = fs::canonicalize(vault).map(plain).unwrap_or_else(|_| vault.to_path_buf());
         let root = vault.parent().map(Path::to_path_buf).unwrap_or_else(|| vault.clone());
         let review = vault.join("tmp").join("review");
@@ -492,7 +498,10 @@ impl<'a> Call<'a> {
 
     fn obsidian_root(&self) -> Option<&Path> {
         self.obsidian
-            .get_or_init(|| self.vault.ancestors().find(|a| a.join(".obsidian").is_dir()).map(Path::to_path_buf))
+            .get_or_init(|| {
+                fault::tick();
+                self.vault.ancestors().find(|a| a.join(".obsidian").is_dir()).map(Path::to_path_buf)
+            })
             .as_deref()
     }
 
@@ -812,12 +821,14 @@ impl<'a> Call<'a> {
     }
 
     fn page_questions(&mut self, path: PathBuf) -> Option<Rc<Vec<String>>> {
+        fault::tick();
         let meta = Meta::of(&fs::metadata(&path).ok()?);
         if let Some((held, ids)) = self.cache.pages.get(&path)
             && *held == meta
         {
             return Some(Rc::clone(ids));
         }
+        fault::tick();
         let text = String::from_utf8_lossy(&fs::read(&path).ok()?).replace("\r\n", "\n").replace('\r', "\n");
         let ids = Rc::new(answer_ids(&text));
         self.cache.pages.insert(path, (meta, Rc::clone(&ids)));
