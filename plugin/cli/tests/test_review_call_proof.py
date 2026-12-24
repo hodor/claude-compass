@@ -171,7 +171,7 @@ class SecretStaysHome(Calls):
             with self.subTest(name):
                 program = self.take_over(challenge=None)
                 self.run_client(name)
-                self.assertEqual(program.list_requests(), [b"GET /ping"])
+                self.assertEqual(set(program.list_requests()), {b"GET /ping"})
                 self.assertNotIn(self.secret().encode(), program.join_heard())
 
     def test_stop_names_the_process_of_a_service_that_takes_no_proof(self):

@@ -348,7 +348,7 @@ def test_page_sends_the_record_and_the_page_as_a_page_to_read(shown):
 
 def test_page_prints_the_address_of_the_review_bar(shown, monkeypatch):
     info = {"port": 1, "secret": "invented"}
-    monkeypatch.setattr(reviewserve, "find_running", lambda vault: info)
+    monkeypatch.setattr(reviewserve, "find_running", lambda vault, **options: info)
     plain_session(shown)
     code, out, err = invoke("tokens", "--page")
     assert code == 0, err

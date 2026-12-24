@@ -156,40 +156,43 @@ def discover_type_dirs(vault_root):
     return classify_root_dirs(vault_root)["type_dirs"]
 
 
+GENERATED_ROOT_DIRS = {"tmp", "meta"}
+
+
+def _document_paths(vault_root):
+    """Every file of the vault that can hold or be a document: `tmp/` and
+    `meta/` at the root and every dot-directory (`.annotations/`,
+    `.obsidian/`, an agent's worktree under `.claude/`) are never entered."""
+    root = str(vault_root)
+    for folder, folders, names in os.walk(root):
+        skip = GENERATED_ROOT_DIRS if folder == root else ()
+        folders[:] = [name for name in folders if not name.startswith(".") and name not in skip]
+        for name in names:
+            yield Path(folder, name)
+
+
 def all_markdown_files(vault_root):
     """Every markdown file anywhere under the vault, for wikilink resolution.
 
     Includes type dirs, `archive/`, and any other subdir so a link to an
-    archived or non-standard artifact still resolves. Excludes only `tmp/`,
-    `meta/`, and `.annotations/` (generated or non-document content).
+    archived or non-standard artifact still resolves. Excludes the generated
+    folders and dot-directories that `_document_paths` never enters.
     """
-    vault_root = Path(vault_root)
-    skip = {"tmp", "meta", ".annotations"}
-    files = []
-    for path in sorted(vault_root.rglob("*.md")):
-        rel_parts = path.relative_to(vault_root).parts
-        if rel_parts and rel_parts[0] in skip:
-            continue
-        if path.name.endswith(CARD_FILE_SUFFIX):
-            continue
-        files.append(path)
-    return files
+    return sorted(path for path in _document_paths(vault_root)
+                  if path.name.endswith(".md") and not path.name.endswith(CARD_FILE_SUFFIX))
 
 
 def attachment_names(vault_root):
     """The names a wikilink or embed reaches a non-markdown vault file by
     (an image, a `.canvas`, a `.base`): its vault-relative POSIX path and each
     end of that path down to the bare file name, as Obsidian matches a
-    partial path. Skips what `all_markdown_files` skips
-    and every dot-directory, such as `.obsidian/`."""
+    partial path. Skips what `all_markdown_files` skips."""
     vault_root = Path(vault_root)
-    skip = {"tmp", "meta", ".annotations"}
     names = set()
-    for path in vault_root.rglob("*"):
-        rel_parts = path.relative_to(vault_root).parts
-        if (rel_parts[0] in skip or any(part.startswith(".") for part in rel_parts[:-1])
-                or path.suffix == ".md" or not path.is_file()):
+    for path in _document_paths(vault_root):
+        if path.suffix == ".md":
             continue
+        rel_parts = path.relative_to(vault_root).parts
         names.update("/".join(rel_parts[start:]) for start in range(len(rel_parts)))
     return names
 

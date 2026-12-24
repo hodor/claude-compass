@@ -136,6 +136,7 @@ class FileBugsTests(unittest.TestCase):
                 return (0, json.dumps([{
                     "url": "https://github.com/hodor/claude-compass/issues/9",
                     "title": f"[compass-bug {fp}] sync: A",
+                    "state": "OPEN",
                 }]), "")
             raise AssertionError("must not create an issue that already exists")
 

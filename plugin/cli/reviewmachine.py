@@ -30,7 +30,10 @@ so the sends that waited for it on the lock, and would start the same binary,
 start nothing themselves. A project held by a live Python service stays with it:
 the machine's service releases a project for a Python service that took it while
 it was being attached and that answers, and until it confirms the release
-`serve.json` names it.
+`serve.json` names it. A service is the project's own when its `serve.json` names
+it and it serves this folder (`reviewserve.is_kept_for_another`): a copied
+project folder brings the `serve.json` of its source, which is removed before
+the copy is attached.
 
 A Compass install holds `service/bin/` beside the folder of this module:
 `manifest.json`, which names the file and SHA-256 of each target's binary, and
@@ -344,6 +347,7 @@ def start(vault, on_silent=None):
     info = _find_own_service(vault, on_silent)
     if info is None:
         try:
+            reviewserve.drop_copied_info(vault)
             info = _attach(vault, on_silent)
         except (_NoService, OSError, RuntimeError) as why:
             # An older release's service is seen here by its fixed proof, and then keeps the project.
@@ -367,7 +371,7 @@ def _find_own_service(vault, on_silent, takes_fixed=False):
     takes it."""
     import reviewserve
 
-    info = reviewserve.read_info(vault, waits=True)
+    info = reviewserve.read_own_info(vault, waits=True)
     record = _read_record()
     if info is None or (record is not None and record["pid"] == info["pid"]):
         return None
@@ -377,7 +381,10 @@ def _find_own_service(vault, on_silent, takes_fixed=False):
             "the send stays with it")
         if on_silent is not None:
             on_silent(info)
-    return None if state == reviewserve.ABSENT else info
+    # A service that was too slow to say whose it is has answered by now.
+    if state == reviewserve.ABSENT or state == reviewserve.PROVED and reviewserve.is_kept_for_another(vault, info):
+        return None
+    return info
 
 
 def _list_project(vault):
@@ -503,10 +510,13 @@ def may_be_service(info, answered):
     """Whether the live process `info` names can be a project's service that is
     slow to answer: nothing answered, the process runs Python or the review
     service binary, and its port is taken."""
-    if answered:
-        return False
-    name = Path(_find_image(info["pid"])).name
-    return (name.lower().startswith("python") or name.startswith(BINARY)) and _is_taken(info["port"])
+    return not answered and runs_service_program(info["pid"]) and _is_taken(info["port"])
+
+
+def runs_service_program(pid):
+    """Whether the process `pid` runs Python or the review service binary."""
+    name = Path(_find_image(pid)).name
+    return name.lower().startswith("python") or name.startswith(BINARY)
 
 
 def _ask_recorded_service():
@@ -633,7 +643,7 @@ def stop_listed(vault):
     answer = challenge and reviewserve.post_call(record, "attach", {"vault": folder}, challenge, ATTACH_SECONDS)
     # 409: another service has the project, the one its `serve.json` names.
     if answer and answer[0] in (200, 409):
-        info = reviewserve.read_info(vault)
+        info = reviewserve.read_own_info(vault)
         outcome = None if info is None else reviewserve.stop_service_of(info)
         if outcome is not None:
             return outcome

@@ -1,7 +1,8 @@
 """`compass review --reply` and `--progress`, handed to the project's running
 review service, which holds the review library loaded, so the command costs an
 interpreter and two round trips on the loopback. The module imports only what
-the interpreter has built in.
+the interpreter has built in, and `reviewserve` where the machine's port record
+does not give the service's port to this project.
 
 `send(args)` returns the command's exit code, or None when no service of the
 project proves it holds the secret: the command then does the work itself.
@@ -17,7 +18,7 @@ a holder of the secret can report a write, and only for this call.
 
 import os
 import sys
-from _json import encode_basestring_ascii
+from _json import encode_basestring, encode_basestring_ascii
 from _socket import AF_INET, SOCK_STREAM, socket
 
 try:
@@ -113,7 +114,30 @@ def read_service():
         port, pid, secret = int(fields["port"]), int(fields["pid"]), fields["secret"]
     except (OSError, ValueError, KeyError, UnicodeDecodeError):
         return None
-    return (port, secret) if 0 < port < 65536 and secret and is_alive(pid) else None
+    if not (0 < port < 65536 and secret and is_alive(pid)):
+        return None
+    if not is_recorded(vault, port):
+        import reviewserve
+
+        if reviewserve.is_kept_for_another(vault, {"port": port, "pid": pid, "secret": secret}):
+            return None
+    return port, secret
+
+
+def is_recorded(vault, port):
+    """Whether the machine's port record is seen to give `port` to `vault`; where
+    it is not, `reviewserve.is_kept_for_another` says whose the service is. The
+    record holds one entry on each line."""
+    home = os.environ.get("COMPASS_HOME", "").strip() or os.path.join(os.path.expanduser("~"), ".compass")
+    try:
+        with open(os.path.join(home, "review-ports.json"), "rb") as handle:
+            lines = handle.read().decode("utf-8", "replace").split("\n")
+    except OSError:
+        return False
+    folder = os.path.realpath(vault)
+    # Python's writers escape a letter outside ASCII, and the machine's service writes it as it is.
+    entries = [f"{encode(folder)}: {port}" for encode in (encode_basestring_ascii, encode_basestring)]
+    return any(line.strip().rstrip(",") in entries for line in lines)
 
 
 def exchange(connection, request):

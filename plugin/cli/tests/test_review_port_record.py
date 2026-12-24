@@ -162,6 +162,25 @@ class Lock(Record):
         self.assertEqual(self.read_record(), before)
 
 
+class Address(Record):
+    def test_an_address_is_written_when_the_reader_that_holds_the_file_lets_go(self):
+        vault = self.make_project("garden")
+        info = {"port": 20000, "pid": 1, "secret": "s" * reviewserve.SECRET_MIN}
+        reviewserve.write_info(vault, {**info, "port": 20001})
+        replace, refused = os.replace, []
+
+        def refuse_twice(source, target):
+            if len(refused) < 2:
+                refused.append(target)
+                raise PermissionError(13, "open in another program", str(target))
+            return replace(source, target)
+
+        with mock.patch.object(reviewserve.os, "replace", refuse_twice):
+            reviewserve.write_info(vault, info)
+        self.assertEqual(reviewserve.read_info(vault), info)
+        self.assertEqual(list(reviewserve.info_path(vault).parent.glob("*.tmp")), [])
+
+
 class Entries(Record):
     def test_a_project_with_no_service_record_keeps_its_entry_and_its_port(self):
         orchard = self.make_project("orchard")
