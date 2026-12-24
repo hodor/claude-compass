@@ -9,6 +9,7 @@ cut, folded or read as markup.
 """
 
 import contextlib
+import ctypes
 import http.client
 import json
 import os
@@ -58,6 +59,16 @@ def go(side, own, target):
 def list_rest(side, own):
     """The whole waiting list as the bar of `own` asks for it."""
     return json.loads(side.ask("GET", side.bar(own, "/waiting?after=0")).body)
+
+
+def write_answered(folder, count):
+    """The ids of `count` answered reviews that wait, each with a question open
+    on a page of its own in one folder, and of one more that has no answer."""
+    reviews = Reviews(folder)
+    asked = [reviews.request(n, [reviews.page(f"p{n}.html")], revisable=True) for n in range(1, count + 1)]
+    for rid in asked:
+        reviews.answer(rid, at=format_utc(time.time() - 60))
+    return asked, reviews.request(count + 1, ["specs/plain.md"])
 
 
 # How long the notice of a written file may take to reach a service.
@@ -151,6 +162,56 @@ def test_a_review_that_ends_under_its_open_bar(open_side, tmp_path):  # noqa: F8
     assert found["the last one withdrawn"] == ("ready", False, True, False)
 
 
+def test_a_later_request_that_lists_another_document_gives_the_first_one_back(open_side, tmp_path):  # noqa: F811
+    """Adversarial where: only the documents a request lists now are looked at
+    when it is written again, so the review of the one it let go stays off the
+    list."""
+    asked, own = write_answered(tmp_path / "project", 2)
+    later = Reviews.name(8)
+
+    def case(side):
+        seen = [list_rest(side, own)]
+        for number in (1, 2):
+            body = {"id": later, "surface": "web", "file": f"specs/p{number}.html", "title": "x" * number}
+            side.put(f"{REVIEW}/{later}.request.json", json.dumps(body))
+            look(side, own)
+            seen.append(list_rest(side, own))
+        return seen
+
+    seen = compare(open_side(tmp_path / "project"), case)
+    listed = [{rid for rid, _ in rest["items"]} for rest in seen]
+    assert listed == [set(asked), {asked[1], later}, {asked[0], later}]
+
+
+@contextlib.contextmanager
+def keep_from_readers(path):
+    """The file `path` as another process holds it that lets nobody read it."""
+    kernel = ctypes.WinDLL("kernel32")
+    kernel.CreateFileW.restype = ctypes.c_void_p
+    handle = kernel.CreateFileW(str(path), 0x80000000, 0, None, 3, 0, None)
+    assert handle != ctypes.c_void_p(-1).value
+    try:
+        yield
+    finally:
+        kernel.CloseHandle(ctypes.c_void_p(handle))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="a file is kept from its readers on Windows alone")
+def test_an_answer_that_was_held_is_read_once_it_is_let_go(open_side, tmp_path):  # noqa: F811
+    """Adversarial where: a file that could not be read counts as looked at, so
+    the review keeps the state from before it, though nothing changes again."""
+    (rid,), own = write_answered(tmp_path / "project", 1)
+
+    def case(side):
+        counts = [list_rest(side, own)["count"]]
+        notes = side.put(f"{REVIEW}/{rid}.notes.0.json", json.dumps({"answers": {"q1": {"choice": "yes"}}}))
+        with keep_from_readers(notes):
+            counts.append(read_waiting(read_bar(look(side, own)))[0])
+        return counts + [read_waiting(read_bar(look(side, own)))[0], list_rest(side, own)["count"]]
+
+    assert compare(open_side(tmp_path / "project"), case) == [1, 1, 0, 0]
+
+
 # -- names --------------------------------------------------------------------
 
 FOLDERS = ["\u5ead & <b>'x' \U0001f33f", "\u0645\u0634\u0631\u0648\u0639 \u05d2\u05df", "e\u0301 \u00e9 \u0130\u1e9e",
@@ -227,16 +288,6 @@ def test_the_list_and_the_way_to_a_bar_are_for_the_holder_of_the_token(open_side
 
 
 # -- files that are reached by another name -----------------------------------
-
-def write_answered(folder, count):
-    """The ids of `count` answered reviews that wait, each with a question open
-    on a page of its own in one folder, and of one more that has no answer."""
-    reviews = Reviews(folder)
-    asked = [reviews.request(n, [reviews.page(f"p{n}.html")], revisable=True) for n in range(1, count + 1)]
-    for rid in asked:
-        reviews.answer(rid, at=format_utc(time.time() - 60))
-    return asked, reviews.request(count + 1, ["specs/plain.md"])
-
 
 @pytest.mark.parametrize("count", [7, 8], ids=["seven pages", "eight pages"])
 def test_a_page_written_through_another_name_leaves_the_list(open_side, tmp_path, count):  # noqa: F811
