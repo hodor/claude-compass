@@ -894,6 +894,21 @@ def get_record_lock(path):
         return _RECORD_LOCKS.setdefault(key, threading.Lock())
 
 
+def read_record_bytes(path):
+    """The bytes of a record, waited for while another process holds it open."""
+    return reviewlib._when_released(path.read_bytes)
+
+
+def hash_saved(path, data):
+    """The hex SHA-256 of what the disk holds at `path`, just written with
+    `data`; that of `data` when another process keeps the file from being read."""
+    try:
+        held = read_record_bytes(path)
+    except PermissionError:
+        held = data
+    return hashlib.sha256(held).hexdigest()
+
+
 def write_whole(path, data, base):
     """Replace the content of the file `path` by `data`. A file with one name
     is replaced through a uniquely named sibling moved over it, so a failure
@@ -905,10 +920,11 @@ def write_whole(path, data, base):
     with nothing written to `path`; a failure while writing in place leaves
     the backup and says its name in the OSError. Either way the bytes of `path`
     are hashed again just before the change; a hash other than `base` is a
-    Refusal 409 that leaves `path` as it is. Returns the hex SHA-256 of the
-    bytes read back from `path`."""
+    Refusal 409 that leaves `path` as it is. While another process holds `path`
+    open, each step is tried as often as a write of the notes, and a file that
+    stays held is an OSError. Returns the hash of the saved file (`hash_saved`)."""
     if path.stat().st_nlink > 1:
-        old = path.read_bytes()
+        old = read_record_bytes(path)
         if hashlib.sha256(old).hexdigest() != base:
             raise Refusal(409, "the record changed since this page loaded it")
         backup = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.compass-backup")
@@ -922,7 +938,12 @@ def write_whole(path, data, base):
                 backup.unlink()
             raise
         try:
-            with open(path, "r+b") as handle:
+            with reviewlib._when_released(lambda: open(path, "r+b")) as handle:
+                if hashlib.sha256(handle.read()).hexdigest() != base:
+                    with contextlib.suppress(OSError):
+                        backup.unlink()
+                    raise Refusal(409, "the record changed since this page loaded it")
+                handle.seek(0)
                 handle.write(data)
                 handle.truncate()
                 handle.flush()
@@ -931,17 +952,21 @@ def write_whole(path, data, base):
             raise OSError(f"the record may be half written; its old text is kept in {backup.name} ({error})") from error
         with contextlib.suppress(OSError):
             backup.unlink()
-        return hashlib.sha256(path.read_bytes()).hexdigest()
+        return hash_saved(path, data)
     staged = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.compass-save")
-    try:
-        staged.write_bytes(data)
+
+    def move():
         if hashlib.sha256(path.read_bytes()).hexdigest() != base:
             raise Refusal(409, "the record changed since this page loaded it")
         os.replace(staged, path)
+
+    try:
+        staged.write_bytes(data)
+        reviewlib._when_released(move)
     finally:
         with contextlib.suppress(OSError):
             staged.unlink()
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return hash_saved(path, data)
 
 
 class Refusal(Exception):
@@ -951,6 +976,17 @@ class Refusal(Exception):
         super().__init__(text)
         self.status = status
         self.text = text
+
+
+@contextlib.contextmanager
+def refuse_unreadable():
+    """Read the review's files for a decision (`reviewlib.deciding`); one that
+    stays unreadable is a Refusal 409 that says so."""
+    try:
+        with reviewlib.deciding():
+            yield
+    except reviewlib.FileUnreadable as error:
+        raise Refusal(409, f"A file of this review cannot be read now. Try again. ({error})") from error
 
 
 class Page:
@@ -1634,9 +1670,10 @@ class Handler:
     def refuse_open_questions(self, service, request_path, request, positions):
         """Refuse with 409 and the words of the state list when a document among
         `positions` holds a question with no answer."""
-        if reviewlib.is_closed(request_path, request):
-            return
-        held = reviewlib.open_questions(service.vault, request_path, request, positions)
+        with refuse_unreadable():
+            if reviewlib.is_closed(request_path, request):
+                return
+            held = reviewlib.open_questions(service.vault, request_path, request, positions)
         count = sum(len(ids) for ids in held.values())
         if count:
             raise Refusal(409, reviewlib.open_questions_words(count))
@@ -1662,7 +1699,7 @@ class Handler:
         if word == "approved":
             self.refuse_open_questions(service, request_path, request, reviewlib.unit_positions(request, position))
         try:
-            with service.writing:
+            with service.writing, refuse_unreadable():
                 positions = reviewlib.answer_document(request_path, request, position, word, note)
         except reviewlib.AnswerRefused as refused:
             raise Refusal({"closed": 410, "settled": 409, "read_only": 409}.get(refused.reason, 400), str(refused))
@@ -1688,13 +1725,14 @@ class Handler:
     def take_done(self, service, request_path, request):
         self.refuse_read_only(request)
         self.read_object(set())
-        current = reviewlib.current_verdicts(request_path, request)
-        moved = reviewlib.taken_over_positions(request_path, request)
+        with refuse_unreadable():
+            current = reviewlib.current_verdicts(request_path, request)
+            moved = reviewlib.taken_over_positions(request_path, request)
         self.refuse_open_questions(service, request_path, request,
                                    [i for i in range(len(reviewlib.request_files(request)))
                                     if i not in moved and current.get(i) != "approved"])
         try:
-            with service.writing:
+            with service.writing, refuse_unreadable():
                 positions = reviewlib.finish(request_path)
         except reviewlib.AnswerRefused as refused:
             raise Refusal({"closed": 410, "working": 409, "read_only": 409}.get(refused.reason, 400), str(refused))
@@ -1780,11 +1818,11 @@ class Handler:
             raise Refusal(400, "the text is not valid Unicode")
         record = self.find_record(service, request, position)
         try:
-            with reviewlib.while_open(request_path), get_record_lock(record):
+            with reviewlib.while_open(request_path), get_record_lock(record), refuse_unreadable():
                 if reviewlib.compass_works(request_path):
                     raise Refusal(409, "Compass is working on your send")
                 try:
-                    held = hashlib.sha256(record.read_bytes()).hexdigest()
+                    held = hashlib.sha256(read_record_bytes(record)).hexdigest()
                 except OSError as error:
                     raise Refusal(503, f"the record could not be read ({error})")
                 if not hmac.compare_digest(held.encode("ascii"), base.encode("ascii")):

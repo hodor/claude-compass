@@ -154,6 +154,85 @@ class SharedMergeCases(PageProject):
                 self.assertEqual(id_map, case.get("id_map_after", case["id_map"]))
 
 
+class NoteStoredUnderAnotherId(PageProject):
+    """A page whose note `n1` the file holds as `n2`, and a service that began
+    after the page opened, so that it holds no id map of it."""
+
+    THEIRS = make_note("n1", quote="theirs", messages=[make_message("human", "their words", 1)])
+
+    def mine(self, *texts, note_id="n1", quote="mine", **fields):
+        messages = [make_message("human", text, 2 + day) for day, text in enumerate(texts)]
+        return {**make_note(note_id, quote=quote, messages=messages), "anchor": {"card_id": "c-1", "quote": quote}, **fields}
+
+    def save(self, rid, *notes, id_map=None):
+        """What a page's save leaves: `{file id: [text]}`, and the id map."""
+        id_map = {} if id_map is None else id_map
+        body = reviewlib.save_page_notes(self.request_path(rid), 0, copy.deepcopy(list(notes)), {}, id_map)
+        return {n["id"]: [m["text"] for m in n["messages"]] for n in body["notes"]}, id_map
+
+    def test_a_note_is_found_again_by_every_later_service_and_takes_the_words_added_meanwhile(self):
+        """Adversarial where: each restart stores the page's note once more, or
+        the words added while no service ran go to a copy of the note."""
+        first, both = self.mine("one"), self.mine("one", "two")
+        gone = {**self.mine("one", "two"), "messages": both["messages"][1:],
+                "removed": [{"author": "human", "at": first["messages"][0]["at"]}]}
+        drawn = self.mine()
+        moved = {**self.mine("said later"), "anchor": {**drawn["anchor"], "spot": {"x": 0.5}}}
+        rows = {
+            "sent again": ([first, first, first], ["one"]),
+            "a message was added": ([first, both, both], ["one", "two"]),
+            "its first message was deleted": ([both, gone, gone], ["two"]),
+            "its only message was deleted": ([first, {**first, "messages": [], "removed": gone["removed"]}], []),
+            "drawn, and given words later": ([drawn, drawn, moved, moved], ["said later"]),
+            "deleted": ([{**first, "deleted": True}] * 2, ["one"]),
+            "drawn, and deleted later": ([drawn, {**drawn, "deleted": True}, {**drawn, "deleted": True}], []),
+        }
+        for name, (saves, texts) in rows.items():
+            with self.subTest(name):
+                rid = self.start_review([self.THEIRS])
+                for note in saves:
+                    found, id_map = self.save(rid, note)
+                self.assertEqual((found, id_map), ({"n1": ["their words"], "n2": texts}, {"n1": "n2"}))
+
+    def test_two_different_notes_are_never_joined(self):
+        """Adversarial where: a note is taken for another because both mark one
+        spot, and its words land in a thread, or under a deletion, of another page;
+        or two notes of one page end under one id."""
+        spot = self.mine(note_id="n5")
+        rows = {
+            "another page's note with words marks the same spot": (
+                {**spot, "messages": [make_message("human", "of n5", 9)]}, [self.mine()], {"n5": ["of n5"], "n6": []}),
+            "a deleted note marks the same spot": ({**spot, "deleted": True}, [self.mine("new")], {"n5": [], "n6": ["new"]}),
+            "an empty note marks another spot of the card": (
+                {**spot, "anchor": {**spot["anchor"], "share": {"x": 0.1}}}, [self.mine("new")], {"n5": [], "n6": ["new"]}),
+            "another author's message has the same time": (
+                {**spot, "messages": [make_message("compass", "of n5", 2)]}, [self.mine("new")],
+                {"n5": ["of n5"], "n6": ["new"]}),
+            "two notes of the page, one of them stored": (
+                self.mine("one", note_id="n5"), [self.mine("one"), self.mine("one", note_id="n5")],
+                {"n5": ["one"], "n6": ["one"]}),
+            "the words count before the spot": (
+                spot, [self.mine("one"), self.mine("two", note_id="n7")], {"n5": ["one"], "n7": ["two"]}),
+        }
+        for name, (held, notes, wanted) in rows.items():
+            with self.subTest(name):
+                rid = self.start_review([self.THEIRS, held])
+                self.assertEqual(self.save(rid, *notes)[0], {"n1": ["their words"], **wanted})
+        with self.subTest("an empty note comes before the one with the same words"):
+            rid = self.start_review([self.THEIRS, spot, self.mine("one", note_id="n6")])
+            self.assertEqual(self.save(rid, self.mine("one")), (
+                {"n1": ["their words"], "n5": [], "n6": ["one"]}, {"n1": "n6"}))
+        with self.subTest("the page's empty note is stored under the id of its note with words"):
+            rid = self.start_review([self.THEIRS, self.mine(note_id="n2", quote=""), self.mine("w", note_id="n3", quote="")])
+            found, id_map = self.save(rid, self.mine(quote=""), self.mine("w", note_id="n2", quote=""))
+            self.assertEqual((found, id_map), ({"n1": ["their words"], "n2": [], "n3": ["w"]}, {"n1": "n2", "n2": "n3"}))
+        with self.subTest("a new note of the page has the id its first note is stored under"):
+            rid = self.start_review([self.THEIRS])
+            first, id_map = self.save(rid, self.mine())
+            found, id_map = self.save(rid, self.mine(), self.mine(note_id="n2"), id_map=id_map)
+            self.assertEqual((found, id_map), ({"n1": ["their words"], "n2": [], "n3": []}, {"n1": "n2", "n2": "n3"}))
+
+
 class MessageKey(unittest.TestCase):
     def test_merge_messages_keeps_one_message_per_author_and_time_the_first_seen(self):
         """Adversarial where: messages are compared as whole dicts, so the same
