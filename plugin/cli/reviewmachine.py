@@ -31,8 +31,7 @@ start nothing themselves. A project held by a live Python service stays with it:
 the machine's service releases a project for a Python service that took it while
 it was being attached and that answers, and until it confirms the release
 `serve.json` names it. A service is the project's own when its `serve.json` names
-it and the port record does not give its port to another project that still
-exists and holds the same secret (`reviewserve.is_kept_for_another`): a copied
+it and it serves this folder (`reviewserve.is_kept_for_another`): a copied
 project folder brings the `serve.json` of its source, which is removed before
 the copy is attached.
 
@@ -380,7 +379,10 @@ def _find_own_service(vault, on_silent, takes_fixed=False):
             "the send stays with it")
         if on_silent is not None:
             on_silent(info)
-    return None if state == reviewserve.ABSENT else info
+    # A service that was too slow to say whose it is has answered by now.
+    if state == reviewserve.ABSENT or state == reviewserve.PROVED and reviewserve.is_kept_for_another(vault, info):
+        return None
+    return info
 
 
 def _list_project(vault):
@@ -506,10 +508,13 @@ def may_be_service(info, answered):
     """Whether the live process `info` names can be a project's service that is
     slow to answer: nothing answered, the process runs Python or the review
     service binary, and its port is taken."""
-    if answered:
-        return False
-    name = Path(_find_image(info["pid"])).name
-    return (name.lower().startswith("python") or name.startswith(BINARY)) and _is_taken(info["port"])
+    return not answered and runs_service_program(info["pid"]) and _is_taken(info["port"])
+
+
+def runs_service_program(pid):
+    """Whether the process `pid` runs Python or the review service binary."""
+    name = Path(_find_image(pid)).name
+    return name.lower().startswith("python") or name.startswith(BINARY)
 
 
 def _ask_recorded_service():

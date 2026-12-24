@@ -2,9 +2,11 @@
 copy of another project's folder, and what the commands say of a service of an
 older release, which proves its secret with one fixed value.
 
-The rule: a service that `serve.json` names is the project's own unless the
-machine's port record gives its port to another project that still exists and
-not to this one, and that project does not hold another secret.
+The rule: a service that `serve.json` names is another project's when the
+machine's port record or `serve-python.json` gives its port to another project
+that still exists, holds the same secret and is not this one. Where they name no
+such project and not this one, it is another project's when it does not know the
+newest review of this one.
 
 Adversarial themes: a send, an address, a stop or a reply of a copy that
 reaches the service of its source; one secret for two projects; a moved project
@@ -12,10 +14,13 @@ that loses its service; an older service that a command takes for none.
 """
 
 import contextlib
+import http.server
 import json
 import os
 import shutil
 import sys
+import threading
+import time
 from unittest import mock
 
 import pytest
@@ -79,12 +84,67 @@ def make_copy(world, info):  # noqa: F811
 
 # -- the rule ------------------------------------------------------------------
 
+class Asked:
+    """A program on a port of its own that proves `SECRET` and answers a page of
+    any review with the next of `statuses`, the last one again and again;
+    `pages` holds the paths it was asked for. `on_page` runs before each such
+    answer."""
+
+    def __init__(self, statuses, takes_nonce=True, on_page=lambda: None):
+        self.pages = []
+        program, left = self, list(statuses)
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                status, body = 200, b""
+                if self.path.startswith("/ping"):
+                    nonce = self.path.partition("nonce=")[2]
+                    proof = (reviewserve.ping_proof(SECRET, nonce) if takes_nonce
+                             else reviewserve.compute_fixed_proof(SECRET))
+                    body = json.dumps({"service": "compass-review", "proof": proof,
+                                       **({"challenge": "c" * 64} if takes_nonce else {})}).encode("ascii")
+                else:
+                    on_page()
+                    program.pages.append(self.path)
+                    status = left.pop(0) if len(left) > 1 else left[0]
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.info = {"port": self.server.server_address[1], "pid": os.getpid(), "secret": SECRET}
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *raised):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def write_reviews(vault, *names):
+    """Request files of the reviews `names` of `vault`, each a second later than
+    the one before; the last one's path."""
+    folder = reviewserve.reviewlib.review_dir(vault)
+    folder.mkdir(parents=True, exist_ok=True)
+    for age, name in enumerate(reversed(names)):
+        path = folder / f"{name}.request.json"
+        path.write_text(json.dumps({"id": name}), encoding="utf-8")
+        os.utime(path, (time.time() - age, time.time() - age))
+    return folder / f"{names[-1]}.request.json"
+
+
 def test_a_port_is_another_projects_only_by_an_entry_of_one_that_still_exists(world):  # noqa: F811
     """Adversarial where: a record that says nothing of the service, or an entry
     of this very project, takes its service away; or the entry of the source is
     not seen."""
     port, other = 20000, 20001
-    info = {"port": port, "pid": os.getpid(), "secret": SECRET}
+    info = {"port": port, "pid": finished_pid(), "secret": SECRET}
     mine, source = world.project("mine").resolve(), world.project("source").resolve()
     gone = world.base / "gone" / ".compass"
     gone_with_its_folder = world.base / "gone" / "deeper" / "project" / ".compass"
@@ -106,6 +166,144 @@ def test_a_port_is_another_projects_only_by_an_entry_of_one_that_still_exists(wo
 
     assert [name for name, is_kept in kept.items() if is_kept] == [
         "another project", "moved, and another project", "same secret", "both secrets"]
+
+
+def test_the_record_of_a_python_service_names_the_project_it_came_from(world):  # noqa: F811
+    """Adversarial where: the port record has no entry, and the file that came
+    with the copy and names its source is not read, or one of a former service
+    or of a folder that is gone is."""
+    info = {"port": 20000, "pid": finished_pid(), "secret": SECRET}
+    vault, source = world.project("mine").resolve(), world.project("source").resolve()
+    path = reviewserve.build_python_info_path(vault)
+    path.parent.mkdir(parents=True)
+    signs = {}
+    for name, change in {"the source": {}, "this project": {"vault": str(vault)}, "another port": {"port": 20001},
+                         "another secret": {"secret": "d" * 43},
+                         "a folder that is gone": {"vault": str(world.base / "gone" / ".compass")},
+                         "no folder": {"vault": 7}}.items():
+        path.write_text(json.dumps({"vault": str(source), **info, **change}), encoding="utf-8")
+        signs[name] = reviewserve.find_named_owner(vault, info)
+
+    assert signs == {"the source": False, "this project": True, "another port": None, "another secret": None,
+                     "a folder that is gone": None, "no folder": None}
+
+
+@BOTH_PROOFS
+def test_a_service_no_file_names_is_judged_by_the_newest_review(world, takes_nonce):  # noqa: F811
+    """Adversarial where: a service that does not know the review is kept, or
+    one that is slow, fails or met a held file once is taken from its project."""
+    vault = world.project("alpha")
+    write_reviews(vault, "old", "new")
+    judged = {}
+    for name, statuses in {"unknown": [404], "known": [400], "over": [410], "refused": [403], "failing": [500],
+                           "unknown once": [404, 400]}.items():
+        with Asked(statuses, takes_nonce) as program:
+            judged[name] = reviewserve.is_kept_for_another(vault, program.info)
+            assert {path.split("/")[2] for path in program.pages} == {"new"}
+
+    assert [name for name, is_kept in judged.items() if is_kept] == ["unknown"]
+
+
+def test_a_service_is_asked_for_a_review_only_when_nothing_else_tells(world, monkeypatch):  # noqa: F811
+    """Adversarial where: every send pays for a further request, or a review's
+    token goes to a program that repeats a fixed proof, or to one that proves
+    nothing."""
+    vault, source = world.project("alpha").resolve(), world.project("source").resolve()
+    write_reviews(vault, "new")
+    with Asked([404]) as program, Asked([404], takes_nonce=False) as older:
+        port = program.info["port"]
+        for entries, is_kept in (({vault: port}, False), ({source: port}, True)):
+            record_ports(world, entries)
+            assert reviewserve.is_kept_for_another(vault, program.info) is is_kept
+        record_ports(world, {})
+        assert not reviewserve.is_kept_for_another(vault, {**program.info, "secret": "d" * 43})
+        assert not reviewserve.is_kept_for_another(vault, {**program.info, "pid": finished_pid()})
+        monkeypatch.setattr(reviewmachine, "_find_image", lambda pid: "/usr/bin/other")
+        assert not reviewserve.is_kept_for_another(vault, older.info)
+        assert program.pages == older.pages == []
+
+
+def test_a_project_with_no_review_to_ask_for_keeps_its_service(world):  # noqa: F811
+    """Adversarial where: a folder with no review, or whose newest review is
+    withdrawn while the service is asked, loses its service."""
+    vault = world.project("alpha")
+    with Asked([404]) as program:
+        assert not reviewserve.is_kept_for_another(vault, program.info)
+    path = write_reviews(vault, "new")
+    with Asked([404], on_page=lambda: path.write_text("{}", encoding="utf-8")) as program:
+        assert not reviewserve.is_kept_for_another(vault, program.info)
+
+
+def test_a_newest_review_that_is_held_is_waited_for_and_no_older_one_is_asked_for(world, monkeypatch):  # noqa: F811
+    """Adversarial where: the review just sent is held by another program, the
+    service is asked for one that both folders hold, and the copy keeps the
+    service of its source."""
+    vault = world.project("alpha")
+    newest = write_reviews(vault, "old", "new")
+    read, held = reviewserve.reviewlib.read_released_json, []
+
+    def refuse(path):
+        if path == newest and held:
+            raise PermissionError(13, "open in another program", str(path))
+        return read(path)
+
+    monkeypatch.setattr(reviewserve.reviewlib, "read_released_json", refuse)
+    assert reviewserve.find_newest_request(vault) == newest
+    with Asked([404], on_page=lambda: held.append(True)) as program:
+        assert not reviewserve.is_kept_for_another(vault, program.info)
+    assert reviewserve.find_newest_request(vault) is None
+
+
+def test_a_service_that_says_late_that_it_serves_another_folder_does_not_keep_the_project(
+        world, monkeypatch):  # noqa: F811
+    """Adversarial where: the service of the source is slow when it is asked for
+    the review, proves the secret a moment later, and the send stays with it."""
+    vault = world.project("alpha")
+    write_reviews(vault, "new")
+    with Asked([404]) as program:
+        reviewserve.write_info(vault, program.info)
+        ask, asked = reviewserve.ask_page_status, []
+        monkeypatch.setattr(reviewserve, "ask_page_status",
+                            lambda *args: asked.append(args) or (None if len(asked) == 1 else ask(*args)))
+        assert reviewmachine._find_own_service(vault, None) is None
+
+
+def test_a_python_service_never_binds_with_the_secret_of_another_project(world, monkeypatch):  # noqa: F811
+    """Adversarial where: the service of the source answers only after the new
+    service has taken the secret of the file, and the two share it for good."""
+    vault = world.project("alpha")
+    reviewserve.write_info(vault, {"port": world.first_port + 5, "pid": finished_pid(), "secret": SECRET})
+    service = reviewserve.Service(vault, port=world.first_port)
+    assert service.secret == SECRET
+    monkeypatch.setattr(reviewserve, "is_kept_for_another", lambda *args: True)
+
+    service.start()
+    info = reviewserve.read_info(vault)
+    service.stop()
+
+    assert info["secret"] == service.secret != SECRET and info["port"] != world.first_port + 5
+
+
+@pytest.mark.parametrize("kind", ["older release", "current Python", "machine"])
+def test_the_question_for_a_review_is_answered_by_every_service_and_leaves_no_trace(
+        world, old_compass, kind):  # noqa: F811
+    """Adversarial where: the question marks the review as seen by the human, or
+    a service answers a review it holds as one it does not."""
+    vault = world.reviewed("alpha")
+    options = {"older release": {"script": old_compass}, "current Python": {"switch": None}, "machine": {}}[kind]
+    review_id = world.send(vault, **options)
+    info = reviewserve.read_info(vault)
+    folder = reviewserve.reviewlib.review_dir(vault)
+    before = sorted(path.name for path in folder.iterdir())
+
+    open_one = reviewserve.ask_page_status(info, review_id)
+    unknown = reviewserve.ask_page_status(info, "another-review")
+    after = sorted(path.name for path in folder.iterdir())
+    (folder / f"{review_id}.closed").write_bytes(b"")
+    over = reviewserve.ask_page_status(info, review_id)
+
+    assert (open_one, unknown, over) == (400, 404, 410)
+    assert after == before and f"{review_id}.seen" not in after
 
 
 def test_a_project_on_a_network_disk_counts_as_existing_and_is_not_tested(world):  # noqa: F811

@@ -2,7 +2,7 @@
 review service, which holds the review library loaded, so the command costs an
 interpreter and two round trips on the loopback. The module imports only what
 the interpreter has built in, and `reviewserve` where the machine's port record
-gives the service's port to another folder and not to this project's.
+does not give the service's port to this project.
 
 `send(args)` returns the command's exit code, or None when no service of the
 project proves it holds the secret: the command then does the work itself.
@@ -116,7 +116,7 @@ def read_service():
         return None
     if not (0 < port < 65536 and secret and is_alive(pid)):
         return None
-    if is_kept_for_others(vault, port):
+    if not is_recorded(vault, port):
         import reviewserve
 
         if reviewserve.is_kept_for_another(vault, {"port": port, "pid": pid, "secret": secret}):
@@ -124,23 +124,20 @@ def read_service():
     return port, secret
 
 
-def is_kept_for_others(vault, port):
-    """Whether the machine's port record names other folders for `port` and not
-    `vault`, or is there and cannot be read: `reviewserve.is_kept_for_another`
-    then says whose the service is. The record holds one entry on each line."""
+def is_recorded(vault, port):
+    """Whether the machine's port record is seen to give `port` to `vault`; where
+    it is not, `reviewserve.is_kept_for_another` says whose the service is. The
+    record holds one entry on each line."""
     home = os.environ.get("COMPASS_HOME", "").strip() or os.path.join(os.path.expanduser("~"), ".compass")
     try:
         with open(os.path.join(home, "review-ports.json"), "rb") as handle:
             lines = handle.read().decode("utf-8", "replace").split("\n")
-    except FileNotFoundError:
-        return False
     except OSError:
-        return True
-    kept = [line.strip() for line in lines if line.rstrip("\r,").endswith(f'": {port}')]
+        return False
     folder = os.path.realpath(vault)
     # Python's writers escape a letter outside ASCII, and the machine's service writes it as it is.
-    mine = (encode_basestring_ascii(folder) + ":", encode_basestring(folder) + ":")
-    return bool(kept) and not any(line.startswith(mine) for line in kept)
+    entries = [f"{encode(folder)}: {port}" for encode in (encode_basestring_ascii, encode_basestring)]
+    return any(line.strip().rstrip(",") in entries for line in lines)
 
 
 def exchange(connection, request):

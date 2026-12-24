@@ -125,8 +125,6 @@ def test_a_project_moved_after_its_service_ended_keeps_its_address(world, old_co
     assert is_shown(info, review_id) and is_shown(info, first), info
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="with no entry in the port record nothing says that the service is another project's")
 @pytest.mark.parametrize("sources", ["older release", "current Python"])
 def test_a_copy_of_a_project_with_no_entry_shows_its_reviews(world, old_compass, sources):  # noqa: F811
     """Adversarial where: the port record lost the entry of the source, and

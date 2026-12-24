@@ -31,8 +31,10 @@ stays until its folder is known to be gone.
 
 A copied project folder brings the `serve.json` of its source, whose service
 proves the secret of that file and serves the source. `is_kept_for_another`
-tells such a file by the port record, and `read_own_info` reads it as none, so
-the copy is started with a port and a secret of its own.
+tells such a file by the port record and `serve-python.json`, and where they
+name no project by asking the service for the newest review of the folder.
+`read_own_info` reads such a file as none, so the copy is started with a port
+and a secret of its own.
 
 `<vault>/tmp/review/serve.json` is `{"port", "pid", "secret"}`. The secret is
 made once per project and kept across restarts. A review's token is
@@ -341,6 +343,8 @@ STOP_ANSWER_SECONDS = 10
 # What `wait_for_service` finds.
 PROVED, SILENT, ABSENT = "proved", "silent", "absent"
 PROBE_SECONDS = 3
+# The pause before a service that does not know a review is asked for it again.
+ASK_AGAIN_SECONDS = 0.2
 # The shortest ping of a wait whose pings end with it.
 SHORT_PING_SECONDS = 1.0
 CHALLENGE_SECONDS = 30
@@ -575,35 +579,117 @@ def read_info(compass_vault, waits=False):
 
 def is_kept_for_another(compass_vault, info):
     """Whether `info`, the `serve.json` of the project of `compass_vault`, came
-    with a copy of another project's folder: the port record names another
-    project that still exists for its port, and not this one, and the
-    `serve.json` of that project, when it can be read, holds the same secret. A
-    service that writes no record can have taken a port recorded for a project
-    with another secret. A folder that is gone is a project that was moved, so
-    its entry says nothing; one whose path is not local is not tested and counts
-    as existing. With no entry for the port, or a record that cannot be read,
-    nothing says that the service is another project's."""
+    with a copy of another project's folder: the files say so
+    (`find_named_owner`), or they do not say whose the service is and it does not
+    know the project's newest review (`lacks_newest_review`)."""
+    is_own = find_named_owner(compass_vault, info)
+    return lacks_newest_review(compass_vault, info) if is_own is None else not is_own
+
+
+def find_named_owner(compass_vault, info):
+    """Whose service `info`, the `serve.json` of the project of `compass_vault`,
+    names, as the port record and the project's `serve-python.json` say: True
+    when one of them names this project for its port, False when they name
+    another project that still exists and whose `serve.json`, when it can be
+    read, holds the same secret, None when neither holds. A service that writes
+    no record can have taken a port recorded for a project with another secret.
+    A folder that is gone is a project that was moved or deleted, so its entry
+    says nothing; one whose path is not local is not tested and counts as
+    existing."""
     try:
-        held = read_ports(ports_path())
+        ports = read_ports(ports_path())
     except (OSError, ValueError, RuntimeError):
-        return False
+        ports = {}
+    named = [vault for vault, port in ports.items() if type(port) is int and port == info["port"]]
+    python = reviewlib.read_json(build_python_info_path(compass_vault)) or {}
+    if (python.get("port"), python.get("secret")) == (info["port"], info["secret"]) and isinstance(
+            python.get("vault"), str):
+        named.append(python["vault"])
     mine = str(Path(compass_vault).resolve())
-    is_kept = False
-    for vault, kept in held.items():
-        if type(kept) is not int or kept != info["port"]:
-            continue
-        if vault == mine:
-            return False
+    if mine in named:
+        return True
+    is_another = False
+    for vault in named:
         if not is_local_path(vault):
-            is_kept = True
+            is_another = True
             continue
         with contextlib.suppress(OSError, ValueError):
             # One folder can be written in two ways, as on a disk that ignores letter case.
             if os.path.samefile(vault, mine):
-                return False
+                return True
             theirs = read_info(Path(vault))
-            is_kept = is_kept or theirs is None or theirs["secret"] == info["secret"]
-    return is_kept
+            is_another = is_another or theirs is None or theirs["secret"] == info["secret"]
+    return False if is_another else None
+
+
+def lacks_newest_review(compass_vault, info):
+    """Whether the live service `info` names proves the secret and does not know
+    the newest review of `compass_vault`, so it serves another folder. False
+    while the project has no review, and when the service gives no such answer.
+    A review that both folders hold, as before the first send of a copy, does not
+    tell them apart."""
+    path = find_newest_request(compass_vault)
+    # A closed port is refused only after about two seconds on Windows.
+    if path is None or not reviewpost.is_alive(info["pid"]) or not reviewmachine._is_taken(info["port"]):
+        return False
+    # The question carries a review's token, so it goes to a service that hands out a challenge with its
+    # proof, or to one of an older release: any program can repeat the fixed proof, so its process counts too.
+    answered, challenge = ping_service(info)
+    if answered and challenge is None and reviewmachine.runs_service_program(info["pid"]):
+        challenge = ping_service(info, takes_fixed=True)[1] == "" and "fixed"
+    if not challenge:
+        return False
+    review_id = path.name[: -len(".request.json")]
+    if ask_page_status(info, review_id) != 404:
+        return False
+    # A service that met the request file held open by another program answers 404 too.
+    time.sleep(ASK_AGAIN_SECONDS)
+    try:
+        return ask_page_status(info, review_id) == 404 and is_request_of(path)
+    except PermissionError:
+        return False
+
+
+def find_newest_request(compass_vault):
+    """The request file written last in the vault, or None when it has none or
+    that one stays held by another program: an older review can be one that both
+    folders hold."""
+    found = []
+    for path in reviewlib.review_dir(compass_vault).glob("*.request.json"):
+        with contextlib.suppress(OSError):
+            found.append((path.stat().st_mtime_ns, path))
+    for _, path in sorted(found, reverse=True):
+        try:
+            if is_request_of(path):
+                return path
+        except PermissionError:
+            break
+    return None
+
+
+def is_request_of(path):
+    """Whether the request file at `path` holds the review its name gives;
+    PermissionError when another program keeps it held."""
+    named = path.name[: -len(".request.json")]
+    return bool(_ID.fullmatch(named)) and (reviewlib.read_released_json(path) or {}).get("id") == named
+
+
+def ask_page_status(info, review_id):
+    """The status the service `info` names answers to the event stream of a page
+    of the review whose index is no number, or None with no answer. Every
+    service looks for the review first: 404 when its project has no such review,
+    else 410 for one that is over and 400 for the index. Nothing is written, and
+    the review is not marked as seen."""
+    import http.client
+
+    connection = http.client.HTTPConnection(HOST, info["port"], timeout=PROBE_SECONDS)
+    try:
+        connection.request("GET", f"/r/{review_id}/x/{token_for(info['secret'], review_id)}/events")
+        return connection.getresponse().status
+    except (OSError, http.client.HTTPException):
+        return None
+    finally:
+        connection.close()
 
 
 def read_own_info(compass_vault, waits=False):
@@ -622,8 +708,7 @@ def drop_copied_info(compass_vault):
         return
     # Another client can have removed it meanwhile, and a service written its own.
     with hold_start_lock(compass_vault):
-        info = read_info(compass_vault, waits=True)
-        if info is not None and is_kept_for_another(compass_vault, info):
+        if read_info(compass_vault, waits=True) == info:
             retry_while_open(lambda: info_path(compass_vault).unlink(missing_ok=True))
 
 
@@ -2940,6 +3025,9 @@ class Service:
             first = self.port
             own, others = None, set()
             held = read_own_info(self.vault)
+            if held is None and (read_info(self.vault) or {}).get("secret") == self.secret:
+                # The file is another project's, which its service did not say when this one was made.
+                self.secret = secrets.token_urlsafe(32)
             if first == default_port() or (held is not None and first == held["port"]):
                 own = held["port"] if held else None
                 mine = str(self.vault.resolve())
