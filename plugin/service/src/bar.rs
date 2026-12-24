@@ -15,7 +15,7 @@ use crate::proof::review_token;
 use crate::pytext::unescape;
 use crate::pyvalue::{Form, Value, codes, dumps, from_os, hold, loads, to_os};
 use crate::review::{Next, match_start, word_open_questions};
-use crate::routes::{Access, Body, Call, Ground, Lane, Route, Run, Served, Shape};
+use crate::routes::{Access, Body, Call, Lane, Route, Run, Served, Shape};
 use crate::server::{Answer, decode_query, read_review_id};
 use crate::status::{AnswerState, word_status};
 use crate::waiting::{Project, REQUEST, Reader, Request, Verdict, Waiting, beside, join_words, split_extension, strip};
@@ -44,15 +44,6 @@ fn read_field<'a>(query: &'a str, name: &str) -> Option<&'a str> {
     fields.find(|(held, value)| !value.is_empty() && decode_query(held) == name.as_bytes()).map(|(_, value)| value)
 }
 
-/// Brings the waiting list up to the files of the project. The open pages are
-/// told when it changed.
-fn catch_up(ground: &mut Ground<'_>) {
-    let Memory { files, list, changed, .. } = &mut *ground.memory;
-    let changed = mem::take(changed);
-    files.forget(changed.iter().map(String::as_str));
-    ground.wakes |= list.catch_up(files, changed.is_empty());
-}
-
 /// `GET /r/<id>/<token>/waiting?after=<n>`: the reviews that wait after the
 /// first `n`, as `{"items": [[id, title]], "count": n}`.
 fn list_waiting(call: &mut Call<'_>) -> Result<Served, Answer> {
@@ -61,8 +52,13 @@ fn list_waiting(call: &mut Call<'_>) -> Result<Served, Answer> {
         return Err(Answer::refusal_with(400, "after is how many reviews the list holds"));
     }
     let after = after.iter().fold(0, |number, digit| number * 10 + usize::from(digit - b'0'));
-    catch_up(&mut call.ground);
-    let list = &call.ground.memory.list;
+    let Memory { files, list, changed, .. } = &mut *call.ground.memory;
+    let changed = mem::take(changed);
+    call.ground.wakes |= if changed.is_empty() {
+        list.catch_up(files, true)
+    } else {
+        list.list_again(files, changed.iter().map(String::as_str)).1
+    };
     let own = Some(&*call.address.id);
     let text = |text: &str| Value::Str(text.to_string());
     let items = list.list(own, after).into_iter().filter(|review| is_listed(&review.id));
@@ -198,12 +194,13 @@ impl Sheet<'_> {
 
 fn make_bar(call: &mut Call<'_>) -> Result<String, Answer> {
     let (project, id) = (call.ground.project, &*call.address.id);
-    // The list is read before the folder is, and the mark comes from the listing
-    // that the bar is drawn from, so a later change is news to its page.
-    catch_up(&mut call.ground);
-    let memory = &mut *call.ground.memory;
-    let listing = memory.files.list_folder();
-    let mut reader = memory.files.read(&listing);
+    // The list and the mark come from the listing that the bar is drawn from, so
+    // a later change is news to its page.
+    let Memory { files, list, changed, .. } = &mut *call.ground.memory;
+    let changed = mem::take(changed);
+    let (listing, is_news) = list.list_again(files, changed.iter().map(String::as_str));
+    call.ground.wakes |= is_news;
+    let mut reader = files.read(&listing);
     let (name, request) = reader.find(id).ok_or_else(|| Answer::refusal_with(404, "no such review"))?;
     if !reader.is_located(&request) {
         return Err(Answer::refusal_with(404, "the review's documents cannot be placed"));
@@ -231,7 +228,7 @@ fn make_bar(call: &mut Call<'_>) -> Result<String, Answer> {
     let folder = project.vault.parent().and_then(Path::file_name).map(from_os).unwrap_or_default();
     let folder = strip(&folder);
     let waits = reader.waits_on_human(&name, &request);
-    let others = memory.list.count(Some(id));
+    let others = list.count(Some(id));
 
     let out = String::with_capacity(BAR_SIZE + tabs.len() * PANEL_SIZE);
     let mut sheet = Sheet { out, words: &words, values: Vec::new() };
@@ -246,7 +243,7 @@ fn make_bar(call: &mut Call<'_>) -> Result<String, Answer> {
     sheet.set("style", if has_band { &files.band_style } else { &files.style });
     sheet.set("script", if is_reading { &files.reading_script } else { &files.script });
     sheet.set_number("waits", others as u64 + u64::from(waits));
-    sheet.set_number("seen", memory.list.version());
+    sheet.set_number("seen", list.version());
     sheet.set("mark", &mark);
     sheet.set("own", if waits { r#" data-own="1""# } else { "" });
     let types = words.get("widget_types").and_then(Value::as_list).unwrap_or_default();
@@ -280,7 +277,7 @@ fn make_bar(call: &mut Call<'_>) -> Result<String, Answer> {
     sheet.put(r#"</div><span class="spacer"></span>{deck_nav}"#);
     draw_end_button(&mut sheet, &tabs, is_reading, is_finished, is_working);
     sheet.put("</header>");
-    draw_waiting(&mut sheet, &memory.list, id, others);
+    draw_waiting(&mut sheet, list, id, others);
     for (at, tab) in tabs.iter().enumerate() {
         if let Some(page) = tab.page.filter(|_| !is_reading) {
             sheet.set("key", &make_channel_key(&project.secret, id, page));
