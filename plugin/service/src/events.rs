@@ -5,7 +5,7 @@
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -53,7 +53,7 @@ const HELD_PAUSE_LIMIT: Duration = Duration::from_secs(1);
 const JUDGE_SECONDS: f64 = 1.0;
 /// How long after age ended a review its pages are checked.
 const AFTER_END_SECONDS: f64 = 0.01;
-/// The most bytes of replies that may pass a page by while it takes none. Its
+/// The most bytes of replies that may wait for a page when more are told. Its
 /// stream then ends, and the browser opens another.
 const BACKLOG: u64 = 16 * 1024 * 1024;
 /// How long one look at the review folder serves the checks that follow it.
@@ -84,6 +84,10 @@ fn read_field(query: &str, name: &str) -> Option<String> {
 fn open_stream(call: &mut Call<'_>) -> Result<Served, Answer> {
     let folder = find_page_folder(call)?;
     let (ground, address) = (&mut call.ground, &call.address);
+    // The questions on the pages of an answered review change with no file of
+    // the review folder.
+    let Memory { files, list, .. } = &mut *ground.memory;
+    ground.wakes |= list.version() > 0 && list.catch_up(files, true);
     let position = address.position.parse().map_err(|_| Answer::refusal(400))?;
     let served = read_field(&call.request.query, "page").filter(|hash| is_hash(hash));
     let document = served.and_then(|served| {
@@ -93,14 +97,15 @@ fn open_stream(call: &mut Call<'_>) -> Result<Served, Answer> {
         let (_, request) = reader.find(&address.id)?;
         Some(Document { path: reader.locate(&request, position)?, served, seen: None, differs: false })
     });
+    let notes = format!("{}.notes.{position}.json", address.id);
     let stream = Stream {
         review: address.id.clone(),
-        position,
         document,
         session: ground.project.sessions.get(&address.id, position),
         told: None,
         pause: Pause::default(),
-        passed: ground.memory.viewers.kept.count_replies(&address.id, position),
+        passed: ground.memory.viewers.kept.pages.get(&notes).map_or(0, |page| page.replied),
+        notes,
     };
     let mut opening = Vec::new();
     write_stream_head(&mut opening, "");
@@ -132,33 +137,53 @@ fn is_hash(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// The replies that went to the pages of one document: the notes last told, and
-/// the bytes of every telling.
-type Replies = (Weak<Value>, u64);
-
 /// What the checks of a project keep between its jobs.
 #[derive(Default)]
 pub struct Kept {
-    /// The hash of each page file, at the time and size it had.
-    hashes: HashMap<PathBuf, (Meta, String)>,
-    /// The replies told to the pages of each document, by review and position.
-    replies: HashMap<(String, usize), Replies>,
+    /// By the name of the notes file of each page that was opened.
+    pages: HashMap<String, KeptPage>,
     /// When age next ends a review, in seconds since the epoch.
     next_end: f64,
+    /// The changed request files that another program kept from being read, and
+    /// when to read them again.
+    unread: Option<(Vec<String>, Instant)>,
+    pause: Pause,
 }
 
 impl Kept {
-    /// How many bytes of replies the pages of a document were told.
-    fn count_replies(&self, review: &str, position: usize) -> u64 {
-        self.replies.get(&(review.to_string(), position)).map_or(0, |(_, bytes)| *bytes)
+    /// Keeps those of the changed files `names` that are requests nobody can read
+    /// yet, whose reviews the waiting list lacks until then.
+    fn keep_unread(&mut self, review: &Path, mut names: Vec<String>) {
+        names.retain(|name| name.ends_with(REQUEST) && read_object(&review.join(to_os(name))).is_err());
+        self.unread = self.pause.next(!names.is_empty()).map(|pause| (names, Instant::now() + pause));
     }
 
+    /// The seconds until the requests that could not be read are read again.
+    fn read_again(&self) -> Option<f64> {
+        let (_, at) = self.unread.as_ref()?;
+        Some(at.saturating_duration_since(Instant::now()).as_secs_f64())
+    }
+}
+
+/// What is kept of one page of a review, for all that show it.
+#[derive(Default)]
+struct KeptPage {
+    /// The time and size at which its file was hashed, and the hash.
+    hashed: Option<(Meta, String)>,
+    /// The notes last told, and the bytes of the replies told before them and
+    /// with them.
+    last: Weak<Value>,
+    before: u64,
+    replied: u64,
+}
+
+impl KeptPage {
     /// Counts the `bytes` that tell the notes `body`, once for all pages.
-    fn add_replies(&mut self, review: &str, position: usize, body: &Arc<Value>, bytes: usize) {
-        let (last, count) = self.replies.entry((review.to_string(), position)).or_default();
-        if last.as_ptr() != Arc::as_ptr(body) {
-            *last = Arc::downgrade(body);
-            *count += bytes as u64;
+    fn add_replies(&mut self, body: &Arc<Value>, bytes: usize) {
+        if self.last.as_ptr() != Arc::as_ptr(body) {
+            self.last = Arc::downgrade(body);
+            self.before = self.replied;
+            self.replied += bytes as u64;
         }
     }
 }
@@ -174,27 +199,39 @@ thread_local! {
 struct FolderLook {
     at: Instant,
     listing: Listing,
-    reviews: RefCell<HashMap<String, Rc<ReviewLook>>>,
+    reviews: RefCell<Vec<Rc<ReviewLook>>>,
     /// The `replies` message of each notes file, for the pages that know every
     /// note by its id in the file.
-    replies: RefCell<HashMap<String, Rc<str>>>,
+    replies: RefCell<Vec<(String, Rc<str>)>>,
 }
 
 impl FolderLook {
     /// The look that serves a check now. Takes the changes of the folder in, and
     /// brings the waiting list up to date with them.
-    fn take(memory: &mut Memory) -> Rc<Self> {
-        let Memory { files, list, viewers, changed } = memory;
+    fn take(ground: &mut Ground<'_>) -> Rc<Self> {
+        let Memory { files, list, viewers, changed } = &mut *ground.memory;
+        let kept = &mut viewers.kept;
         let mut names = mem::take(changed);
+        if let Some((unread, _)) = kept.unread.take_if(|(_, at)| *at <= Instant::now()) {
+            names.extend(unread);
+        }
         let now = files.now();
-        if names.is_empty() && viewers.kept.next_end <= now {
+        if names.is_empty() && kept.next_end <= now {
             names.push(String::new());
         }
         let held = LOOK.take().filter(|look| names.is_empty() && look.at.elapsed() < LOOK_LASTS);
         if !names.is_empty() {
             list.take_changes(files, names.iter().map(String::as_str));
-            let ends = files.list_open().0.into_iter().filter_map(|(_, ends)| ends);
-            viewers.kept.next_end = ends.filter(|&end| end > now).fold(f64::INFINITY, f64::min);
+            let open = files.list_open().0;
+            let is_open = |id: &str| open.iter().any(|(held, _)| held == id);
+            ground.project.sessions.retain(is_open);
+            kept.pages.retain(|notes, _| notes.split_once(".notes.").is_some_and(|(id, _)| is_open(id)));
+            let ends = open.iter().filter_map(|(_, ends)| *ends);
+            kept.next_end = ends.filter(|&end| end > now).fold(f64::INFINITY, f64::min);
+            if let Some((unread, _)) = kept.unread.take() {
+                names.extend(unread);
+            }
+            kept.keep_unread(files.review_folder(), names);
         }
         let look = held.unwrap_or_else(|| {
             let (at, listing) = (Instant::now(), files.list_folder());
@@ -205,19 +242,25 @@ impl FolderLook {
     }
 
     fn review(&self, id: &str) -> Rc<ReviewLook> {
+        let name = format!("{id}{REQUEST}");
         let mut reviews = self.reviews.borrow_mut();
-        if let Some(review) = reviews.get(id) {
+        if let Some(review) = reviews.iter().find(|review| review.name == name) {
             return Rc::clone(review);
         }
-        let review = Rc::new(ReviewLook { name: format!("{id}{REQUEST}"), ..ReviewLook::default() });
-        reviews.insert(id.to_string(), Rc::clone(&review));
+        let review = Rc::new(ReviewLook { name, ..ReviewLook::default() });
+        reviews.push(Rc::clone(&review));
         review
     }
 
     /// The `replies` message of `notes`, those of the file `file`.
     fn tell_replies(&self, file: &str, notes: Option<&Value>) -> Rc<str> {
         let mut replies = self.replies.borrow_mut();
-        Rc::clone(replies.entry(file.to_string()).or_insert_with(|| write_replies(notes).into()))
+        if let Some((_, message)) = replies.iter().find(|(held, _)| held == file) {
+            return Rc::clone(message);
+        }
+        let message: Rc<str> = write_replies(notes).into();
+        replies.push((file.to_string(), Rc::clone(&message)));
+        message
     }
 }
 
@@ -312,29 +355,32 @@ struct Document {
 }
 
 impl Document {
-    /// Whether the file differs from the page that was served. One that cannot
-    /// be read keeps the last answer.
-    fn has_changed(&mut self, hashes: &mut HashMap<PathBuf, (Meta, String)>) -> bool {
+    /// Whether the file differs from the page that was served, and whether another
+    /// program keeps it from being read, which leaves the last answer.
+    fn compare(&mut self, hashed: &mut Option<(Meta, String)>) -> (bool, bool) {
         if let Some(meta) = Meta::look(&self.path)
             && self.seen != Some(meta)
         {
-            if hashes.get(&self.path).is_none_or(|(held, _)| *held != meta) {
+            let mut held = hashed.take().filter(|(held, _)| *held == meta);
+            if held.is_none() {
                 fault::tick();
-                let Ok(bytes) = fs::read(&self.path) else {
-                    return self.differs;
-                };
-                hashes.insert(self.path.clone(), (meta, proof::hex(&Sha256::digest(bytes))));
+                held = fs::read(&self.path).ok().map(|bytes| (meta, proof::hex(&Sha256::digest(bytes))));
             }
-            (self.seen, self.differs) = (Some(meta), hashes[&self.path].1 != self.served);
+            if let Some((_, hash)) = &held {
+                (self.seen, self.differs) = (Some(meta), *hash != self.served);
+            }
+            *hashed = held;
+            return (self.differs, self.seen != Some(meta));
         }
-        self.differs
+        (self.differs, false)
     }
 }
 
 /// The event stream of one open page.
 struct Stream {
     review: String,
-    position: usize,
+    /// The name of the page's notes file.
+    notes: String,
     /// None for a page that did not say what it was served.
     document: Option<Document>,
     session: Arc<Mutex<Page>>,
@@ -410,9 +456,9 @@ impl Told {
 
 impl Check for Stream {
     fn check(&mut self, ground: &mut Ground<'_>) -> News {
-        let look = FolderLook::take(ground.memory);
+        let look = FolderLook::take(ground);
         let Memory { files, viewers, .. } = &mut *ground.memory;
-        let kept = &mut viewers.kept;
+        let kept = viewers.kept.pages.entry(self.notes.clone()).or_default();
         let mut reader = files.read(&look.listing);
         let review = look.review(&self.review);
         let mut out = Vec::new();
@@ -427,10 +473,13 @@ impl Check for Stream {
                 return end(out);
             }
         };
-        let before = mem::replace(&mut self.passed, kept.count_replies(&self.review, self.position));
-        if self.passed.saturating_sub(before) > BACKLOG {
+        if kept.before.saturating_sub(self.passed) > BACKLOG {
             return end(out);
         }
+        self.passed = kept.replied;
+        let document = self.document.as_mut().map(|document| document.compare(&mut kept.hashed));
+        let (differs, is_unread) = document.unwrap_or_default();
+        let mut is_held = review.is_held(&mut reader);
         // A save that holds the session writes the notes, so the page looks again.
         let page = hold_within(&self.session, Duration::ZERO);
         if self.told.is_none() {
@@ -439,18 +488,14 @@ impl Check for Stream {
         let Some(told) = &mut self.told else {
             return News { again: self.pause.next(true), ..News::default() };
         };
-        if let Some(document) = &mut self.document
-            && document.has_changed(&mut kept.hashes)
-            && !review.compass_works(&mut reader)
-        {
+        if differs && !review.compass_works(&mut reader) {
             told.tell_answer(&mut out, review.answer(&mut reader));
             say(&mut out, r#"{"type": "page-changed"}"#);
             return end(out);
         }
-        let file = beside(&review.name, &format!(".notes.{}.json", self.position));
-        let mut is_held = review.is_held(&mut reader);
         let mut moves = Vec::new();
-        let body = reader.object(&file).filter(|body| body.get("notes").is_some_and(|notes| notes.as_list().is_some()));
+        let body =
+            reader.object(&self.notes).filter(|body| body.get("notes").is_some_and(|notes| notes.as_list().is_some()));
         match (body.filter(|body| told.notes.as_ref().is_none_or(|held| !Arc::ptr_eq(held, body))), page) {
             (Some(_), None) => is_held = true,
             (Some(body), Some(page)) => {
@@ -460,12 +505,12 @@ impl Check for Stream {
                 if holds_more(list, &[&page.known, &told.sent]) {
                     let replies = match renamed {
                         Some(_) => write_replies(notes).into(),
-                        None => look.tell_replies(&file, notes),
+                        None => look.tell_replies(&self.notes, notes),
                     };
                     say(&mut out, &replies);
                     remember_notes(&mut told.sent, list);
-                    kept.add_replies(&self.review, self.position, &body, replies.len());
-                    self.passed = kept.count_replies(&self.review, self.position);
+                    kept.add_replies(&body, replies.len());
+                    self.passed = kept.replied;
                 }
                 told.tell_tour(&mut out, &body);
                 let list = body.get("notes").and_then(Value::as_list).unwrap_or_default();
@@ -478,14 +523,14 @@ impl Check for Stream {
         if !is_held {
             let judged = review.judged(&mut reader);
             // A notes file that is not whole says nothing of the status.
-            if judged.is_some() || told.notes.is_some() || !look.listing.has(&file) {
+            if judged.is_some() || told.notes.is_some() || !look.listing.has(&self.notes) {
                 let notes = told.notes.clone();
                 let stored = notes.as_ref().and_then(|body| body.get("status"));
                 told.tell_status(&mut out, judged.or(stored.filter(|status| matches!(status, Value::Dict(_)))));
             }
         }
         out.append(&mut moves);
-        let again = self.pause.next(is_held).or_else(|| {
+        let again = self.pause.next(is_held || is_unread).or_else(|| {
             let now = reader.now;
             find_soonest([review.judge_again(&mut reader), ends.map(|end| wait_for_end(end, now))])
         });
@@ -545,7 +590,7 @@ struct Bar {
 impl Bar {
     /// The news of the bar, and when to look again with none.
     fn find_news(&mut self, ground: &mut Ground<'_>) -> Result<String, Option<Duration>> {
-        let look = FolderLook::take(ground.memory);
+        let look = FolderLook::take(ground);
         let Memory { files, list, viewers, .. } = &mut *ground.memory;
         let now = Instant::now();
         viewers.hold_page(&self.page, &self.review, self.serial, now);
@@ -557,7 +602,9 @@ impl Bar {
             return Ok(format!("{{\"move\": null, \"waiting\": {news}}}"));
         }
         let mut reader = files.read(&look.listing);
-        let mut again = [self.seen.map(|_| wait_for_end(viewers.kept.next_end, reader.now)), None, None];
+        let kept = &viewers.kept;
+        let end = self.seen.map(|_| wait_for_end(kept.next_end, reader.now));
+        let mut again = [end, self.seen.and_then(|_| kept.read_again()), None, None];
         if let Some(mark) = &self.mark {
             let review = look.review(&self.review);
             if let Some(pause) = self.pause.next(review.is_held(&mut reader)) {
@@ -567,9 +614,9 @@ impl Bar {
             if present != mark {
                 return Ok(format!("{{\"move\": null, \"changed\": \"{present}\"}}"));
             }
-            again[1] = review.judge_again(&mut reader);
+            again[2] = review.judge_again(&mut reader);
             if let Standing::Open(Some(end)) = reader.standing(&review.name, &self.review) {
-                again[2] = Some(wait_for_end(end, reader.now));
+                again[3] = Some(wait_for_end(end, reader.now));
             }
         }
         Err(find_soonest(again))
@@ -752,8 +799,9 @@ mod tests {
         for stream in [&mut near, &mut far, &mut quick] {
             desk.check(stream);
         }
-        // 18 MB pass `far` by, and 12 MB `near`, which hears the first.
-        for (step, at) in ["4", "5", "6"].into_iter().enumerate() {
+        // When the last one is told, 18 MB wait for `far`, and 12 MB for `near`,
+        // which hears the first.
+        for (step, at) in ["4", "5", "6", "7"].into_iter().enumerate() {
             let text = NOTES
                 .replace("\"1\"", &format!("\"{at}\""))
                 .replace("\"a\"", &format!("\"{}\"", "x".repeat(6_000_000)));
@@ -808,6 +856,72 @@ mod tests {
         assert!(desk.wakes && desk.memory.viewers.step(&arrival, Instant::now()));
         desk.check(&mut again);
         assert!(!desk.wakes, "a look with nothing new wakes the others");
+    }
+
+    #[test]
+    fn a_page_with_one_reply_of_more_than_16_mb_hears_it() {
+        let mut desk = Desk::new("large");
+        desk.put(".notes.0.json", NOTES);
+        let (mut one, mut other) = (desk.open(open_stream, ""), desk.open(open_stream, ""));
+        desk.check(&mut one);
+        desk.check(&mut other);
+        let text = format!("\"{}\"", "x".repeat(17_000_000));
+        desk.put(".notes.0.json", &NOTES.replace("\"1\"", "\"3\"").replace("\"a\"", &text));
+        assert_eq!(desk.hear(&mut one), ["replies"]);
+        assert_eq!(desk.hear(&mut other), ["replies"]);
+    }
+
+    #[test]
+    fn what_is_kept_of_a_review_goes_with_it() {
+        let mut desk = Desk::new("gone");
+        let mut stream = desk.open(open_stream, "");
+        desk.check(&mut stream);
+        assert_eq!((desk.memory.viewers.kept.pages.len(), desk.project.sessions.count(ID)), (1, 1));
+        desk.put(".closed", "");
+        let mut bar = desk.open(open_live, "page=abcdefgh");
+        desk.check(&mut bar);
+        assert_eq!((desk.memory.viewers.kept.pages.len(), desk.project.sessions.count(ID)), (0, 0));
+        assert_eq!(desk.check(&mut stream), ("data: {\"type\": \"finished\"}\n\n".to_string(), true, None));
+    }
+
+    /// Opens `path` so that no other program can read it.
+    #[cfg(windows)]
+    fn hold_file(path: &Path) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new().read(true).share_mode(0).open(path).unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_new_review_whose_request_is_held_reaches_the_bars_once_it_is_free() {
+        let mut desk = Desk::new("held");
+        let mut first = desk.open(open_live, "page=abcdefgh");
+        desk.check(&mut first);
+        let mut bar = desk.open(open_live, &format!("page=abcdefgh&seen={}", desk.memory.list.version()));
+        assert_eq!(desk.check(&mut bar).0, "");
+        let later = "20261111T090000-abc002";
+        let request = format!(r#"{{"id": "{later}", "surface": "web", "file": "specs/a.html"}}"#);
+        write_file(&desk.project.vault, &format!("tmp/review/{later}{REQUEST}"), &request);
+        let held = hold_file(&desk.project.vault.join(format!("tmp/review/{later}{REQUEST}")));
+        desk.memory.changed.push(format!("{later}{REQUEST}"));
+        let (text, _, again) = desk.check(&mut bar);
+        assert!(text.is_empty() && again.is_some_and(|again| again <= HELD_PAUSE), "{text} {again:?}");
+        drop(held);
+        std::thread::sleep(HELD_PAUSE);
+        let (text, ends, _) = desk.check(&mut bar);
+        assert!(text.contains(later) && ends, "{text}");
+        assert!(desk.memory.viewers.kept.unread.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_page_file_that_is_held_is_compared_again_after_a_pause() {
+        let mut desk = Desk::new("page-held");
+        let mut stream = desk.open(open_stream, &format!("page={}", "0f".repeat(32)));
+        let held = hold_file(&desk.project.vault.join("specs/a.html"));
+        assert_eq!(desk.check(&mut stream).2, Some(HELD_PAUSE));
+        drop(held);
+        assert!(desk.check(&mut stream).0.ends_with("data: {\"type\": \"page-changed\"}\n\n"));
     }
 
     #[test]

@@ -2,11 +2,12 @@
 //! them: a new review that a page is to go to. They are the rules of `beat` and
 //! of an arrival in `reviewserve.py`, on plain data with the time passed in.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::mem;
 use std::time::{Duration, Instant};
 
 use crate::events::Kept;
+use crate::project::next_serial;
 
 /// How long after its last request a page that holds none counts as there.
 const LIVE: Duration = Duration::from_secs(3);
@@ -74,9 +75,8 @@ pub struct Viewers {
     landings: VecDeque<(Instant, Box<str>)>,
     /// The moves of the arrivals under way that a page took, and those that a
     /// newer review took over.
-    taken: HashSet<u64>,
-    superseded: HashSet<u64>,
-    ticket: u64,
+    taken: Vec<u64>,
+    superseded: Vec<u64>,
     arrivals: usize,
     pruned: Option<Instant>,
     has_moved: bool,
@@ -107,7 +107,7 @@ impl Viewers {
         }
         self.has_moved |= was_moving || offer.is_some();
         offer.map(|offer| {
-            self.taken.insert(offer.ticket);
+            self.taken.push(offer.ticket);
             offer.review.into()
         })
     }
@@ -187,11 +187,11 @@ impl Viewers {
             if (page.offer.is_some() && !page.is_moving) || !leaves(&page.review) {
                 continue;
             }
-            self.ticket += 1;
-            if let Some(former) = page.offer.replace(Offer { ticket: self.ticket, review: review.into() }) {
-                self.superseded.insert(former.ticket);
+            let ticket = next_serial();
+            if let Some(former) = page.offer.replace(Offer { ticket, review: review.into() }) {
+                self.superseded.push(former.ticket);
             }
-            arrival.told.push(Told { page: id.clone(), ticket: self.ticket });
+            arrival.told.push(Told { page: id.clone(), ticket });
         }
         arrival
     }
@@ -218,10 +218,11 @@ impl Viewers {
 
     /// Takes back the moves of `arrival` that no page took.
     pub fn end(&mut self, arrival: &Arrival) {
-        self.arrivals -= 1;
+        // The list may have been made anew since the arrival began.
+        self.arrivals = self.arrivals.saturating_sub(1);
         for Told { page, ticket } in &arrival.told {
-            self.taken.remove(ticket);
-            self.superseded.remove(ticket);
+            self.taken.retain(|held| held != ticket);
+            self.superseded.retain(|held| held != ticket);
             if let Some(page) = self.pages.get_mut(page)
                 && page.offer.as_ref().is_some_and(|offer| offer.ticket == *ticket)
             {
