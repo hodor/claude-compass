@@ -5,7 +5,7 @@
 //! Each file is replaced whole, and the port record only under the lock that
 //! `hold_file_lock` takes on `review-ports.lock`.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write as _};
@@ -30,9 +30,10 @@ const BUSY: Duration = Duration::from_secs(1);
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 /// The longest an attach waits for the look for gone projects.
 const GONE_WAIT: Duration = Duration::from_millis(500);
-/// The most looks at recorded projects behind a link that run at once.
+/// The most threads that work the queue of looks no attach waits for.
 const FAR_LOOKS: usize = 4;
-/// How often such a look is made again because the record was written during it.
+/// The most times a queued project is looked at while the record is written
+/// during the look.
 const FAR_TRIES: usize = 3;
 /// The fewest characters of a secret.
 const SECRET_MIN: usize = 32;
@@ -263,42 +264,63 @@ fn passes_a_link(path: &Path) -> bool {
 /// one on a fixed disk of this machine is tested; a link on it may lead away.
 fn is_known_gone(vault: &str) -> bool {
     let path = PathBuf::from(to_os(vault));
+    fault::inject::at_look(&path);
     is_local(&path)
         && fs::metadata(&path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
         && path.parent().and_then(Path::parent).is_some_and(Path::is_dir)
 }
 
-/// Set while a look at recorded projects whose paths hold no link runs.
+/// Set while the look that attaches wait for runs.
 static NEAR_LOOK: AtomicBool = AtomicBool::new(false);
-/// The recorded projects behind a link that a look runs for.
-static FAR_LOOKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The looks that no attach waits for.
+static FAR: Mutex<FarLooks> = Mutex::new(FarLooks { waiting: VecDeque::new(), running: Vec::new() });
+
+/// Recorded projects to look at, each once: those that wait for a thread, and
+/// those a thread is at.
+struct FarLooks {
+    waiting: VecDeque<String>,
+    running: Vec<String>,
+}
 
 /// Runs `work` on a thread that looks for gone projects; whether it started.
 fn spawn_look(work: impl FnOnce() + Send + 'static) -> bool {
     thread::Builder::new().name("gone".into()).stack_size(128 * 1024).spawn(work).is_ok()
 }
 
-/// Starts a look at `vault`, a project behind a link, unless one runs for it or
-/// `FAR_LOOKS` run.
-fn look_behind_link(home: &Path, vault: String) {
-    let mut looked = FAR_LOOKED.lock().unwrap_or_else(PoisonError::into_inner);
-    if looked.len() >= FAR_LOOKS || looked.contains(&vault) {
-        return;
+/// Queues a look at each of `vaults` that has none, and starts threads for the
+/// queue, at most `FAR_LOOKS` of them.
+fn look_later(home: &Path, vaults: Vec<String>) {
+    let mut looks = FAR.lock().unwrap_or_else(PoisonError::into_inner);
+    for vault in vaults {
+        if !looks.waiting.contains(&vault) && !looks.running.contains(&vault) {
+            looks.waiting.push_back(vault);
+        }
     }
-    looked.push(vault.clone());
-    drop(looked);
-    let (home, of) = (home.to_path_buf(), vault.clone());
-    let started = spawn_look(move || {
-        fault::guard(Context::Service, || drop_if_gone(&home, &of));
-        end_look(&of);
-    });
-    if !started {
-        end_look(&vault);
+    while looks.running.len() < FAR_LOOKS {
+        let Some(vault) = looks.waiting.pop_front() else {
+            return;
+        };
+        looks.running.push(vault.clone());
+        let (home, of) = (home.to_path_buf(), vault.clone());
+        if !spawn_look(move || work_looks(&home, of)) {
+            looks.running.retain(|held| *held != vault);
+            return;
+        }
     }
 }
 
-fn end_look(vault: &str) {
-    FAR_LOOKED.lock().unwrap_or_else(PoisonError::into_inner).retain(|held| held != vault);
+/// Looks at `vault`, then at what waits, until nothing does.
+fn work_looks(home: &Path, mut vault: String) {
+    loop {
+        fault::guard(Context::Service, || drop_if_gone(home, &vault));
+        let mut looks = FAR.lock().unwrap_or_else(PoisonError::into_inner);
+        looks.running.retain(|held| *held != vault);
+        let Some(next) = looks.waiting.pop_front() else {
+            return;
+        };
+        looks.running.push(next.clone());
+        vault = next;
+    }
 }
 
 /// What changes when the file at `path` is replaced or written.
@@ -309,7 +331,7 @@ fn stamp_of(path: &Path) -> Option<(SystemTime, u64)> {
 
 /// Drops `vault` from the record of `home` when it is known to be gone. A record
 /// written during the look may be of the project come back, so it is then looked
-/// at again.
+/// at again, `FAR_TRIES` times in all.
 fn drop_if_gone(home: &Path, vault: &str) {
     let target = home.join(PORT_RECORD);
     let gone = HashSet::from([vault.to_string()]);
@@ -334,12 +356,13 @@ fn drop_if_gone(home: &Path, vault: &str) {
 
 /// Those of `vaults` that are known to be gone and whose paths hold no link,
 /// looked at on a thread of its own that is waited for at most `GONE_WAIT`; a
-/// project not told by then is not gone. While such a look runs, no other starts
-/// and none is waited for. The same thread starts a look of its own for a
-/// project behind a link, which drops it from the record of `home` if it is
-/// gone and is never waited for.
+/// project not told by then is not gone. A project behind a link is not waited
+/// for: its look is queued, and drops it from the record of `home` if it is
+/// gone. While the waited-for look runs, which a folder that does not answer can
+/// make for long, no other starts and every project is queued that way.
 fn find_gone(home: &Path, vaults: Vec<String>) -> HashSet<String> {
     if NEAR_LOOK.swap(true, Ordering::AcqRel) {
+        look_later(home, vaults);
         return HashSet::new();
     }
     let (found, told) = channel();
@@ -350,9 +373,7 @@ fn find_gone(home: &Path, vaults: Vec<String>) -> HashSet<String> {
                 .into_iter()
                 .filter(|vault| is_local(Path::new(&to_os(vault))))
                 .partition(|vault| passes_a_link(Path::new(&to_os(vault))));
-            for vault in far {
-                look_behind_link(&home, vault);
-            }
+            look_later(&home, far);
             for vault in near {
                 if is_known_gone(&vault) && found.send(vault).is_err() {
                     break;
@@ -410,25 +431,18 @@ fn lock_ports(home: &Path) -> io::Result<File> {
     }
 }
 
-/// The value the record `held` keeps for `vault`.
-fn entry_of<'a>(held: &'a [(String, String)], vault: &str) -> Option<&'a str> {
-    held.iter().find(|(known, _)| known == vault).map(|(_, value)| value.as_str())
-}
-
 /// Records that the project of `vault` keeps `port`, and drops the projects its
 /// look finds gone. Every other entry stays. A record that holds no JSON object
 /// is kept beside the new one as `.unreadable`.
 pub fn reserve_port(home: &Path, vault: &str, port: u16) -> io::Result<()> {
     let target = home.join(PORT_RECORD);
     // Gone projects are looked for before the lock is taken, so no other writer
-    // waits on a disk.
-    let seen = read_ports(&target).unwrap_or_default();
-    let others = seen.iter().map(|(known, _)| known.clone()).filter(|known| known != vault).collect();
-    let mut gone = find_gone(home, others);
+    // waits for a disk that does not answer.
+    let others = read_ports(&target).unwrap_or_default().into_iter().map(|(known, _)| known);
+    let mut gone = find_gone(home, others.filter(|known| known != vault).collect());
     let lock = lock_ports(home)?;
-    // A project whose entry was changed since the look stays.
-    let now = read_ports(&target).unwrap_or_default();
-    gone.retain(|known| entry_of(&seen, known) == entry_of(&now, known));
+    // A project that came back while the lock was waited for stays.
+    gone.retain(|known| is_known_gone(known));
     let done = write_port(&target, Some((vault, port)), &gone);
     let _ = lock.unlock();
     done

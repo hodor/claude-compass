@@ -506,7 +506,8 @@ def test_a_panic_while_attaches_are_queued_leaves_every_attach_answered(world, b
 
 # -- the guards ---------------------------------------------------------------
 
-HOOKS = ("fault-panic-loop", "fault-panic-serve", "fault-panic-timer", "fault-panic-attach", "fault-slow-attach")
+HOOKS = ("fault-panic-loop", "fault-panic-serve", "fault-panic-timer", "fault-panic-attach", "fault-slow-attach",
+         "fault-slow-look")
 
 
 def named_project(world, name):
@@ -871,11 +872,7 @@ def test_a_project_that_comes_back_during_the_look_behind_a_link_keeps_its_entry
         link.rmdir()
 
 
-SKIPPED_LOOK = pytest.mark.xfail(reason="at most 4 looks behind a link run at once and the rest are skipped "
-                                        "in record order", strict=False)
-
-
-@pytest.mark.parametrize("healthy", [3, pytest.param(4, marks=SKIPPED_LOOK), pytest.param(40, marks=SKIPPED_LOOK)])
+@pytest.mark.parametrize("healthy", [3, 4, 40])
 def test_a_gone_linked_project_recorded_after_healthy_ones_is_dropped(world, tmp_path, healthy):
     """Adversarial where: only so many looks behind a link run at once and the
     rest are skipped in record order, so a gone project recorded after many
@@ -904,5 +901,89 @@ def test_a_gone_linked_project_recorded_after_healthy_ones_is_dropped(world, tmp
               f"{gone not in world.read_ports()}")
         assert gone not in world.read_ports(), f"the gone project stays recorded after {attaches} attaches"
         assert len([held for held in world.read_ports() if "linked" in held]) == healthy
+    finally:
+        link.rmdir()
+
+
+def test_a_look_held_by_its_folder_stops_no_other_look(world, start_faulty, tmp_path):
+    """Adversarial where: the look that attaches wait for is held by one folder,
+    and no gone project, behind a link or not, is dropped while it is."""
+    other = world.project()
+    start_faulty(other)
+    (tmp_path / "fault-slow-look").mkdir()
+    (tmp_path / "plain" / "project").mkdir(parents=True)
+    (tmp_path / "real" / "project").mkdir(parents=True)
+    link = link_to(tmp_path / "linked", tmp_path / "real")
+    try:
+        here = tmp_path.resolve()
+        held = str(here / "fault-slow-look" / ".compass")
+        gone = [str(here / "plain" / "project" / ".compass"), str(link / "project" / ".compass")]
+        add_to_record(world, **{held: world.first_port + 40})
+        add_to_record(world, **{gone[0]: world.first_port + 41})
+        add_to_record(world, **{gone[1]: world.first_port + 42})
+
+        world.attach(world.project())
+        world.attach(world.project())
+
+        assert wait_until(lambda: not set(gone) & set(world.read_ports()), 10), world.read_ports()
+        assert held in world.read_ports()
+    finally:
+        link.rmdir()
+
+
+def test_a_project_that_comes_back_before_its_removal_keeps_its_entry(world, tmp_path):
+    """Adversarial where: the look finds a project gone, the project comes back
+    and records the port it had, and the attach then drops the live entry."""
+    first = world.start(world.project())
+    (tmp_path / "plain" / "project").mkdir(parents=True)
+    recorded = str(tmp_path.resolve() / "plain" / "project" / ".compass")
+    add_to_record(world, **{recorded: world.first_port + 30})
+    results = {}
+
+    with reviewserve.hold_file_lock(world.home / PORT_LOCK, 5):
+        thread = threading.Thread(target=patient_attach, args=(world, first.vault, results, "again"), daemon=True)
+        thread.start()
+        time.sleep(1.0)
+        (tmp_path / "plain" / "project" / ".compass").mkdir()
+        add_to_record(world)
+
+    thread.join(20)
+    assert results["again"][0] == 200
+    assert recorded in world.read_ports(), "the entry of a project that came back was dropped"
+
+
+def test_a_queue_of_many_gone_and_present_projects_empties_and_drops_only_the_gone(world, tmp_path):
+    """Adversarial where: a thread of the queue ends with looks left, or looks
+    that write the record at once undo one another, so gone projects stay, a
+    present one is dropped, or threads are left behind."""
+    world.start(world.project())
+    pid = world.read_record()["pid"]
+    real = tmp_path / "real"
+    for number in range(10):
+        (real / f"p{number:02d}" / ".compass").mkdir(parents=True)
+        (tmp_path / "plain" / f"p{number:02d}" / ".compass").mkdir(parents=True)
+    for number in range(40):
+        (real / f"g{number:02d}").mkdir(parents=True)
+        (tmp_path / "plain" / f"g{number:02d}").mkdir(parents=True)
+    link = link_to(tmp_path / "linked", real)
+    try:
+        plain = tmp_path.resolve() / "plain"
+        present = [str(base / f"p{n:02d}" / ".compass") for base in (link, plain) for n in range(10)]
+        gone = [str(base / f"g{n:02d}" / ".compass") for base in (link, plain) for n in range(40)]
+        add_to_record(world, **{vault: world.first_port + 100 + n for n, vault in enumerate(present + gone)})
+        threads, _ = settle(pid)
+
+        for attaches in range(1, 7):
+            world.attach(world.project())
+            if wait_until(lambda: not set(gone) & set(world.read_ports()), 3):
+                break
+
+        held = world.read_ports()
+        left = [vault for vault in gone if vault in held]
+        print(f"80 gone of 100 recorded: {len(left)} left after {attaches} attach(es)")
+        assert not left, f"{len(left)} gone projects stay recorded after {attaches} attaches"
+        assert all(vault in held for vault in present), "a present project was dropped"
+        after = settle(pid)[0]
+        assert after <= threads + 1, f"{threads} threads before, {after} after"
     finally:
         link.rmdir()
