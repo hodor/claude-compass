@@ -33,7 +33,10 @@ import bugs  # noqa: E402
 import bugswitch  # noqa: E402
 import maincli  # noqa: E402
 import reviewprojects  # noqa: E402
+import reviewserve  # noqa: E402
+import runtmp  # noqa: E402
 import test_bug_inbox  # noqa: E402
+from commands import guard  # noqa: E402
 from test_bug_inbox import FAULT, GIT, LIMIT_SECONDS, SENTENCE, SIDE_BY_SIDE, total  # noqa: E402
 from test_bugs_public_path import write_text  # noqa: E402
 
@@ -271,6 +274,146 @@ class LedgerTests(test_bug_inbox.InboxFixture):
         self.assertEqual([problem for problem in problems if problem], [])
 
 
+class UnchangedRecordTests(test_bug_inbox.InboxFixture):
+    """A sweep leaves out the records that have not changed since the last one."""
+
+    def setUp(self):
+        super().setUp()
+        self.shed = self.add_project("shed")
+        self.record = self.write_older(self.shed, count=3)
+        self.sweep()
+
+    def count(self):
+        return sum(copy["count"] for copy in self.copies_of("shed"))
+
+    def test_a_sweep_with_nothing_new_opens_no_record(self):
+        """Adversarial where: every sweep reads and cleans every record of the
+        machine again, though none has changed."""
+        real, opened = Path.read_bytes, []
+
+        def read(path):
+            opened.append(path)
+            return real(path)
+
+        with mock.patch.object(Path, "read_bytes", read):
+            self.sweep()
+            self.assertEqual([path for path in opened if path in (self.record, self.copy_file())], [])
+            self.write_older(self.shed, count=4)
+            self.sweep()
+        self.assertIn(self.record, opened)
+        self.assertEqual(self.count(), 4)
+
+    def test_a_record_with_an_earlier_time_is_a_changed_one(self):
+        """Adversarial where: the clock was set back, the record keeps its size,
+        and only a later time counts as a change."""
+        found = self.record.stat()
+        self.write_older(self.shed, count=5)
+        os.utime(self.record, ns=(found.st_atime_ns, found.st_mtime_ns - 3600 * 10 ** 9))
+        self.assertEqual(self.record.stat().st_size, found.st_size)
+        self.sweep()
+        self.assertEqual(self.count(), 5)
+
+    def test_a_record_written_while_the_sweep_runs_is_brought_by_the_next(self):
+        """Adversarial where: the sweep reads a record, an older Compass writes
+        it, and the sweep takes the new file for the one it has read."""
+        real = bugs.read_records
+
+        def read(directory):
+            found = real(directory)
+            self.write_older(self.shed, count=6)
+            return found
+
+        self.write_older(self.shed, count=5)
+        with mock.patch.object(bugs, "read_records", read):
+            self.sweep()
+        self.sweep()
+        self.assertEqual(self.count(), 6)
+
+    def test_what_a_sweep_could_not_do_is_tried_again(self):
+        """Adversarial where: a copy is refused or a record is in use, nothing
+        changes afterwards, and each later sweep takes the record for copied."""
+        real_replace, real_read = os.replace, Path.read_bytes
+
+        def refuse_move(source, place, *args, **kwargs):
+            if self.inbox in Path(place).parents:
+                raise OSError(5, "refused")
+            return real_replace(source, place, *args, **kwargs)
+
+        def refuse_read(path):
+            if path == self.record:
+                raise OSError(5, "refused")
+            return real_read(path)
+
+        rows = {"the copy is refused": (mock.patch.object(os, "replace", refuse_move), 4),
+                "the record cannot be read": (mock.patch.object(Path, "read_bytes", refuse_read), 5)}
+        for name, (refusal, count) in rows.items():
+            with self.subTest(name):
+                self.write_older(self.shed, count=count)
+                with refusal:
+                    self.sweep()
+                self.assertEqual(self.count(), count - 1)
+                self.sweep()
+                self.assertEqual(self.count(), count)
+
+    def test_a_copy_that_is_gone_is_made_again(self):
+        """Adversarial where: the inbox was emptied, no record has changed, and
+        the bugs never come back."""
+        shutil.move(self.inbox, self.tmp / "set-aside")
+        self.sweep()
+        self.assertEqual(self.count(), 3)
+
+    def test_a_compass_that_makes_copies_in_another_way_makes_them_again(self):
+        """Adversarial where: an update changes what a copy holds, no record has
+        changed, and the old copies stay."""
+        path = self.copy_file()
+        found = path.stat()
+        whole = path.read_bytes()
+        path.write_bytes(whole.replace(b'"count": 3', b'"count": 9'))
+        os.utime(path, ns=(found.st_atime_ns, found.st_mtime_ns))
+        self.sweep()
+        self.assertEqual(self.count(), 9)
+        with mock.patch.object(buginbox, "COPY_FORM", buginbox.COPY_FORM + 1):
+            self.sweep()
+        self.assertEqual(self.count(), 3)
+
+    def test_notes_of_another_form_leave_nothing_out(self):
+        """Adversarial where: what the last sweep noted is cut in half or of an
+        older form, and the sweep fails or takes every record for known."""
+        notes, = (self.home / "bug-sweeps").iterdir()
+        whole = json.loads(notes.read_bytes())
+        rows = {
+            "cut in half": notes.read_bytes()[:20],
+            "a list": b"[]",
+            "another form": json.dumps({**whole, "form": whole["form"] + 1}).encode(),
+            "records in a list": json.dumps({**whole, "records": []}).encode(),
+            "copies in a list": json.dumps({**whole, "copies": []}).encode(),
+            "a folder in a list": json.dumps({**whole, "records": {stem: [] for stem in whole["records"]}}).encode(),
+        }
+        for number, (name, content) in enumerate(rows.items()):
+            with self.subTest(name):
+                notes.write_bytes(content)
+                self.write_older(self.shed, f"{number}a1b2c3e", count=1)
+                self.sweep()
+                self.assertEqual(self.count(), 3 + number + 1)
+
+    @unittest.skipIf(GIT is None, "git makes the worktree")
+    def test_a_main_vault_that_was_away_takes_the_worktrees_copy_back(self):
+        """Adversarial where: the main checkout's vault is away for one sweep,
+        so the worktree gets a copy of its own; the vault comes back with
+        unchanged records, and the worktree's reports stay counted twice."""
+        tree = LedgerTests.add_worktree(self, self.shed.parent)
+        self.write_older(tree, count=4)
+        self.sweep()
+        self.assertEqual(self.count(), 7)
+        shutil.move(self.shed, self.tmp / "away")
+        self.sweep()
+        shutil.move(self.tmp / "away", self.shed)
+        self.sweep()
+        self.assertEqual({copy["project"]: copy["count"] for copy in self.copies().values()}, {"shed": 7})
+
+    git = LedgerTests.git
+
+
 class ListedWordsTests(test_bug_inbox.InboxFixture):
     def test_a_sentence_is_never_listed_as_a_crash(self):
         """Adversarial where: a person's sentence has the form of a crash and
@@ -294,6 +437,14 @@ class ListedWordsTests(test_bug_inbox.InboxFixture):
                 (line,), _last = self.list_inbox()
                 self.assertNotIn("acme", line.lower())
                 self.assertRegex(line, rf"\b{len(sentences)}\b")
+
+    def test_words_of_an_older_record_are_not_listed(self):
+        """Adversarial where: a record that an older Compass made holds a
+        sentence in the form of a crash, whose detail has other capitals."""
+        self.write_older(self.add_project("shed"), command="manual", signature="Timeout at Acme-Client in checkout",
+                         detail="timeout at acme-client in checkout")
+        (line,), _last = self.list_inbox()
+        self.assertNotIn("acme", line.lower())
 
 
 class SlowSwitchTests(test_bug_inbox.InboxFixture):
@@ -332,6 +483,42 @@ class SlowSwitchTests(test_bug_inbox.InboxFixture):
         self.assertTrue(in_time, f"the crash was not shown within {MESSAGE_SECONDS} seconds")
 
 
+    def test_a_crash_never_looks_at_a_vault_on_a_share(self):
+        """Adversarial where: a hook prints no message, so the host ends it while
+        it still waits for the share, or the crash is in no store."""
+        away = "//server.invalid/share/.compass"
+        write_text(self.switch_file, json.dumps({"vault": away}))
+        looked, real = [], os.path.isdir
+
+        def look(path):
+            if "server.invalid" in os.fspath(path):
+                looked.append(path)
+                return False
+            return real(path)
+
+        self.go_to(self.vault.parent)
+        event = json.dumps({"agent_id": "a1", "tool_name": "Bash", "tool_input": ["plum"]})
+        with mock.patch.object(os.path, "isdir", look):
+            with mock.patch.object(sys, "stdin", io.StringIO(event)):
+                self.assertEqual(guard.run(["--hook"]), 0)
+            self.assertEqual(self.crash(self.vault.parent), (1, "", f"compass tree: {FAULT}\n"))
+        self.assertEqual(looked, [])
+        self.assertEqual(total(bugs.load_all(self.vault)), 2)
+
+    def test_a_message_that_cannot_be_written_costs_no_record(self):
+        """Adversarial where: standard error is closed, the message raises, and
+        the crash behind it is recorded nowhere."""
+        class Closed(io.StringIO):
+            def write(self, text):
+                raise OSError("closed")
+
+        self.go_to(self.vault.parent)
+        with mock.patch.object(maincli, "dispatch", side_effect=RuntimeError(FAULT)), \
+                contextlib.redirect_stderr(Closed()), contextlib.suppress(OSError):
+            maincli.main(["tree"])
+        self.assertEqual(total(bugs.load_all(self.vault)), 1)
+
+
 # Turns the switch on or off, as argv[2] says, and ends itself at the start or
 # the end of the file operation numbered argv[4]. Prints how many there are.
 ENDED_SWITCH = test_bug_inbox.ENDED_WRITER.split("def report():")[0].replace(
@@ -342,6 +529,29 @@ sys.setprofile(watch)
 turn()
 sys.setprofile(None)
 os.write(1, b"%d" % passed)
+"""
+
+
+# Turns the switch on or off, as argv[2] says, and stops for good before the
+# settings file is moved into place, with its draft written and the lock held.
+STUCK_SWITCH = """
+import os
+import sys
+import time
+sys.path.insert(0, sys.argv[1])
+import bugswitch
+real = os.replace
+
+
+def replace(source, place, *args, **kwargs):
+    if os.path.basename(place) == "settings.json":
+        print(source, flush=True)
+        time.sleep(600)
+    return real(source, place, *args, **kwargs)
+
+
+os.replace = replace
+bugswitch.turn_on(sys.argv[3]) if sys.argv[2] == "on" else bugswitch.turn_off()
 """
 
 
@@ -462,6 +672,7 @@ class SettingsTests(test_bug_inbox.InboxFixture):
         changed = self.settings.read_bytes().replace(b"opus", b"sonnet")
         self.run_beside_the_first_write(bugswitch.turn_off, lambda: self.settings.write_bytes(changed))
         self.assertEqual(json.loads(self.settings.read_bytes())["model"], "sonnet")
+        self.assertFalse(self.is_hidden(), "the skill's setting is left behind")
 
     def test_a_settings_file_broken_since_does_not_keep_the_switch_on(self):
         """Adversarial where: the person's file has a slip in it, so `off` fails
@@ -531,6 +742,109 @@ class SettingsTests(test_bug_inbox.InboxFixture):
                 self.assertEqual(self.is_hidden(), self.switch_file.exists())
                 bugswitch.turn_off()
                 self.assertEqual(self.settings.read_bytes(), content)
+
+    def start_stuck(self, word):
+        """`(process, draft)` of a switch command that waits with the lock."""
+        process = subprocess.Popen([sys.executable, "-c", STUCK_SWITCH, str(CLI), word, str(self.vault)],
+                                   stdout=subprocess.PIPE, text=True, encoding="utf-8")
+        self.addCleanup(process.stdout.close)
+        self.addCleanup(runtmp.end_trees, process)
+        return process, Path(process.stdout.readline().strip())
+
+    def test_a_command_ended_with_the_lock_and_a_draft_stops_no_later_one(self):
+        """Adversarial where: the lock of a dead command is never free again, or
+        its draft, a copy of the person's settings, stays for good."""
+        content = b'{"model": "opus"}'
+        for word in ("on", "off"):
+            with self.subTest(word):
+                self.settings.write_bytes(content)
+                if word == "off":
+                    bugswitch.turn_on(self.vault)
+                process, draft = self.start_stuck(word)
+                self.assertTrue(draft.is_file())
+                process.kill()
+                process.wait(LIMIT_SECONDS)
+                self.assertIsNone(bugswitch.turn_off())
+                self.assertEqual([path.name for path in self.settings.parent.iterdir()], ["settings.json"])
+                self.assertEqual(self.settings.read_bytes(), content)
+
+    def test_a_lock_that_cannot_be_taken_changes_neither_file(self):
+        """Adversarial where: the command goes on with no lock, changes one of
+        the two files, or ends with a traceback and no reason."""
+        lock = self.home / "bug-locks" / "switch.lock"
+
+        @contextlib.contextmanager
+        def block(how):
+            if (self.home / "bug-locks").exists():
+                shutil.move(self.home / "bug-locks", self.tmp / f"locks before {how} {os.urandom(4).hex()}")
+            if how == "a file in the place of the folder":
+                write_text(lock.parent, "")
+                yield
+                shutil.move(lock.parent, self.tmp / f"file {os.urandom(4).hex()}")
+            elif how == "a folder in the place of the file":
+                lock.mkdir(parents=True)
+                yield
+            else:
+                with reviewserve.hold_file_lock(lock, 1), mock.patch.object(bugswitch, "LOCK_SECONDS", 0.2):
+                    yield
+
+        self.settings.write_bytes(b'{"model": "opus"}')
+        for word in ("on", "off"):
+            for how in ("a file in the place of the folder", "a folder in the place of the file", "another command"):
+                with self.subTest(word, how=how):
+                    before = self.settings.read_bytes(), self.switch_file.exists()
+                    with block(how):
+                        code, _out, err, _stdin = self.run_compass("capture-bug", "--developer", word, typed="yes\n")
+                    self.assertEqual(code, 1)
+                    self.assertRegex(err, r"\Acompass capture-bug: the developer switch stays as it is, [^\n]+\n\Z")
+                    self.assertEqual((self.settings.read_bytes(), self.switch_file.exists()), before)
+            bugswitch.turn_on(self.vault)
+
+    def test_only_the_draft_of_an_ended_switch_command_is_removed(self):
+        """Adversarial where: a switch command removes the draft that a living
+        process is about to move, or a file of the person or of another program
+        beside the settings."""
+        self.settings.write_bytes(b'{"model": "opus"}')
+        living = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+        self.addCleanup(living.stdin.close)
+        self.addCleanup(runtmp.end_trees, living)
+        ended = subprocess.Popen([sys.executable, "-c", ""])
+        ended.wait(LIMIT_SECONDS)
+        rows = {
+            "a living process": f"settings.{living.pid}.tmp",
+            "another program's draft": f"settings.json.tmp.{ended.pid}.1798129889",
+            "a backup": "settings.old.tmp",
+            "no number": "settings.tmp",
+            "another file's draft": f"settings.local.{ended.pid}.tmp",
+            "a number that is no process of a switch command": "settings.2025.tmp",
+        }
+        for name in rows.values():
+            write_text(self.settings.parent / name, "the person's own words")
+        bugswitch.turn_on(self.vault)
+        for name, file in rows.items():
+            with self.subTest(name):
+                self.assertTrue((self.settings.parent / file).exists())
+
+    def test_off_that_never_gets_a_quiet_moment_says_what_is_left(self):
+        """Adversarial where: another program writes the settings at every try,
+        and `off` loops for good, writes over it, or tells of no setting that is
+        left."""
+        self.settings.write_bytes(b'{"model": "opus"}')
+        bugswitch.turn_on(self.vault)
+        real, tries = bugs.put_file, itertools.count(1)
+
+        def put(*args, **kwargs):
+            settings = json.loads(self.settings.read_bytes())
+            self.settings.write_text(json.dumps({**settings, "model": f"model {next(tries)}"}), encoding="utf-8")
+            return real(*args, **kwargs)
+
+        with mock.patch.object(bugs, "put_file", put):
+            code, _out, err, _stdin = self.run_compass("capture-bug", "--developer", "off", typed="yes\n")
+        self.assertEqual(code, 1)
+        self.assertIn("remove it by hand", err)
+        self.assertFalse(self.switch_file.exists())
+        self.assertEqual(json.loads(self.settings.read_bytes()),
+                         {"model": f"model {next(tries) - 1}", "skillOverrides": self.HIDDEN})
 
     def run_beside_the_first_write(self, first, second):
         """Run `first`, and `second` on a thread from the moment `first` writes.
