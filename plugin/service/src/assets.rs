@@ -75,7 +75,6 @@ impl Assets {
     }
 
     /// The file `name` of the folder placed last, or of the one shown before it.
-    #[allow(dead_code)]
     pub fn open_file(&self, name: &str) -> io::Result<File> {
         self.open()?.open_file(name).or_else(|error| {
             let before = self.shown.lock().unwrap_or_else(PoisonError::into_inner)[1].clone();
@@ -91,7 +90,6 @@ impl Folder {
     }
 
     /// The bytes of the file `name`.
-    #[cfg_attr(not(feature = "fault-injection"), allow(dead_code))]
     pub fn read(&self, name: &str) -> io::Result<Vec<u8>> {
         fault::tick();
         if is_file_name(name) { fs::read(self.0.join(name)) } else { Err(not_found()) }
