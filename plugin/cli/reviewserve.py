@@ -356,7 +356,7 @@ CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 INFO_NAME = "serve.json"
 # `{vault, port, pid, secret}` of the last Python service of a project, beside the review folder.
 # The machine's service writes over `serve.json` and never over this file.
-PYTHON_INFO_NAME = "serve-python.json"
+PYTHON_INFO_NAME = reviewfiles.SECRET_NAME
 # Beside the review folder, so a line written to it wakes no watch of the reviews.
 LOG_NAME = "review-service.log"
 # The size a log may reach before it is moved to `<LOG_NAME>.1`, over the one moved before it.
@@ -1193,7 +1193,7 @@ class Handler:
         """Answer a bar or a page, which the service's own pages alone may
         frame. `policy` holds further Content-Security-Policy directives."""
         directives = "; ".join((*policy, "frame-ancestors 'self'"))
-        self.answer(200, html.encode("utf-8"), "text/html; charset=utf-8",
+        self.answer(200, html.encode("utf-8", "replace"), "text/html; charset=utf-8",
                     [("Content-Security-Policy", directives), ("X-Frame-Options", "SAMEORIGIN")])
 
     def answer_page(self, html):
