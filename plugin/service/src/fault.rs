@@ -9,6 +9,8 @@
 //! no `guard` covers ends the process with exit code 1.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::panic::{self, AssertUnwindSafe, Location, PanicHookInfo};
@@ -18,6 +20,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use crate::pypath::normcase;
+
+/// A line of a project's log: when it was said, and what.
+type Line = ([u32; 6], String);
 
 /// The longest one read of a project's files may take.
 const READ_LIMIT: Duration = Duration::from_secs(1);
@@ -34,6 +41,10 @@ static HOME: OnceLock<PathBuf> = OnceLock::new();
 /// One lock for the log of each project, so that two writers do not both move
 /// it aside.
 static WRITING: Mutex<Vec<(PathBuf, Arc<Mutex<()>>)>> = Mutex::new(Vec::new());
+/// The lines each writer apart has still to write, by the project it writes for.
+static APART: Mutex<Vec<(OsString, VecDeque<Line>)>> = Mutex::new(Vec::new());
+/// The most lines kept for a writer that waits on its folder.
+const APART_LINES: usize = 8;
 /// The faults lately written to the month's log.
 static SEEN: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
 
@@ -163,14 +174,14 @@ fn lock_of(vault: &Path) -> Arc<Mutex<()>> {
 /// Writes `message` to the log of the project at `vault`, which moves to
 /// `<name>.1` first when the line would take it past `LOG_BYTES`, as
 /// `rotate_log` of `reviewserve.py` does. A log that cannot be written is left.
-fn write_project(vault: &Path, message: &str) {
+fn write_project(vault: &Path, at: [u32; 6], message: &str) {
     let lock = lock_of(vault);
     let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
     let folder = vault.join("tmp");
     // A vault that is gone is not made again.
     let _ = fs::create_dir(&folder);
     let path = folder.join("review-service.log");
-    let line = format_line(local_time(), message);
+    let line = format_line(at, message);
     if let Ok(held) = fs::metadata(&path)
         && held.len() > 0
         && held.len() + line.len() as u64 > LOG_BYTES
@@ -181,9 +192,44 @@ fn write_project(vault: &Path, message: &str) {
 }
 
 /// `write_project` on a thread of its own, for a caller that opens no file of a
-/// project.
+/// project. One such thread at a time writes for a vault folder, as its path is
+/// spelled: while it waits on the folder, up to `APART_LINES` lines wait for it
+/// and later ones are dropped.
 pub fn write_project_apart(vault: PathBuf, message: String) {
-    let _ = thread::Builder::new().name("log".into()).spawn(move || write_project(&vault, &message));
+    let name = normcase(vault.components().collect::<PathBuf>().as_os_str());
+    let line = (local_time(), message);
+    let mut apart = APART.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, waiting)) = apart.iter_mut().find(|(held, _)| *held == name) {
+        if waiting.len() < APART_LINES {
+            waiting.push_back(line);
+        }
+        return;
+    }
+    apart.push((name.clone(), VecDeque::from([line])));
+    drop(apart);
+    let of = name.clone();
+    if thread::Builder::new().name("log".into()).spawn(move || write_waiting(&vault, &of)).is_err() {
+        APART.lock().unwrap_or_else(PoisonError::into_inner).retain(|(held, _)| *held != name);
+    }
+}
+
+/// Writes the lines that wait for the log of the project at `vault`, known as
+/// `name`, until none is left.
+fn write_waiting(vault: &Path, name: &OsString) {
+    loop {
+        let (at, message) = {
+            let mut apart = APART.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(place) = apart.iter().position(|(held, _)| held == name) else {
+                return;
+            };
+            let Some(line) = apart[place].1.pop_front() else {
+                apart.swap_remove(place);
+                return;
+            };
+            line
+        };
+        write_project(vault, at, &message);
+    }
 }
 
 /// One fault of the month's log: a message and the source line that reported it.
@@ -265,7 +311,7 @@ fn on_panic(info: &PanicHookInfo<'_>) {
     let line = format!("{message} [{place}]");
     let context = CONTEXT.try_with(|current| current.borrow().clone()).unwrap_or(Context::Outside);
     match context {
-        Context::Project(vault) => write_project(&vault, &line),
+        Context::Project(vault) => write_project(&vault, local_time(), &line),
         Context::Loop(vault) => write_project_apart(vault, line),
         Context::Service | Context::Outside => {
             // A panic while the counts are held would wait for itself.

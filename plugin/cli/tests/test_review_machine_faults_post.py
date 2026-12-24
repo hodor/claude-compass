@@ -678,8 +678,6 @@ def test_a_spelling_waiting_behind_a_given_up_attach_is_refused_and_may_attach_l
 UNDELAYED = 0.4
 
 
-@pytest.mark.xfail(reason="each look for gone projects waits up to 500 ms for a disk that does not answer, "
-                          "and the attach of a new project looks twice", strict=False)
 @WINDOWS_ONLY
 def test_a_hung_recorded_project_adds_no_wait_to_another_projects_attach(world, tmp_path):
     """Adversarial where: an attach waits for the folder of a project it has
@@ -710,8 +708,6 @@ def test_a_hung_recorded_project_adds_no_wait_to_another_projects_attach(world, 
         link.rmdir()
 
 
-@pytest.mark.xfail(reason="each given-up attach starts a thread that writes to the log of the folder, "
-                          "and nothing bounds how many wait there", strict=True)
 @WINDOWS_ONLY
 def test_repeated_attaches_of_a_hung_folder_keep_a_bounded_number_of_threads(world, block):
     """Adversarial where: the report of a folder that does not answer starts a
@@ -733,8 +729,6 @@ def test_repeated_attaches_of_a_hung_folder_keep_a_bounded_number_of_threads(wor
     assert counts[-1] <= threads + 3, f"{threads} threads before, {counts} after 6, 12 and 18 attaches"
 
 
-@pytest.mark.xfail(reason="each look for gone projects that times out leaves its thread in the folder "
-                          "that does not answer", strict=False)
 @WINDOWS_ONLY
 def test_attaches_beside_a_hung_recorded_project_leave_a_bounded_number_of_threads(world, tmp_path):
     """Adversarial where: the thread that looks at a recorded project outlives
@@ -762,5 +756,116 @@ def test_attaches_beside_a_hung_recorded_project_leave_a_bounded_number_of_threa
 
         print(f"threads before {threads}, after 20 attaches {during}, 25 s later {later}")
         assert during <= threads + 3, f"{threads} threads before, {during} after 20 attaches, {later} 25 s later"
+    finally:
+        link.rmdir()
+
+
+def test_a_deleted_project_behind_a_link_gives_up_its_port(world, tmp_path):
+    """Adversarial where: a recorded project that no attach waits for is never
+    looked at, so the record only grows and the port of a project that is gone
+    stays reserved."""
+    first = world.start(world.project())
+    real = tmp_path / "real"
+    (real / "project").mkdir(parents=True)
+    link = tmp_path / "linked"
+    try:
+        link.symlink_to(real, target_is_directory=True)
+    except OSError as error:
+        pytest.skip(f"this account cannot make a directory symlink: {error}")
+    recorded = str(link / "project" / ".compass")
+    ports = world.read_ports()
+    ports[recorded] = first.port + 1
+    (world.home / PORT_RECORD).write_text(json.dumps(ports), encoding="utf-8")
+
+    world.attach(world.project())
+
+    assert wait_until(lambda: recorded not in world.read_ports(), 10), "the gone project stays recorded"
+    assert world.attach(world.project()).port == first.port + 1
+
+
+def link_to(link, target):
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError as error:
+        pytest.skip(f"this account cannot make a directory symlink: {error}")
+    return link
+
+
+def add_to_record(world, **entries):
+    """Writes the port record again with `entries`, vault folder to port, after
+    those it holds."""
+    held = {**world.read_ports(), **entries}
+    (world.home / PORT_RECORD).write_text(json.dumps(held), encoding="utf-8")
+
+
+def test_a_gone_project_is_dropped_though_another_entry_is_written_during_the_look(world, tmp_path):
+    """Adversarial where: any write of the record between the look and the write
+    cancels every removal, so a record that others write keeps its gone
+    projects."""
+    world.start(world.project())
+    (tmp_path / "plain" / "project").mkdir(parents=True)
+    gone = str(tmp_path.resolve() / "plain" / "project" / ".compass")
+    other = str(tmp_path.resolve() / "away" / "project" / ".compass")
+    add_to_record(world, **{gone: world.first_port + 30})
+    newcomer = world.project()
+    results = {}
+
+    with reviewserve.hold_file_lock(world.home / PORT_LOCK, 5):
+        thread = threading.Thread(target=patient_attach, args=(world, newcomer.vault, results, "new"), daemon=True)
+        thread.start()
+        time.sleep(1.0)
+        add_to_record(world, **{other: world.first_port + 31})
+
+    thread.join(20)
+    held = world.read_ports()
+    assert (results["new"][0], gone in held, other in held) == (200, False, True), held
+
+
+@WINDOWS_ONLY
+def test_a_linked_project_that_does_not_answer_keeps_no_other_gone_one_recorded(world, tmp_path):
+    """Adversarial where: the projects behind a link are looked at one after
+    another, so one that does not answer keeps every later one recorded."""
+    world.start(world.project())
+    (tmp_path / "real" / "project").mkdir(parents=True)
+    mute = link_to(tmp_path / "mute", rf"\\192.0.2.{random.randint(1, 254)}\share")
+    real = link_to(tmp_path / "linked", tmp_path / "real")
+    try:
+        hung, gone = (str(link / "project" / ".compass") for link in (mute, real))
+        add_to_record(world, **{hung: world.first_port + 30})
+        add_to_record(world, **{gone: world.first_port + 31})
+
+        world.attach(world.project())
+
+        assert wait_until(lambda: gone not in world.read_ports(), 10), "the gone project stays recorded"
+        assert hung in world.read_ports()
+    finally:
+        mute.rmdir()
+        real.rmdir()
+
+
+def test_a_project_that_comes_back_during_the_look_behind_a_link_keeps_its_entry(world, tmp_path):
+    """Adversarial where: the look finds a project gone, the project comes back
+    and records the port it had, and the look then drops the live entry."""
+    first = world.start(world.project())
+    (tmp_path / "real" / "project").mkdir(parents=True)
+    link = link_to(tmp_path / "linked", tmp_path / "real")
+    try:
+        recorded = str(link / "project" / ".compass")
+        add_to_record(world, **{recorded: world.first_port + 30})
+        results = {}
+
+        # A second attach of a served project writes the record as it was.
+        with reviewserve.hold_file_lock(world.home / PORT_LOCK, 5):
+            thread = threading.Thread(target=patient_attach, args=(world, first.vault, results, "again"),
+                                      daemon=True)
+            thread.start()
+            time.sleep(1.0)
+            (tmp_path / "real" / "project" / ".compass").mkdir()
+            add_to_record(world)
+
+        thread.join(20)
+        time.sleep(2.0)
+        assert results["again"][0] == 200
+        assert recorded in world.read_ports(), "the entry of a project that came back was dropped"
     finally:
         link.rmdir()
