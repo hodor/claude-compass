@@ -555,6 +555,7 @@ impl Project {
             opened: None,
             turns: Turns::default(),
             is_whole: true,
+            is_read: true,
         }
     }
 
@@ -805,6 +806,8 @@ pub struct Reader<'a> {
     pub turns: Turns,
     /// Whether every file asked for could be read.
     pub is_whole: bool,
+    /// Whether every one of them that is no request could be.
+    pub is_read: bool,
 }
 
 /// The newest stamps of the requests that list one document.
@@ -855,7 +858,7 @@ impl<'a> Reader<'a> {
             return Some(Arc::clone(value));
         }
         let Ok(value) = read_object(&self.review.join(to_os(name))) else {
-            self.is_whole = false;
+            (self.is_whole, self.is_read) = (false, false);
             return held.map(|(_, value)| Arc::clone(value));
         };
         let value = Arc::new(value?);
@@ -1298,7 +1301,8 @@ impl<'a> Reader<'a> {
         fault::tick();
         let Ok(bytes) = fs::read(&path) else {
             // A folder of that name is no page, now or later.
-            self.is_whole &= path.is_dir();
+            self.is_read &= path.is_dir();
+            self.is_whole &= self.is_read;
             return held.map(|(_, ids)| Arc::clone(ids));
         };
         let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n").replace('\r', "\n");

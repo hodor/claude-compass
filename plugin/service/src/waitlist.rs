@@ -105,7 +105,8 @@ impl WaitingList {
         let is_settled = folder.is_none_or(Meta::is_settled);
         let before = self.version;
         let is_whole = self.judge_again(project, &listing);
-        self.folder = (is_whole && is_settled).then_some(folder);
+        // A folder that could not be listed looks like an empty one.
+        self.folder = (is_whole && is_settled && !self.held.is_empty()).then_some(folder);
         (listing, self.version != before)
     }
 
@@ -152,7 +153,10 @@ impl WaitingList {
                 self.held.push(last);
                 continue;
             }
+            let was_whole = mem::replace(&mut reader.is_whole, true);
             let request = request.and_then(|name| reader.request(name));
+            let print = if reader.is_whole { print } else { 0 };
+            reader.is_whole &= was_whole;
             let (last, waiting) = last.map_or((None, None), |last| (last.request, last.waiting));
             if last.as_ref().map(Arc::as_ptr) != request.as_ref().map(Arc::as_ptr) {
                 differing.extend(last.into_iter().chain(request.clone()));
@@ -181,22 +185,18 @@ impl WaitingList {
                 held.waiting = None;
                 continue;
             };
-            let was_whole = mem::replace(&mut reader.is_whole, true);
+            reader.is_read = true;
             let judged = reader.judge(name);
-            // With a file that could not be read, the review stays as it was.
-            if reader.is_whole {
+            // With an answer or a page that could not be read, it stays as it was.
+            if !reader.is_read {
+                held.print = 0;
+            } else {
                 held.waiting = judged.waiting.filter(|review| *review.id == *stem_of(name)).map(Arc::new);
             }
-            reader.is_whole &= was_whole;
             (held.pages, held.ends) = (judged.pages, judged.ends);
         }
         let is_whole = reader.is_whole;
-        for held in self.held.iter_mut().filter(|held| held.is_due) {
-            held.is_due = false;
-            if !is_whole {
-                held.print = 0;
-            }
-        }
+        self.held.iter_mut().for_each(|held| held.is_due = false);
         reader.forget_removed();
         self.take_list(clock);
         is_whole
@@ -556,6 +556,15 @@ mod tests {
         assert!(!list.take_changes(&mut project, [notes.as_str()].into_iter()) && list.count(None) == 0);
         drop(held);
         write(&vault, &format!("tmp/review/{notes}"), "{}");
+        assert!(list.catch_up(&mut project, true) && list.count(None) == 1);
+
+        // A later request of another document is held while the question is answered.
+        let later = "tmp/review/20261110T090100-abc002.request.json";
+        write(&vault, later, r#"{"id": "20261110T090100-abc002", "surface": "web", "file": "specs/b.md"}"#);
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(vault.join(later)).unwrap();
+        write(&vault, &format!("tmp/review/{notes}"), r#"{"answers": {"q1": {"choice": "yes"}}}"#);
+        assert!(list.catch_up(&mut project, true) && list.count(None) == 0);
+        drop(held);
         assert!(list.catch_up(&mut project, true) && list.count(None) == 1);
         fs::remove_dir_all(vault.parent().unwrap()).unwrap();
     }
