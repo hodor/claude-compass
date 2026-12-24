@@ -752,6 +752,29 @@ def test_a_review_folder_that_cannot_be_listed_once_closes_no_page(open_side, tm
         assert list_types(stream.read_to("replies")) == ["replies"]
 
 
+@WINDOWS_ONLY
+def test_the_turn_record_that_cannot_be_read_for_a_moment_changes_no_status(open_side, tmp_path):
+    """Adversarial where: a turn record that another program holds counts as no
+    record, so the page and the bar are told of an agent that nothing is known of."""
+    side = open_side(build_project(tmp_path / "project"))
+    review = Review(side)
+    review.answer("changes")
+    review.take_answers()
+    review.progress("working", "Half way")
+    end_turn(review)
+    turn = reviewlib.turn_path(review.path.parent, SESSION)
+    seen, mark, _ = read_drawn(side)
+    with open_pages(review.open(), Bar(side, 1, seen, mark)) as (stream, bar):
+        stream.read_to("status")
+        assert not bar.is_answered(0.1)
+        with held_against_reading(turn, turn.read_bytes()):
+            review.path.with_name("other.json").write_bytes(b"{}")
+            told = stream.listen(1)
+        assert told == [], "the page was told of a change that no file had"
+        news = bar.read(QUIET)
+        assert news is None, f"the bar was told of a change that no file had: {news}"
+
+
 def test_notes_written_again_with_the_same_words_are_told_once(open_side, tmp_path):
     """Adversarial where: a note that is not whole counts as news at each look, so
     a page is given the same notes whenever their file is written."""
