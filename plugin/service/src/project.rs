@@ -9,10 +9,13 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs;
-use std::io;
-use std::net::TcpListener;
+use std::io::{self, Read, Write};
+use std::mem::ManuallyDrop;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, FromRawFd};
 #[cfg(windows)]
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, AsRawSocket, FromRawSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
@@ -34,6 +37,11 @@ const PORT_TRIES: u16 = 200;
 /// How long an attach waits for its project's own port, which the closing
 /// connections of a service before it can hold for a moment.
 const HELD_PORT: Duration = Duration::from_secs(2);
+/// The same for a project handed on, whose attach no client waits for. A client
+/// that attaches the project meanwhile waits behind it and then for its own
+/// attach, so the waits of both together stay below the `ATTACH_SECONDS` of
+/// `reviewmachine.py`.
+const HANDED_ON_PORT: Duration = Duration::from_secs(10);
 /// The longest an attach may take to learn that its folder answers.
 const CHECK_LIMIT: Duration = Duration::from_secs(2);
 /// The stack of a thread that reads a project's files.
@@ -43,6 +51,151 @@ const MAX_ATTACHES: usize = 64;
 /// The most given-up attaches whose threads still run that take no place of
 /// `MAX_ATTACHES`.
 const MAX_GIVEN_UP: usize = 64;
+/// The longest a program on a port is given to prove a project's secret when the
+/// process recorded for the port has ended, or when a timer asks.
+const PROOF_WAIT: Duration = Duration::from_secs(2);
+/// The same in one attach for the programs whose recorded processes run: a
+/// service can be slow to answer.
+const LIVE_PROOF_WAIT: Duration = Duration::from_secs(6);
+/// The longest one step of that proof blocks, below the limit of a read.
+const PROOF_STEP: Duration = Duration::from_millis(500);
+/// The most bytes read of the answer that carries the proof.
+const PROOF_ANSWER: usize = 4096;
+
+/// The connection of the client that waits for an attach, which the attach's
+/// thread looks at just before it writes. The loop closes this before it closes
+/// the connection, so the handle is open whenever it is looked at.
+pub struct Caller(Mutex<Option<ManuallyDrop<TcpStream>>>);
+
+impl Caller {
+    pub fn of(stream: &mio::net::TcpStream) -> Arc<Self> {
+        // SAFETY: the handle stays owned by `stream`, and this view of it is
+        // never dropped.
+        #[cfg(windows)]
+        let view = unsafe { TcpStream::from_raw_socket(stream.as_raw_socket()) };
+        // SAFETY: as above.
+        #[cfg(unix)]
+        let view = unsafe { TcpStream::from_raw_fd(stream.as_raw_fd()) };
+        Arc::new(Self(Mutex::new(Some(ManuallyDrop::new(view)))))
+    }
+
+    pub fn close(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Whether the client has closed the connection or stopped sending.
+    fn is_gone(&self) -> bool {
+        match self.0.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            None => true,
+            Some(stream) => match stream.peek(&mut [0]) {
+                Ok(read) => read == 0,
+                Err(error) => !matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted),
+            },
+        }
+    }
+}
+
+/// Whether a process with the id `pid` runs; one that may not be asked about
+/// counts as running.
+#[cfg(windows)]
+fn is_running(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    // SAFETY: the handle is used only while it is open, and `code` is a local.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut code = 0;
+        let running = GetExitCodeProcess(process, &mut code) == 0 || code == STILL_ACTIVE as u32;
+        CloseHandle(process);
+        running
+    }
+}
+
+#[cfg(not(windows))]
+fn is_running(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: signal 0 sends nothing.
+    pid > 0 && (unsafe { libc::kill(pid, 0) } == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+}
+
+/// Whether the program on `port` of 127.0.0.1 proves that it holds `secret`, as
+/// the answer to `/ping` of a service does, within `wait`. With `is_live` the
+/// process recorded for the port runs: the proof without a nonce, which never
+/// changes, is taken, and a connection that is not made is tried again while a
+/// program holds the port.
+fn proves_secret(port: u16, secret: &str, is_live: bool, wait: Duration) -> bool {
+    let Ok(nonce) = proof::new_secret().map(|word| word.replace(['-', '_'], "0")) else {
+        return false;
+    };
+    let deadline = Instant::now() + wait;
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let mut stream = loop {
+        fault::tick();
+        match TcpStream::connect_timeout(&address, PROOF_STEP) {
+            Ok(stream) => break stream,
+            Err(_) if is_live && Instant::now() < deadline && open_listener(port).is_err() => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => return false,
+        }
+    };
+    let request = format!("GET /ping?nonce={nonce} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    if stream.set_read_timeout(Some(PROOF_STEP)).is_err() || stream.write_all(request.as_bytes()).is_err() {
+        return false;
+    }
+    let mut wanted = vec![proof::ping_proof(secret, &nonce)];
+    wanted.extend(is_live.then(|| proof::fixed_ping_proof(secret)));
+    let (mut answer, mut chunk) = (Vec::new(), [0u8; 1024]);
+    while answer.len() < PROOF_ANSWER && Instant::now() < deadline {
+        fault::tick();
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => answer.extend_from_slice(&chunk[..read]),
+            Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+            Err(_) => break,
+        }
+        let text = String::from_utf8_lossy(&answer);
+        if wanted.iter().any(|proof| text.contains(proof)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the `serve.json` of the project at `vault` names a port that this
+/// service serves nothing on, where a program proves the file's secret: another
+/// live service of the project. Those whose recorded processes run are given
+/// `live_wait` together to prove it. The file is read again after each program
+/// that did not, since another service can write it meanwhile. The error is of
+/// a file that could not be read.
+fn is_taken_by_another(vault: &Path, table: &Table, live_wait: Duration) -> io::Result<bool> {
+    let deadline = Instant::now() + live_wait;
+    let mut asked = None;
+    loop {
+        let info = records::read_info(vault)?;
+        let (Some(port), Some(secret)) = (info.port, info.secret) else {
+            return Ok(false);
+        };
+        let named = Some((port, secret.clone(), info.pid));
+        let ours = table.lock().held().any(|held| held.port == port);
+        let left = deadline.saturating_duration_since(Instant::now());
+        if ours || named == asked || left.is_zero() {
+            return Ok(false);
+        }
+        // The file of a project this process released names this process.
+        let is_live = info.pid.is_some_and(|pid| pid != std::process::id() && is_running(pid));
+        if proves_secret(port, &secret, is_live, if is_live { left } else { left.min(PROOF_WAIT) }) {
+            return Ok(true);
+        }
+        asked = named;
+    }
+}
 
 /// What the attached project keeps: its port and its secret.
 pub struct Held {
@@ -119,8 +272,20 @@ pub enum Outcome {
     Attached(Attached),
     /// The project, by its key in the table, was attached before.
     Known(OsString),
+    /// The project, attached before, has another live service now, which keeps
+    /// it.
+    Taken(OsString),
     /// The status to refuse with.
     Refused(u16),
+}
+
+/// What adding a project came to.
+enum Added {
+    Listening(u16, String, TcpListener),
+    /// The attach was given up, or its client has gone.
+    Dropped,
+    /// Another live service has the project.
+    Taken,
 }
 
 pub struct Attacher {
@@ -132,13 +297,18 @@ pub struct Attacher {
 }
 
 impl Attacher {
-    /// Adds the project whose `.compass` folder is `vault`, a held string.
-    pub fn attach(&self, vault: &str, progress: &Arc<Progress>) -> Outcome {
+    /// Adds the project whose `.compass` folder is `vault`, a held string, for
+    /// the client `caller`, None when no client waits.
+    pub fn attach(&self, vault: &str, progress: &Arc<Progress>, caller: Option<&Caller>) -> Outcome {
         let written = PathBuf::from(to_os(vault));
         fault::inject::at_attach_check(&written);
         let Some(folder) = written.is_absolute().then(|| resolve(&written)).flatten() else {
             progress.checked.store(true, Ordering::Release);
-            return Outcome::Refused(404);
+            // A project handed on, which no client waits for, is gone only where
+            // that is known: a share can be away for a moment.
+            fault::tick();
+            let away = caller.is_none() && !records::is_known_gone(vault);
+            return Outcome::Refused(if away { 503 } else { 404 });
         };
         let key = Resolver::default().key(&folder);
         // Attaches of one project, however its vault is spelled, take turns.
@@ -170,10 +340,10 @@ impl Attacher {
         fault::inject::at_attach(&written);
         let known = self.table.lock().served.get(&key).map(|held| (held.port, held.secret.clone()));
         if let Some((port, secret)) = known {
-            return self.confirm(&folder, key.clone(), port, &secret, progress);
+            return self.confirm(&folder, key.clone(), port, &secret, progress, caller);
         }
-        match self.add(&folder, &key, progress) {
-            Ok(Some((port, secret, listener))) => {
+        match self.add(&folder, &key, progress, caller) {
+            Ok(Added::Listening(port, secret, listener)) => {
                 let mut entries = self.table.lock();
                 if progress.abandoned.load(Ordering::Acquire) {
                     return Outcome::Refused(503);
@@ -182,7 +352,10 @@ impl Attacher {
                 entries.served.insert(key.clone(), Held { port, secret: secret.clone() });
                 Outcome::Attached(Attached { key: key.clone(), vault: folder, port, secret, listener })
             }
-            Ok(None) => Outcome::Refused(503),
+            Ok(Added::Dropped) => Outcome::Refused(503),
+            Ok(Added::Taken) => Outcome::Refused(409),
+            // A read or a write of a given-up attach that was cancelled is no fault.
+            Err(_) if progress.abandoned.load(Ordering::Acquire) => Outcome::Refused(503),
             Err(error) => refuse("attach", &folder, &error),
         }
     }
@@ -191,10 +364,31 @@ impl Attacher {
     /// `serve.json` and its entry of the port record. The entry is written under
     /// the record's lock, so the answer waits for the writers that hold it, for
     /// as long as the lock is waited for.
-    fn confirm(&self, folder: &Path, key: OsString, port: u16, secret: &str, progress: &Progress) -> Outcome {
-        let info = records::read_info(folder);
+    fn confirm(
+        &self,
+        folder: &Path,
+        key: OsString,
+        port: u16,
+        secret: &str,
+        progress: &Progress,
+        caller: Option<&Caller>,
+    ) -> Outcome {
+        let read = records::read_info(folder);
         progress.checked.store(true, Ordering::Release);
         if progress.abandoned.load(Ordering::Acquire) {
+            return Outcome::Refused(503);
+        }
+        let looked = read.and_then(|info| {
+            let taken = info.port != Some(port) && is_taken_by_another(folder, &self.table, LIVE_PROOF_WAIT)?;
+            Ok((info, taken))
+        });
+        let info = match looked {
+            Ok((info, false)) => info,
+            Ok((_, true)) => return Outcome::Taken(key),
+            Err(_) if progress.abandoned.load(Ordering::Acquire) => return Outcome::Refused(503),
+            Err(error) => return refuse("attach", folder, &error),
+        };
+        if caller.is_some_and(Caller::is_gone) {
             return Outcome::Refused(503);
         }
         // A `serve.json` that is gone or names anything else is written again.
@@ -216,18 +410,22 @@ impl Attacher {
 
     /// Binds the port of the project at `folder` and writes its `serve.json`
     /// and its entry of the port record. An attach that is given up before one
-    /// of these writes does not make it, and is None.
+    /// of these writes does not make it. Just before `serve.json` is written, an
+    /// attach whose client has gone, or whose project another live service has
+    /// taken, is dropped and its port is let go.
     fn add(
         &self,
         folder: &Path,
         key: &OsString,
         progress: &Arc<Progress>,
-    ) -> io::Result<Option<(u16, String, TcpListener)>> {
-        let info = records::read_info(folder);
+        caller: Option<&Caller>,
+    ) -> io::Result<Added> {
+        let read = records::read_info(folder);
         progress.checked.store(true, Ordering::Release);
         if progress.abandoned.load(Ordering::Acquire) {
-            return Ok(None);
+            return Ok(Added::Dropped);
         }
+        let info = read?;
         let name = from_os(folder.as_os_str());
         let kept = records::kept_ports(&self.home);
         let own = info.port.or_else(|| kept.iter().find(|(vault, _)| *vault == name).map(|&(_, port)| port));
@@ -245,30 +443,34 @@ impl Attacher {
             entries.adding.insert(key.clone(), Adding { held, progress: Arc::clone(progress) });
             secret
         };
-        let (port, listener, secret) = self.take_port(own, &others, claim)?;
-        if progress.abandoned.load(Ordering::Acquire) {
-            return Ok(None);
+        let wait = if caller.is_none() { HANDED_ON_PORT } else { HELD_PORT };
+        let (port, listener, secret) = self.take_port(own, wait, &others, progress, claim)?;
+        if is_taken_by_another(folder, &self.table, LIVE_PROOF_WAIT)? {
+            return Ok(Added::Taken);
         }
-        if let Err(error) = records::write_info(folder, port, &secret) {
-            // The write of an attach that was given up is cancelled.
-            return if progress.abandoned.load(Ordering::Acquire) { Ok(None) } else { Err(error) };
+        if progress.abandoned.load(Ordering::Acquire) || caller.is_some_and(Caller::is_gone) {
+            return Ok(Added::Dropped);
         }
+        records::write_info(folder, port, &secret)?;
         // A record that cannot be written costs only the reservation.
         if !progress.abandoned.load(Ordering::Acquire)
             && let Err(error) = records::reserve_port(&self.home, &name, port)
         {
             fault::report(&format!("port record: {error}"));
         }
-        Ok(Some((port, secret, listener)))
+        Ok(Added::Listening(port, secret, listener))
     }
 
-    /// Binds `own`, else the first free port from the first one, those kept for
-    /// `others` tried last. `claim` enters the port in the table in the same
-    /// hold of its lock as the port is bound.
+    /// Binds `own`, which is waited for up to `wait`, else the first free port
+    /// from the first one, those kept for `others` tried last. `claim` enters
+    /// the port in the table in the same hold of its lock as the port is bound.
+    /// An error once the attach of `progress` is given up.
     fn take_port(
         &self,
         own: Option<u16>,
+        wait: Duration,
         others: &HashSet<u16>,
+        progress: &Progress,
         claim: impl Fn(&mut Entries, u16) -> String,
     ) -> io::Result<(u16, TcpListener, String)> {
         let take = |port: u16| {
@@ -282,10 +484,11 @@ impl Attacher {
         };
         let served = |port: u16| self.table.lock().held().any(|held| held.port == port);
         if let Some(port) = own.filter(|&port| !served(port)) {
-            let deadline = Instant::now() + HELD_PORT;
+            let deadline = Instant::now() + wait;
             loop {
                 match take(port) {
                     Ok(taken) => return Ok(taken),
+                    Err(error) if progress.abandoned.load(Ordering::Acquire) => return Err(error),
                     // Another attach may have taken it meanwhile.
                     Err(_) if Instant::now() < deadline && !served(port) => {
                         fault::tick();
@@ -308,10 +511,12 @@ impl Attacher {
     }
 }
 
+/// The refusal of an attach that met `error`. One whose `serve.json` could not
+/// be read, or was written by another process meanwhile, is to be sent again.
 #[track_caller]
 fn refuse(what: &str, folder: &Path, error: &io::Error) -> Outcome {
     fault::report(&format!("{what} of {}: {error}", folder.display()));
-    Outcome::Refused(500)
+    Outcome::Refused(if error.kind() == io::ErrorKind::ResourceBusy { 503 } else { 500 })
 }
 
 /// The folder at `path` as `str(Path(path).resolve())` of Python names it, None
@@ -371,13 +576,17 @@ fn cancel_wait(_: &JoinHandle<()>) {}
 /// Sends what came of an attach, with its progress, which names it.
 pub type OutcomeSender = Sender<(Arc<Progress>, Outcome)>;
 
+/// An attach that waits for its turn: the connection, the vault, and the client
+/// when there is one.
+type Waiting = (Token, String, Option<Arc<Caller>>);
+
 /// The attaches the loop has to answer: those whose threads run and those that
 /// wait for their turn.
 pub struct Attaches {
     attacher: Arc<Attacher>,
     outcomes: OutcomeSender,
     waker: Arc<Waker>,
-    queue: VecDeque<(Token, String)>,
+    queue: VecDeque<Waiting>,
     running: Vec<Attempt>,
 }
 
@@ -389,13 +598,13 @@ impl Attaches {
     }
 
     /// Queues the attach of `vault` for the connection of `token`.
-    pub fn push(&mut self, token: Token, vault: String) {
-        self.queue.push_back((token, vault));
+    pub fn push(&mut self, token: Token, vault: String, caller: Option<Arc<Caller>>) {
+        self.queue.push_back((token, vault, caller));
     }
 
     /// Queues an attach ahead of those that wait.
-    pub fn push_first(&mut self, token: Token, vault: String) {
-        self.queue.push_front((token, vault));
+    pub fn push_first(&mut self, token: Token, vault: String, caller: Option<Arc<Caller>>) {
+        self.queue.push_front((token, vault, caller));
     }
 
     /// Drops the attach of `token` that waits for its turn, whose client has
@@ -406,8 +615,20 @@ impl Attaches {
             attempt.progress.left.store(true, Ordering::Release);
         }
         let queued = self.queue.len();
-        self.queue.retain(|(waiting, _)| *waiting != token);
+        self.queue.retain(|(waiting, ..)| *waiting != token);
         self.queue.len() < queued
+    }
+
+    /// Drops the attach of `token`, whose project is no longer wanted: one that
+    /// waits is not started, and one that runs keeps no project.
+    pub fn cancel(&mut self, token: Token) {
+        self.forget(token);
+        for attempt in &mut self.running {
+            // One that has added its project answers by itself.
+            if attempt.token == Some(token) && self.attacher.table.abandon(&attempt.progress) {
+                attempt.token = None;
+            }
+        }
     }
 
     /// Whether a connection waits for an attach.
@@ -420,7 +641,7 @@ impl Attaches {
     pub fn start(&mut self) -> Vec<(Token, u16)> {
         let mut refused = Vec::new();
         let mut at = 0;
-        while let Some((token, vault)) = self.queue.get(at) {
+        while let Some((token, vault, _)) = self.queue.get(at) {
             let (token, name) = (*token, name_vault(vault));
             let mut same = self.running.iter().filter(|attempt| attempt.name == name).peekable();
             if same.peek().is_some() {
@@ -438,10 +659,10 @@ impl Attaches {
             if waited + given_up.saturating_sub(MAX_GIVEN_UP) >= MAX_ATTACHES {
                 break;
             }
-            let Some((_, vault)) = self.queue.remove(at) else {
+            let Some((_, vault, caller)) = self.queue.remove(at) else {
                 break;
             };
-            if let Err(error) = self.spawn(token, vault, name) {
+            if let Err(error) = self.spawn(token, vault, name, caller) {
                 fault::report(&format!("attach: {error}"));
                 refused.push((token, 500));
             }
@@ -450,14 +671,15 @@ impl Attaches {
     }
 
     /// Attaches `vault` on a thread of its own.
-    fn spawn(&mut self, token: Token, vault: String, name: OsString) -> io::Result<()> {
+    fn spawn(&mut self, token: Token, vault: String, name: OsString, caller: Option<Arc<Caller>>) -> io::Result<()> {
         let progress = Arc::new(Progress::default());
         let (attacher, outcomes, waker) = (Arc::clone(&self.attacher), self.outcomes.clone(), Arc::clone(&self.waker));
         let (written, held) = (vault.clone(), Arc::clone(&progress));
         let thread = thread::Builder::new().name("attach".into()).stack_size(STACK).spawn(move || {
             fault::follow(Arc::clone(&held));
             let folder = PathBuf::from(to_os(&written));
-            let outcome = fault::guard(Context::Project(folder), || attacher.attach(&written, &held));
+            let outcome =
+                fault::guard(Context::Project(folder), || attacher.attach(&written, &held, caller.as_deref()));
             let _ = outcomes.send((held, outcome.unwrap_or(Outcome::Refused(500))));
             let _ = waker.wake();
         })?;
@@ -506,8 +728,9 @@ impl Attaches {
 
 /// What the worker of a project is asked to do.
 pub enum Job {
-    /// Reads which reviews are open.
-    Reading,
+    /// Reads which reviews are open. With `timer`, a timer of the project is
+    /// due, and `serve.json` is looked at first for another live service.
+    Reading { timer: bool },
     /// Takes the page request of `token` for the review `id`: its event stream
     /// with the place of its document, else its live request.
     Page { token: Token, id: String, position: Option<String> },
@@ -516,6 +739,8 @@ pub enum Job {
 /// What a job found.
 pub enum Done {
     Reading(Open),
+    /// Another live service has the project.
+    Taken,
     /// The review folder to watch and the folder of the page's document, or
     /// the status to refuse with.
     Page {
@@ -561,9 +786,16 @@ pub struct Worker {
 impl Worker {
     /// Adds `job`; one reading in the queue serves every wish for one.
     pub fn push(&mut self, job: Job) {
-        if !matches!(job, Job::Reading) || !self.queue.iter().any(|held| matches!(held, Job::Reading)) {
-            self.queue.push_back(job);
+        if let Job::Reading { timer } = job
+            && let Some(held) = self.queue.iter_mut().find_map(|held| match held {
+                Job::Reading { timer } => Some(timer),
+                Job::Page { .. } => None,
+            })
+        {
+            *held |= timer;
+            return;
         }
+        self.queue.push_back(job);
     }
 
     /// Starts the next job when none runs. The error is the connection that
@@ -577,7 +809,7 @@ impl Worker {
             return Ok(());
         };
         let (token, is_page) = match &job {
-            Job::Reading => (None, false),
+            Job::Reading { .. } => (None, false),
             Job::Page { token, .. } => (Some(*token), true),
         };
         let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
@@ -628,7 +860,7 @@ impl Worker {
                 tokens.push(*token);
                 false
             }
-            Job::Reading => true,
+            Job::Reading { .. } => true,
         });
         tokens
     }
@@ -638,7 +870,12 @@ impl Worker {
 /// it is held watched.
 fn do_job(job: Job, vault: &Path, review: Option<PathBuf>, table: &Table) -> Done {
     match job {
-        Job::Reading => {
+        // A service that is slow to answer, or a file that cannot be read, is
+        // looked at again at the next timer.
+        Job::Reading { timer: true } if matches!(is_taken_by_another(vault, table, PROOF_WAIT), Ok(true)) => {
+            Done::Taken
+        }
+        Job::Reading { .. } => {
             let (reviews, last_aged) = Project::open(vault).list_open();
             Done::Reading(Open::of(&reviews, last_aged))
         }

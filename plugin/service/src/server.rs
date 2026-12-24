@@ -14,6 +14,15 @@
 //! time passes with no page and no open review. Once a proved attach has
 //! arrived, the process ends as soon as it serves no project and no attach
 //! waits.
+//!
+//! A project whose `serve.json` names another live service is left to it: an
+//! attach of it is answered 409, and its release or age timer releases it.
+//! `/handover` on the main port ends the process for a successor: it takes no
+//! further attach, waits for the answers it is making, names its projects in the
+//! machine record, and releases them all. The service that starts next attaches
+//! each project the record names. The record names the projects a service serves
+//! and those it has yet to attach; the latter keep the process, for at most the
+//! release time while no project is attached.
 
 use std::collections::HashMap;
 use std::env;
@@ -31,11 +40,12 @@ use mio::{Events, Interest, Poll, Token, Waker};
 
 use crate::fault::{self, Context, Progress};
 use crate::http::{Parsed, Request, parse_request, write_response, write_stream_opening};
+use crate::pending::Pending;
 use crate::project::{
-    Attached, Attacher, Attaches, Done, Job, Outcome, Reply, STACK, Start, Table, Worker, open_listener,
+    Attached, Attacher, Attaches, Caller, Done, Job, Outcome, Reply, STACK, Start, Table, Worker, open_listener,
 };
 use crate::proof::{self, Challenges};
-use crate::pyvalue::{self, Value, to_os};
+use crate::pyvalue::{self, Value, from_os, to_os};
 use crate::records;
 use crate::timers::{Clock, Times};
 use crate::waiting::Project;
@@ -50,6 +60,12 @@ const TURN: u32 = 32;
 const ACCEPT_RETRY: Duration = Duration::from_secs(1);
 /// How long an ending process waits for its answers to be read.
 const END_WAIT: Duration = Duration::from_secs(1);
+/// The longest a handover waits for the answers being made, below the time a
+/// client gives the process to end.
+const HANDOVER_WAIT: Duration = Duration::from_secs(4);
+/// The longest a change to the projects waits for the attaches under way, so
+/// that a burst of them is one write of the machine record.
+const RECORD_WAIT: Duration = Duration::from_millis(100);
 /// The longest a connection may take to send a whole request.
 const REQUEST_WAIT: Duration = Duration::from_secs(30);
 /// The largest body of a `/stop` and of an `/attach`.
@@ -106,6 +122,8 @@ struct Connection {
     waiting: bool,
     /// The client stopped sending while its answer was made.
     ended: bool,
+    /// The client as the thread of its attach sees it.
+    caller: Option<Arc<Caller>>,
     /// The page the connection is held open for. It takes no further request,
     /// and lasts until the client leaves or the project is released.
     page: Option<Page>,
@@ -262,6 +280,19 @@ struct Server {
     retry: Vec<Token>,
     retry_at: Option<Instant>,
     main_port: u16,
+    /// The Compass home.
+    home: PathBuf,
+    stamp: crate::Stamp,
+    /// Set once a handover is asked for: the time by which the projects are
+    /// handed on whatever is still being answered.
+    handover: Option<Instant>,
+    /// The inherited projects that are not attached yet.
+    pending: Pending,
+    /// When the inherited projects are given up, set while no project is
+    /// attached.
+    drop_pending_at: Option<Instant>,
+    /// When the machine record is to be written again.
+    record_at: Option<Instant>,
     /// The machine secret, which opens `/attach`.
     secret: String,
     challenges: Challenges,
@@ -274,6 +305,9 @@ struct Server {
     /// Whether a proved attach arrived, from which on a process with no project
     /// ends.
     used: bool,
+    /// When a process that inherited projects counts as used with no attach: the
+    /// release time, which leaves its client's attach time to arrive.
+    used_at: Option<Instant>,
     times: Times,
     folders: Folders,
     /// Set once the process is ending: the time by which the loop ends.
@@ -329,6 +363,7 @@ impl Server {
                         refused: false,
                         waiting: false,
                         ended: false,
+                        caller: None,
                         page: None,
                         due: Some(Instant::now() + REQUEST_WAIT),
                         interest: Interest::READABLE,
@@ -353,6 +388,9 @@ impl Server {
 
     fn close(&mut self, token: Token) {
         if let Some(mut connection) = self.connections.remove(&token) {
+            if let Some(caller) = &connection.caller {
+                caller.close();
+            }
             let _ = self.poll.registry().deregister(&mut connection.stream);
             self.attaches.forget(token);
             if let Some(page) = connection.page {
@@ -433,9 +471,9 @@ impl Server {
                 }
                 match connection.stream.read(&mut chunk) {
                     Ok(0) => {
-                        // An attach that runs is answered: the client may only
-                        // have shut its sending side. One that waits for its
-                        // turn is not started.
+                        // An attach that waits for its turn is not started.
+                        // One that runs is answered: its thread keeps no
+                        // project when this comes before its write.
                         connection.ended = true;
                         if !self.attaches.forget(token) {
                             return self.watch_socket(token, Interest::READABLE, false);
@@ -507,6 +545,12 @@ impl Server {
 
     /// Writes `answer` to the connection of `token`, which the loop then sends.
     fn reply(&mut self, token: Token, answer: &Answer) {
+        if let Some(dropped) = self.pending.settle(token, answer.status, Instant::now()) {
+            if dropped {
+                self.mark_record();
+            }
+            return;
+        }
         let Some(connection) = self.connections.get_mut(&token) else {
             return;
         };
@@ -536,6 +580,8 @@ impl Server {
         }
         if answer.release {
             self.release(port);
+            // At once: the project the human stopped is not to be inherited.
+            self.keep_record();
         }
     }
 
@@ -557,10 +603,11 @@ impl Server {
         Some(match (request.method.as_str(), request.path.as_str()) {
             ("GET", "/ping") => self.ping(port, &secret, &request.query),
             ("POST", "/attach") if main => return self.attach(token, request),
+            ("POST", "/handover") if main => self.ask_handover(request),
             ("POST", "/stop") if !main => self.stop(port, &secret, request),
             ("GET", path) if !main && path.starts_with("/r/") => return self.take_page(token, port, &secret, request),
             (_, "/ping") => Answer::refusal(405),
-            (_, "/attach") if main => Answer::refusal(405),
+            (_, "/attach" | "/handover") if main => Answer::refusal(405),
             (_, "/stop") if !main => Answer::refusal(405),
             _ => Answer::refusal(404),
         })
@@ -651,6 +698,7 @@ impl Server {
         };
         let released = match done {
             Some(Done::Reading(open)) => project.clock.read(Instant::now(), self.times, Some(open)),
+            Some(Done::Taken) => true,
             Some(Done::Page { found, is_stream }) => {
                 if let Some(token) = token {
                     match found {
@@ -730,7 +778,7 @@ impl Server {
             && project.clock.has_no_page()
         {
             project.clock.start_release(Instant::now(), self.times);
-            project.worker.push(Job::Reading);
+            project.worker.push(Job::Reading { timer: false });
             self.pump(port);
         }
     }
@@ -748,7 +796,7 @@ impl Server {
         }
         if project.clock.needs_reading(now) {
             project.clock.await_reading();
-            project.worker.push(Job::Reading);
+            project.worker.push(Job::Reading { timer: true });
             self.pump(port);
         }
     }
@@ -795,15 +843,19 @@ impl Server {
         if request.body.len() > ATTACH_BODY || !self.is_proved(self.main_port, &secret, "attach", request) {
             return Some(Answer::refusal(403));
         }
+        if self.handover.is_some() {
+            return Some(Answer::unreachable());
+        }
         self.used = true;
         let body = std::str::from_utf8(&request.body).ok().and_then(pyvalue::loads);
         let Some(vault) = body.as_ref().and_then(|body| body.get("vault")).and_then(Value::as_str) else {
             return Some(Answer::refusal(400));
         };
-        if let Some(connection) = self.connections.get_mut(&token) {
-            connection.waiting = true;
-        }
-        self.attaches.push(token, vault.to_string());
+        let connection = self.connections.get_mut(&token)?;
+        connection.waiting = true;
+        let caller = Caller::of(&connection.stream);
+        connection.caller = Some(Arc::clone(&caller));
+        self.attaches.push(token, vault.to_string(), Some(caller));
         self.start_attaches();
         None
     }
@@ -813,6 +865,110 @@ impl Server {
         for (token, status) in self.attaches.start() {
             let answer = if status == 503 { Answer::unreachable() } else { Answer::refusal(status) };
             self.reply(token, &answer);
+        }
+    }
+
+    fn ask_handover(&mut self, request: &Request) -> Answer {
+        let secret = self.secret.clone();
+        if request.body.len() > STOP_BODY || !self.is_proved(self.main_port, &secret, "handover", request) {
+            return Answer::refusal(403);
+        }
+        if self.handover.is_none() {
+            self.handover = Some(Instant::now() + HANDOVER_WAIT);
+            // The successor attaches the inherited projects, which no client
+            // waits for.
+            for token in self.pending.halt() {
+                self.attaches.cancel(token);
+            }
+            // A client that waits behind one of them is told to ask again.
+            self.start_attaches();
+            // Written at once, so that a process ended before its wait is over
+            // has named its projects.
+            self.keep_record();
+        }
+        Answer::json("{}".to_string())
+    }
+
+    /// Writes the machine record of this process, with the projects a successor
+    /// is to attach: those it serves and those it has yet to attach.
+    fn write_record(&self) -> io::Result<()> {
+        let ending = self.handover.is_some();
+        let mut listed: Vec<(String, u16)> = self.pending.listed().collect();
+        for (&port, project) in &self.projects {
+            listed.push((from_os(project.vault.as_os_str()), port));
+        }
+        records::write_machine_record(&self.home, self.main_port, &self.secret, &self.stamp, &listed, ending)
+    }
+
+    /// Brings the machine record up to date, unless it names a successor or the
+    /// projects are handed on already.
+    fn keep_record(&mut self) {
+        self.record_at = None;
+        if self.end_by.is_some() || records::names_another_process(&self.home) {
+            return;
+        }
+        if let Err(error) = self.write_record() {
+            fault::report(&format!("machine record: {error}"));
+        }
+    }
+
+    fn mark_record(&mut self) {
+        self.record_at.get_or_insert_with(|| Instant::now() + RECORD_WAIT);
+    }
+
+    /// Gives up the inherited project of `vault`, if one is held, with its
+    /// attach.
+    fn drop_pending(&mut self, vault: &str) {
+        if let Some(attach) = self.pending.remove(vault) {
+            if let Some(token) = attach {
+                self.attaches.cancel(token);
+            }
+            self.mark_record();
+        }
+    }
+
+    /// Attaches the inherited projects that have no attach at work.
+    fn start_pending(&mut self) {
+        let next = &mut self.next_token;
+        let named = self.pending.start(|| {
+            let token = Token(*next);
+            *next += 1;
+            token
+        });
+        for (token, vault) in named {
+            self.attaches.push(token, vault, None);
+        }
+        self.start_attaches();
+    }
+
+    /// Whether an answer is being made or sent.
+    fn is_answering(&self) -> bool {
+        self.attaches.is_waiting()
+            || self.connections.values().any(|held| held.waiting || (held.page.is_none() && held.has_unsent()))
+    }
+
+    /// Names the projects in the machine record and releases them all. A
+    /// connection of a project is closed with no answer, which its client takes
+    /// as a reason to connect again, to the successor.
+    fn hand_over(&mut self) {
+        self.keep_record();
+        let ports: Vec<u16> = self.projects.keys().copied().collect();
+        for port in ports {
+            let queued: Vec<Token> =
+                self.listeners.iter().filter(|(_, held)| held.port == port).map(|(&token, _)| token).collect();
+            for token in queued {
+                self.accept(token);
+            }
+            let unanswered: Vec<Token> = self
+                .connections
+                .iter()
+                .filter(|(_, held)| held.port == port && !held.has_unsent())
+                .map(|(&token, _)| token)
+                .collect();
+            for token in unanswered {
+                self.close(token);
+            }
+            self.release(port);
         }
     }
 
@@ -834,6 +990,7 @@ impl Server {
             return;
         };
         self.table.lock().served.remove(&project.key);
+        self.mark_record();
         if let Some(review) = &project.review {
             self.folders.release(review);
         }
@@ -874,6 +1031,9 @@ impl Server {
         }
         let project = Served { key, secret, vault, review: None, clock: Clock::default(), worker: Worker::default() };
         self.projects.insert(port, project);
+        self.used = true;
+        self.drop_pending(&from_os(self.projects[&port].vault.as_os_str()));
+        self.mark_record();
         fault::inject::at_serve(&self.projects[&port].vault);
         self.start_release(port);
         Answer::attached()
@@ -903,6 +1063,8 @@ impl Server {
                 continue;
             };
             let answer = match outcome {
+                // An ending process serves nothing more.
+                Outcome::Attached(_) if self.end_by.is_some() => Answer::unreachable(),
                 Outcome::Attached(attached) => self.add_project(attached),
                 Outcome::Known(key) => {
                     let port = self.table.lock().served.get(&key).map(|held| held.port);
@@ -920,15 +1082,27 @@ impl Server {
                             Answer::refusal(503)
                         }
                         None => {
-                            self.attaches.push_first(token, vault);
+                            let caller = self.connections.get(&token).and_then(|held| held.caller.clone());
+                            self.attaches.push_first(token, vault, caller);
                             self.start_attaches();
                             continue;
                         }
                     }
                 }
+                Outcome::Taken(key) => {
+                    let port = self.table.lock().served.get(&key).map(|held| held.port);
+                    if let Some(port) = port {
+                        self.release(port);
+                    }
+                    Answer::refusal(409)
+                }
                 Outcome::Refused(503) => Answer::unreachable(),
                 Outcome::Refused(status) => Answer::refusal(status),
             };
+            // Another service has the project, so it is not attached again.
+            if answer.status == 409 {
+                self.drop_pending(&vault);
+            }
             self.reply(token, &answer);
             self.start_attaches();
         }
@@ -984,13 +1158,36 @@ impl Server {
             }
             self.start_attaches();
         }
-        if self.end_by.is_none() && self.used && self.projects.is_empty() && !self.attaches.is_waiting() {
-            self.end_by = Some(now + END_WAIT);
-            // The connections the main port still holds are taken, so that their
-            // requests are answered.
-            self.accept(MAIN);
-            self.unlisten(self.main_port);
-            self.retire(|_| true, "the service is ending");
+        if self.handover.is_some() || !self.projects.is_empty() || self.pending.is_empty() {
+            self.drop_pending_at = None;
+        } else if *self.drop_pending_at.get_or_insert(now + self.times.release) <= now {
+            self.drop_pending_at = None;
+            for token in self.pending.clear() {
+                self.attaches.cancel(token);
+            }
+            self.mark_record();
+        }
+        if self.handover.is_none() && self.pending.retry_at().is_some_and(|at| at <= now) {
+            self.start_pending();
+        }
+        if self.used_at.is_some_and(|at| at <= now) {
+            self.used_at = None;
+            self.used = true;
+        }
+        // With no attach under way the record is written now, before the answer
+        // that made the change is sent.
+        if self.record_at.is_some_and(|at| at <= now || !self.attaches.is_waiting()) {
+            self.keep_record();
+        }
+        if self.end_by.is_none() {
+            if self.handover.is_some_and(|by| by <= now || !self.is_answering()) {
+                // Ends whatever is still being attached, whose client sends it
+                // again to the successor.
+                self.hand_over();
+                self.end(now);
+            } else if self.used && self.projects.is_empty() && !self.attaches.is_waiting() && self.pending.is_empty() {
+                self.end(now);
+            }
         }
         let late: Vec<Token> = self
             .connections
@@ -1013,9 +1210,25 @@ impl Server {
             .chain(fault::flush_repeats(now, false))
             .chain(self.folders.next_retry())
             .chain(self.retry_at)
+            .chain(self.handover.filter(|_| self.end_by.is_none()))
+            .chain(self.pending.retry_at().filter(|_| self.handover.is_none()))
+            .chain(self.drop_pending_at)
+            .chain(self.used_at)
+            .chain(self.record_at.filter(|_| self.end_by.is_none()))
             .chain(self.end_by)
             .min();
         due.map(|at| at.saturating_duration_since(now))
+    }
+
+    /// Takes no further connection, and ends the process once the answers are
+    /// read.
+    fn end(&mut self, now: Instant) {
+        self.end_by = Some(now + END_WAIT);
+        // The connections the main port still holds are taken, so that their
+        // requests are answered.
+        self.accept(MAIN);
+        self.unlisten(self.main_port);
+        self.retire(|_| true, "the service is ending");
     }
 
     fn has_ended(&self) -> bool {
@@ -1054,6 +1267,14 @@ fn serve_until_end(home: &Path, options: Options) -> io::Result<()> {
         retry: Vec::new(),
         retry_at: None,
         main_port: options.port,
+        home: home.to_path_buf(),
+        stamp: options.stamp,
+        handover: None,
+        // Read before this process writes its own record over it.
+        pending: Pending::new(records::read_handover(home)),
+        drop_pending_at: None,
+        record_at: None,
+        used_at: None,
         secret: proof::new_secret()?,
         challenges: Challenges::new()?,
         table,
@@ -1068,7 +1289,9 @@ fn serve_until_end(home: &Path, options: Options) -> io::Result<()> {
         end_by: None,
     };
     server.listen(MAIN, options.port, socket)?;
-    records::write_machine_record(home, options.port, &server.secret, &options.stamp)?;
+    server.used_at = (!server.pending.is_empty()).then(|| Instant::now() + server.times.release);
+    server.write_record()?;
+    server.start_pending();
 
     let mut events = Events::with_capacity(128);
     loop {

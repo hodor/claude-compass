@@ -12,7 +12,7 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, channel};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -58,8 +58,9 @@ fn retry_while_open<T>(mut action: impl FnMut() -> io::Result<T>) -> io::Result<
 
 /// Writes `text` beside `path` and renames it over `path`, so a reader meets
 /// the old file or the new one. A `private` file is for this user alone where
-/// the system has file modes.
-fn replace_whole(path: &Path, text: &str, private: bool) -> io::Result<()> {
+/// the system has file modes. `may_replace` is asked before each try, and a file
+/// it refuses to replace is an error of the kind `ResourceBusy`.
+fn replace_whole(path: &Path, text: &str, private: bool, may_replace: impl Fn() -> bool) -> io::Result<()> {
     let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
     let tail = proof::hex(&proof::random::<4>()?);
     let draft = path.with_file_name(format!("{name}.{}.{tail}.tmp", std::process::id()));
@@ -72,10 +73,12 @@ fn replace_whole(path: &Path, text: &str, private: bool) -> io::Result<()> {
     #[cfg(not(unix))]
     let _ = private;
     fault::tick();
-    let done = options
-        .open(&draft)
-        .and_then(|mut file| file.write_all(text.as_bytes()))
-        .and_then(|()| retry_while_open(|| fs::rename(&draft, path)));
+    let done = options.open(&draft).and_then(|mut file| file.write_all(text.as_bytes())).and_then(|()| {
+        retry_while_open(|| match may_replace() {
+            true => fs::rename(&draft, path),
+            false => Err(io::Error::new(io::ErrorKind::ResourceBusy, "the file changed meanwhile")),
+        })
+    });
     if done.is_err() {
         let _ = fs::remove_file(&draft);
     }
@@ -83,15 +86,70 @@ fn replace_whole(path: &Path, text: &str, private: bool) -> io::Result<()> {
 }
 
 /// Writes the machine record of this process, which listens on `port`.
-pub fn write_machine_record(home: &Path, port: u16, secret: &str, stamp: &Stamp) -> io::Result<()> {
-    let started = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |since| since.as_secs_f64());
+/// `handover` names, each as its vault and its port, the projects a successor is
+/// to attach: those this service has yet to attach and, once it is `ending`,
+/// those it serves.
+pub fn write_machine_record(
+    home: &Path,
+    port: u16,
+    secret: &str,
+    stamp: &Stamp,
+    handover: &[(String, u16)],
+    ending: bool,
+) -> io::Result<()> {
+    /// The start of this process, in seconds since the epoch, taken at the first
+    /// write, which comes before anything is served.
+    static STARTED: LazyLock<f64> =
+        LazyLock::new(|| SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |since| since.as_secs_f64()));
+    let started = *STARTED;
     let mut text = format!("{{\n  \"pid\": {},\n  \"port\": {port},\n  \"secret\": ", std::process::id());
     pyvalue::write_string(&mut text, secret);
     let _ = write!(text, ",\n  \"protocol\": {},\n  \"stamp\": {{\"commit\": ", crate::PROTOCOL);
     pyvalue::write_string(&mut text, stamp.commit);
     let edited = stamp.edited.map_or_else(|| "\"\"".to_string(), |at| at.to_string());
-    let _ = write!(text, ", \"time\": {}, \"edited\": {edited}}},\n  \"started\": {started}\n}}", stamp.time);
-    replace_whole(&home.join(MACHINE_RECORD), &text, true)
+    let _ = write!(text, ", \"time\": {}, \"edited\": {edited}}},\n  \"started\": {started}", stamp.time);
+    if ending {
+        text.push_str(",\n  \"ending\": true");
+    }
+    if !handover.is_empty() {
+        text.push_str(",\n  \"handover\": [");
+        for (at, (vault, port)) in handover.iter().enumerate() {
+            text.push_str(if at > 0 { ", [" } else { "[" });
+            pyvalue::write_string(&mut text, vault);
+            let _ = write!(text, ", {port}]");
+        }
+        text.push(']');
+    }
+    text.push_str("\n}");
+    replace_whole(&home.join(MACHINE_RECORD), &text, true, || true)
+}
+
+fn read_machine(home: &Path) -> Option<Value> {
+    read_text(&home.join(MACHINE_RECORD)).ok().flatten().and_then(|text| pyvalue::loads(&text))
+}
+
+/// Whether the machine record names a process other than this one.
+pub fn names_another_process(home: &Path) -> bool {
+    let own = std::process::id().to_string();
+    let record = read_machine(home);
+    matches!(record.as_ref().and_then(|record| record.get("pid")), Some(Value::Int(pid)) if **pid != *own)
+}
+
+/// The projects the machine record hands on, each as its vault and its port.
+pub fn read_handover(home: &Path) -> Vec<(String, u16)> {
+    let record = read_machine(home);
+    let Some(Value::List(projects)) = record.as_ref().and_then(|record| record.get("handover")) else {
+        return Vec::new();
+    };
+    projects
+        .iter()
+        .filter_map(|project| -> Option<(String, u16)> {
+            let Value::List(fields) = project else {
+                return None;
+            };
+            Some((fields.first()?.as_str()?.to_string(), fields.get(1).and_then(as_port)?))
+        })
+        .collect()
 }
 
 /// The text of `path` without its byte order mark, None when there is no file.
@@ -109,6 +167,7 @@ fn read_text(path: &Path) -> io::Result<Option<String>> {
 pub struct Info {
     pub port: Option<u16>,
     pub secret: Option<String>,
+    pub pid: Option<u32>,
     /// Whether the command line takes the file: a port, a pid and a secret.
     pub whole: bool,
 }
@@ -132,9 +191,18 @@ fn as_port(value: &Value) -> Option<u16> {
     }
 }
 
-pub fn read_info(vault: &Path) -> Info {
-    let Some(body) = read_text(&info_path(vault)).ok().flatten().and_then(|text| pyvalue::loads(&text)) else {
-        return Info::default();
+/// Reads the `serve.json` of the project at `vault`, empty when there is none
+/// or it holds no JSON object. The error, of the kind `ResourceBusy`, says that
+/// the file is there and could not be read, so what it names is not known.
+pub fn read_info(vault: &Path) -> io::Result<Info> {
+    let text = match read_text(&info_path(vault)) {
+        Err(error) if !matches!(error.kind(), io::ErrorKind::InvalidData | io::ErrorKind::NotADirectory) => {
+            return Err(io::Error::new(io::ErrorKind::ResourceBusy, format!("serve.json cannot be read: {error}")));
+        }
+        text => text.ok().flatten(),
+    };
+    let Some(body) = text.and_then(|text| pyvalue::loads(&text)) else {
+        return Ok(Info::default());
     };
     let port = body.get("port").and_then(as_port);
     // A string holding `NUL` or a surrogate is held with `NUL`, and is no secret.
@@ -144,13 +212,19 @@ pub fn read_info(vault: &Path) -> Info {
         .filter(|secret| !secret.contains('\0') && secret.chars().count() >= SECRET_MIN)
         .map(str::to_string);
     let whole = port.is_some() && secret.is_some() && body.get("pid").is_some_and(Value::is_int);
-    Info { port, secret, whole }
+    let pid: Option<u32> = match body.get("pid") {
+        Some(Value::Int(digits)) => digits.parse().ok().filter(|pid| *pid > 0),
+        _ => None,
+    };
+    Ok(Info { port, secret, pid, whole })
 }
 
 /// Writes the `serve.json` of the project at `vault`, which exists, naming this
-/// process.
+/// process. A file that another process writes meanwhile is left.
 pub fn write_info(vault: &Path, port: u16, secret: &str) -> io::Result<()> {
     let path = info_path(vault);
+    fault::tick();
+    let before = fs::read(&path).ok();
     if let Some(folder) = path.parent() {
         fault::tick();
         fs::create_dir_all(folder)?;
@@ -158,7 +232,7 @@ pub fn write_info(vault: &Path, port: u16, secret: &str) -> io::Result<()> {
     let mut text = format!("{{\n  \"port\": {port},\n  \"pid\": {},\n  \"secret\": ", std::process::id());
     pyvalue::write_string(&mut text, secret);
     text.push_str("\n}");
-    replace_whole(&path, &text, false)
+    replace_whole(&path, &text, false, || fs::read(&path).ok() == before)
 }
 
 /// The members of `text`, a whole JSON object, each with its key and the text
@@ -262,7 +336,7 @@ fn passes_a_link(path: &Path) -> bool {
 /// or moved, by the rules of `is_known_gone` in `reviewserve.py`: the vault is
 /// absent while the folder that held the project is there. Only a path named as
 /// one on a fixed disk of this machine is tested; a link on it may lead away.
-fn is_known_gone(vault: &str) -> bool {
+pub fn is_known_gone(vault: &str) -> bool {
     let path = PathBuf::from(to_os(vault));
     fault::inject::at_look(&path);
     is_local(&path)
@@ -477,5 +551,5 @@ fn write_port(target: &Path, mine: Option<(&str, u16)>, gone: &HashSet<String>) 
         text.push_str(value);
     }
     text.push_str("\n}");
-    replace_whole(target, &text, false)
+    replace_whole(target, &text, false, || true)
 }
