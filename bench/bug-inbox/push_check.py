@@ -433,7 +433,9 @@ class Check:
                     path = Path(self.scratch.folder) / "agent-key.pub"
                     path.write_text(key + "\n", encoding="utf-8", newline="\n")
                     alone = ["-F", "none", "-i", path.as_posix(), "-o", "IdentitiesOnly=yes"]
-                    alone += ["-o", f'IdentityAgent="{agent}"'] if agent else []
+                    if agent:
+                        # ssh reads two backslashes of an option as one.
+                        alone += ["-o", 'IdentityAgent="%s"' % agent.replace("\\", "\\\\")]
                     verdicts.append(self._with_ssh(program, alone, login))
         return verdicts
 
