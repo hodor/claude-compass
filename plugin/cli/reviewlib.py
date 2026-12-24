@@ -168,7 +168,9 @@ handed on after it closes, by the next waiter.
   the id of the note that draft replies to, absent for a draft of a new
   note; `drafts` maps each note id to the text typed in that note and not
   yet sent, so a page that loads again gives every note its words back, and
-  `draft` and `draft_note` name the one typed last. `status` is null or `{"state": "working"|"done", "text", "step",
+  `draft` and `draft_note` name the one typed last. `drafts_by` maps the id of a
+  note to the name of the page load that wrote its draft, when that page has one.
+  `status` is null or `{"state": "working"|"done", "text", "step",
   "of", "after_send", "after_answers", "at"}`, `at` the ISO time it was written, `step` and `of` being integers or null,
   `after_send` the number of the newest send taken when the status was
   written and `after_answers` the number of answer and revision files handed on
@@ -3259,11 +3261,12 @@ def save_page_notes(request_path, index, notes, bases, id_map, view=None, loaded
     return body
 
 
-def save_draft(request_path, index, note_id, text, view="", sent=(), loaded=None):
+def save_draft(request_path, index, note_id, text, view="", sent=(), loaded=None, clears=None):
     """Store what is typed and not yet sent on the note the page `view` calls
     `note_id` (`_name_note`), beside the drafts of the other notes. An empty text
-    clears that note's draft; `draft` and `draft_note` are cleared only when they
-    name that note."""
+    clears that note's draft; with `clears`, a list of texts, only one that is
+    among them or that `view` wrote. `draft` and `draft_note` are cleared with the
+    draft of the note they name."""
     _require(isinstance(note_id, str) and isinstance(text, str), "a draft is a note id and a text")
     page_id = note_id
 
@@ -3274,11 +3277,21 @@ def save_draft(request_path, index, note_id, text, view="", sent=(), loaded=None
         last_note, last_text = body.get("draft_note"), body.get("draft")
         if isinstance(last_note, str) and isinstance(last_text, str) and last_text and last_note not in drafts:
             drafts[last_note] = last_text
+        by = body.get("drafts_by") if isinstance(body.get("drafts_by"), dict) else {}
+        by = {k: v for k, v in by.items() if k in drafts and isinstance(v, str)}
+        is_kept = (not text and clears is not None and note_id in drafts
+                   and drafts[note_id] not in clears and by.get(note_id) != view)
         if text:
             drafts[note_id] = text
-        else:
+        elif not is_kept:
             drafts.pop(note_id, None)
-        body["drafts"] = drafts
+        if not is_kept:
+            by.pop(note_id, None)
+        if text and view:
+            by[note_id] = view
+        body.update(drafts=drafts, drafts_by=by)
+        if is_kept:
+            return
         if text:
             body.update(draft=text, draft_note=note_id)
         elif not (body.get("draft_note") and body["draft_note"] != note_id):

@@ -69,7 +69,10 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        person changed on the page. A draft, a send and
                                        a move carry in `of` the notes they name as
                                        the page last posted them, for a note no
-                                       save of the page stored.
+                                       save of the page stored. A draft with no text
+                                       lists in `clears` the texts it was written
+                                       for, and clears no other one but the page's
+                                       own.
     GET  /r/<id>/<i>/<token>/events[?page=<hash>&view=<view>]
                                        a server-sent event stream of the layer's
                                        host messages (`replies`, `status`,
@@ -483,13 +486,24 @@ HOST_SCRIPT = r"""
       if (at > 0) copies[id] = copies[id].slice(at);
     });
   }
+  // The draft of each note the page was loaded with, and the last one typed on it.
+  var taken = Object.assign({}, state.saved && state.saved.drafts);
+  if (state.saved && state.saved.draft_note) taken[state.saved.draft_note] = state.saved.draft;
+  var typed = {};
+  // An emptied draft names the texts it was written for, so it clears no text of another page.
+  function nameDraft(message, named) {
+    if (message.text) typed[message.note] = message.text;
+    else named.clears = [taken[message.note], typed[message.note]].filter(Boolean);
+    return named;
+  }
   function nameNotes(message) {
     if (message.type === "notes") posted = message.notes || [];
     var ids = message.type === "send" ? message.notes || []
       : message.type === "draft" || message.type === "move-accepted" ? [message.note] : null;
     if (message.type === "notes") return { view: view, loaded: loaded, changed: nameChanges(posted, message.rev) };
     if (!ids) return { view: view };
-    return { view: view, loaded: loaded, of: posted.filter(function (note) { return ids.indexOf(note.id) >= 0; }) };
+    var named = { view: view, loaded: loaded, of: posted.filter(function (note) { return ids.indexOf(note.id) >= 0; }) };
+    return message.type === "draft" ? nameDraft(message, named) : named;
   }
   var channel = typeof state.channel === "string" ? state.channel : "";
   var instance = Date.now().toString(36) + Math.random().toString(36).slice(2);
@@ -2043,7 +2057,8 @@ class Handler:
             with page.lock:
                 if rev is not None and rev < page.draft_revs.get(message["note"], 0):
                     raise Refusal(409, "a newer draft is already written")
-                reviewlib.save_draft(request_path, index, message["note"], message["text"], view, sent, loaded)
+                clears = message.get("clears") if view and isinstance(message.get("clears"), list) else None
+                reviewlib.save_draft(request_path, index, message["note"], message["text"], view, sent, loaded, clears)
                 if rev is not None:
                     page.draft_revs[message["note"]] = rev
             return rev
