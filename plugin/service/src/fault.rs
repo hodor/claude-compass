@@ -372,6 +372,13 @@ pub mod inject {
         }
     }
 
+    /// The recorded vault folder `vault` is being looked at.
+    pub fn at_look(vault: &Path) {
+        if is_in(vault, "fault-slow-look") {
+            thread::sleep(Duration::from_secs(30));
+        }
+    }
+
     /// The main port was asked for `path`.
     pub fn at_main_request(path: &str) {
         if path.starts_with("/r/fault-panic-process/") {
@@ -433,6 +440,7 @@ pub mod inject {
     use crate::project::Table;
 
     pub fn at_read(_: &Path) {}
+    pub fn at_look(_: &Path) {}
     pub fn at_page(_: &str, _: &Table) {}
     pub fn at_change(_: &str) {}
     pub fn at_main_request(_: &str) {}
