@@ -752,7 +752,7 @@ def test_a_review_with_no_bar_is_refused_in_words(open_side, tmp_path):  # noqa:
     no document."""
     reviews = build_go(tmp_path / "project")
     rows = {"a review that is there": (OPEN, 200), "one that is not": ("nobody", 404),
-            "a request cut short": (TORN, 404)}
+            "a request cut short": (TORN, 409)}
     for number, (name, fields) in enumerate({
             "a request of another review": {"id": OPEN}, "a request whose id is a number": {"id": 7},
             "a surface nobody knows": {"surface": "nope"}, "no surface": {"surface": None},
