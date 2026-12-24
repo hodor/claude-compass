@@ -1125,7 +1125,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_question_on_a_held_page_reaches_the_bars_once_it_is_free() {
-        let mut desk = Desk::new("page-held");
+        let mut desk = Desk::new("page-asked");
         let (vault, other) = (desk.project.vault.clone(), "20261111T090000-abc002");
         let request = format!(r#"{{"id": "{other}", "surface": "web", "file": "specs/b.html", "revisable": true}}"#);
         write_file(&vault, &format!("tmp/review/{other}.request.json"), &request);
