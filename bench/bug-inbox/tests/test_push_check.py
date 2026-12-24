@@ -156,7 +156,8 @@ push_check.py   (importable from bench/bug-inbox/, standard library only)
             the first key it knows. The settings can name an agent that ssh-add
             does not ask by itself: `ssh -G git@HOST` prints it as
             `identityagent`, and ssh-add lists its keys when SSH_AUTH_SOCK holds
-            that name. `The agent has no identities`, `Could not open a connection to
+            that name. ssh reads two backslashes in an option as one, so the
+            name of a Windows pipe needs them doubled. `The agent has no identities`, `Could not open a connection to
             your authentication agent` and `Error connecting to agent: No such
             file or directory` mean no key. No ssh-add, and any other failure of
             it, read unknown. So does `agent refused operation`: the agent did not
@@ -1244,6 +1245,15 @@ def test_a_key_that_only_the_settings_of_ssh_lead_to_is_tried(push_check):
     usual folder, so a key that ssh finds through its settings stays unseen."""
     ran = push_check()
     assert {name: ran[name].states[way] for name, (_, way) in SSH_SETTINGS.items()} == {name: "open" for name in ran}
+
+
+@scenarios({"the second key": NO_LOGIN | dict(
+    settings_agent=("reader", "writes"), settings_socket=r"\\.\pipe\agent")})
+def test_a_key_in_an_agent_with_the_name_of_a_windows_pipe_is_tried(push_check):
+    """Adversarial where: ssh reads the two backslashes that start the name of
+    a pipe as one, finds no agent there, and the way reads closed."""
+    ran = push_check()
+    assert {name: result.states["ssh-agent"] for name, result in ran.items()} == {name: "open" for name in ran}
 
 
 @scenarios({
