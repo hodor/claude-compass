@@ -221,7 +221,11 @@ impl FolderLook {
         if names.is_empty() && kept.next_end <= now {
             names.push(String::new());
         }
-        let held = LOOK.take().filter(|look| names.is_empty() && look.at.elapsed() < LOOK_LASTS);
+        let is_new = !names.is_empty();
+        let held = LOOK.take().filter(|look| !is_new && look.at.elapsed() < LOOK_LASTS);
+        // The list and the reviews that are over follow from the other files.
+        files.forget(names.iter().map(String::as_str).filter(|name| is_said(name)));
+        names.retain(|name| !is_said(name));
         if !names.is_empty() {
             list.take_changes(files, names.iter().map(String::as_str));
             let open = files.list_open().0;
@@ -270,6 +274,12 @@ impl FolderLook {
         replies.push((file.to_string(), Rc::clone(&message)));
         message
     }
+}
+
+/// Whether the file `name` holds only what Compass and the human say on the pages
+/// of a review: the notes of one, or the progress of the work.
+fn is_said(name: &str) -> bool {
+    name.ends_with(".json") && name.contains(".notes.") || name.ends_with(".progress.json")
 }
 
 /// What a review's files say at one look.
