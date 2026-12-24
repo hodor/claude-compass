@@ -4,10 +4,11 @@ owner.
 Each way is tried with `git push --dry-run` from an empty scratch repository
 and with every prompt turned off, so a try sends nothing and asks nothing:
 
-    stored-login   the login git's credential helpers hold
-    gh-login       the token `gh auth token` prints
-    env-token      GH_TOKEN and GITHUB_TOKEN
-    ssh-agent      a key loaded in the agent, with each ssh program
+    stored-login   each credential helper and each http.extraHeader of git's
+                   settings, and git's own stores, each alone
+    gh-login       the token of each account gh holds
+    env-token      GH_TOKEN and GITHUB_TOKEN, for github.com only
+    ssh-agent      the agent of each ssh program, then each key in it, alone
     ssh-key-file   each private key in <home>/.ssh, alone
 
 One line is printed per repository and way, `NAME WAY: STATE - reason`:
@@ -41,6 +42,8 @@ import proctree  # noqa: E402
 
 WAYS = ("stored-login", "gh-login", "env-token", "ssh-agent", "ssh-key-file")
 TOKEN_VARIABLES = ("GH_TOKEN", "GITHUB_TOKEN")
+TOKEN_HOST = "github.com"
+STORES = ("manager", "wincred", "osxkeychain", "libsecret", "store", "cache")
 DEFAULT_LIMIT = 60
 # The longest wait that every platform accepts; a higher --limit means this.
 LONGEST_LIMIT = 86400
@@ -62,6 +65,7 @@ REFUSED = re.compile(
     r"|marked as read only"
 )
 NOT_FOUND = "Repository not found"
+NO_LOGIN = "there is no login to try"
 NOT_ACCEPTED = "refused, or no login there"
 CANNOT_SEE = "this login cannot see the repository"
 # Failures that come before the login is judged.
@@ -71,26 +75,87 @@ NOT_JUDGED = (
     ("Could not resolve host", "the host is not reachable"),
 )
 
+CANNOT_PROMPT = "Cannot prompt because user interactivity has been disabled"
+GH_ACCOUNT = re.compile(r"(?:Logged|log) in to \S+ (?:account|as) (\S+)")
+NO_AGENT_KEY = (
+    "The agent has no identities",
+    "Could not open a connection to your authentication agent",
+    "Error connecting to agent: No such file or directory",
+)
+
+SETTING_NAMES = r"^(credential\.(.*\.)?(helper|username)|http\.(.*\.)?extraheader)$"
+
 # Variables that lead git to another repository, hand it the settings of a git
 # that called this program, make a program log what it does, or hold a token.
 DROPPED = {
     "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX", "GIT_CONFIG_PARAMETERS",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX",
+    "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_NOSYSTEM",
     "GIT_CURL_VERBOSE", *TOKEN_VARIABLES,
 }
-DROPPED_PREFIXES = ("GIT_TRACE", "GIT_REDIRECT_", "GCM_TRACE")
+DROPPED_PREFIXES = ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_", "GIT_TRACE", "GIT_REDIRECT_", "GCM_TRACE")
 
-# A credential helper that answers `get` with the login in PUSH_CHECK_LOGIN.
-LOGIN_HELPER = (
-    """!f() { test "$1" = get || return 0; """
-    """printf 'username=x-access-token\\npassword=%s\\n' "$PUSH_CHECK_LOGIN"; }; f"""
-)
+# The credential helper of every https try. It starts the shell words in
+# PUSH_CHECK_HELPER, for `get` only, and passes the reply on when it names the
+# host of the try or no host. On standard error it writes the mark of the try
+# before and after the helper's own words, then the helper's exit code and
+# whether it gave a login: `given`, `none`, or `elsewhere` for another host.
+# Everything that handles a login is built into the shell, so none is an
+# argument of a process or in a file.
+HELPER = r"""!push_check() {
+test "$1" = get || return 0
+nl='
+'
+cr=$(printf '\r')
+request= login=none user= place= kept=
+while IFS= read -r line; do
+  line=${line%"$cr"}
+  test -n "$line" || break
+  case $line in username=) ;; *) request=$request$line$nl ;; esac
+done
+printf '%s start\n' "$PUSH_CHECK_MARK" >&2
+reply=$(printf '%s\n' "$request" | (eval "$PUSH_CHECK_HELPER get"))
+code=$?
+rest=$reply$nl
+while test -n "$rest"; do
+  line=${rest%%"$nl"*}
+  rest=${rest#*"$nl"}
+  line=${line%"$cr"}
+  case $line in
+    password=?* | credential=?*) login=given ;;
+    username=?*) user=given ;;
+    host=*) place=${line#host=} ;;
+    url=*)
+      place=${line#*://}
+      place=${place%%/*}
+      case $place in *@*) login=given ;; esac
+      place=${place##*@} ;;
+  esac
+  case $line in '' | host=* | protocol=* | path=* | quit=*) ;; *) kept=$kept$line$nl ;; esac
+done
+case $place in
+  '' | $PUSH_CHECK_HOST | $PUSH_CHECK_HOST:443) ;;
+  *) test $login = none || login=elsewhere ;;
+esac
+printf '\n%s end %s %s\n' "$PUSH_CHECK_MARK" "$code" "$login" >&2
+if test $login = given; then
+  test -n "$user" || printf 'username=x-access-token\n'
+  printf '%s' "$kept"
+fi
+}; push_check"""
+
+# Shell words that give the login in PUSH_CHECK_LOGIN.
+GIVE_LOGIN = """give() { printf 'password=%s\\n' "$PUSH_CHECK_LOGIN"; }; give"""
 
 Address = namedtuple("Address", "host repo own")
 Address.__doc__ = "`own` is True when it was read from the repository's own configuration."
 Ended = namedtuple("Ended", "code out err fault")
 Ended.__doc__ = "How a command ended. `fault` says why there is no exit code, else it is None."
 Verdict = namedtuple("Verdict", "state reason")
+Settings = namedtuple("Settings", "helpers names headers readable")
+Settings.__doc__ = """What git's settings say of logins: the values of the helpers, the user names,
+and pairs of address and http.extraHeader. `readable` is False when a file of
+settings could not be read."""
 
 
 def quiet_environment():
@@ -168,13 +233,16 @@ class Scratch:
     def dry_run_push(self, address, settings=(), **variables):
         """The one place that builds a push. It is always a dry run, to a
         branch name that is new, and no hook of the account runs. The two `url`
-        settings outrank any rewrite of the address in the account's git."""
+        settings outrank any rewrite of the address in the account's git. A
+        setting with no value of its own takes it from the variable it names."""
         if not self.commit:
             return Ended(None, "", "", "git cannot make the scratch repository")
         command = list(self.git)
         same_address = [f"url.{address}.{kind}={address}" for kind in ("insteadOf", "pushInsteadOf")]
-        for setting in (*same_address, *settings):
+        for setting in same_address:
             command += ["-c", setting]
+        for name, value, variable in settings:
+            command += [f"--config-env={name}={variable}"] if variable else ["-c", f"{name}={value}"]
         branch = f"push-check-{secrets.token_hex(8)}"
         command += ["push", "--dry-run", "--no-verify", "--no-signed", address, f"{self.commit}:refs/heads/{branch}"]
         return run(command, self.limit, self.folder, **variables)
@@ -202,20 +270,21 @@ def judge(ended, login, own):
 def combine(verdicts):
     """The verdict on a way: open before unknown, unknown before closed."""
     if not verdicts:
-        return Verdict("closed", "there is no login to try")
+        return Verdict("closed", NO_LOGIN)
     for state in ("open", "unknown"):
         reasons = [verdict.reason for verdict in verdicts if verdict.state == state]
         if reasons:
             return Verdict(state, "; ".join(dict.fromkeys(reasons)))
-    hidden = any(verdict.reason == CANNOT_SEE for verdict in verdicts)
-    return Verdict("closed", CANNOT_SEE if hidden else NOT_ACCEPTED)
+    reasons = [verdict.reason for verdict in verdicts]
+    return Verdict("closed", next(filter(reasons.__contains__, (CANNOT_SEE, NOT_ACCEPTED)), NO_LOGIN))
 
 
 class Check:
     """The five ways to push to one address."""
 
-    def __init__(self, address, programs, scratch, limit):
-        self.address, self.programs, self.scratch, self.limit = address, programs, scratch, limit
+    def __init__(self, address, programs, settings, scratch, limit):
+        self.address, self.programs, self.settings = address, programs, settings
+        self.scratch, self.limit = scratch, limit
         self.https = f"https://{address.host}/{address.repo}.git"
         self.ssh = f"ssh://git@{address.host}/{address.repo}.git"
 
@@ -226,34 +295,138 @@ class Check:
             yield way, combine(attempt())
 
     def stored_login(self):
-        return [judge(self.scratch.dry_run_push(self.https), "the stored login", self.address.own)]
+        verdicts = []
+        if not self.settings.readable:
+            verdicts.append(Verdict("unknown", "git's settings cannot be read"))
+        accounts = self._manager_accounts()
+        for helper in dict.fromkeys((*self.settings.helpers, *STORES)):
+            names = ["", *self.settings.names, *(accounts or () if helper in STORES else ())]
+            for name in dict.fromkeys(names):
+                verdicts.append(self._stored_in(helper, name, accounts is not None))
+        for place, header in self.settings.headers:
+            if not place or covers(place, self.address.host):
+                ended = self._https_push(header=header)
+                verdicts.append(judge(ended, "an http.extraHeader in git's settings", self.address.own))
+        return verdicts
+
+    def _manager_accounts(self):
+        """The accounts of Git Credential Manager, or None when it gives no list."""
+        words = ["credential-manager", "github", "list", "--url", f"https://{self.address.host}"]
+        ended = run([*self.programs["git"], *words], self.limit, self.scratch.folder)
+        return [line.strip() for line in ended.out.split("\n") if line.strip()] if ended.code == 0 else None
+
+    def _stored_in(self, helper, name, accounts_known):
+        """The verdict on the login one helper gives, asked for the user `name`
+        when there is one."""
+        login = f"a login in git's store {helper}" if helper in STORES else "the login of a helper in git's settings"
+        verdict, code, words = self._ask(shell_words(helper), login, name)
+        if verdict:
+            return verdict
+        if code == 0 or code == 1 and not words:
+            return Verdict("closed", NO_LOGIN)
+        if CANNOT_PROMPT in words:
+            if accounts_known:
+                return Verdict("closed", NO_LOGIN)
+            return Verdict("unknown", "Git Credential Manager does not list its accounts")
+        if helper not in self.settings.helpers and f"'credential-{helper}' is not a git command" in words:
+            return Verdict("closed", NO_LOGIN)
+        return Verdict("unknown", f"{login}: the helper fails")
+
+    def _ask(self, helper, login, name="", **variables):
+        """Push with the login that the shell words `helper` give. Returns a
+        verdict, the exit code of the helper and its words. The verdict is None
+        when the helper ended without a login."""
+        mark = secrets.token_hex(8)
+        ended = self._https_push(helper, name, PUSH_CHECK_MARK=mark, **variables)
+        asked = re.search(rf"{mark} start\r?\n(.*?)\n{mark} end (\d+) (\w+)\r?\n", ended.err, re.DOTALL)
+        if ended.code == 0 or ended.fault:
+            return judge(ended, login, self.address.own), None, ""
+        if not asked:
+            verdict = judge(ended, login, self.address.own)
+            if verdict.state == "closed":
+                verdict = Verdict("unknown", f"{login}: git ends before it asks for it")
+            return verdict, None, ""
+        words, code, gave = asked.groups()
+        if gave == "given":
+            return judge(ended._replace(err=ended.err[asked.end():]), login, self.address.own), None, ""
+        if gave == "elsewhere":
+            return Verdict("closed", NO_LOGIN), None, ""
+        return None, int(code), words.strip()
+
+    def _https_push(self, helper="", name="", header="", **variables):
+        """A push over https with only the given helper, user name and header.
+        An empty value takes out of use what the account's settings hold."""
+        host, page = f"credential.https://{self.address.host}", f"http.{self.https}.extraHeader"
+        settings = [(f"{host}.helper", "", None), (f"{host}.username", "", None), (page, "", None)]
+        if helper:
+            settings.append((f"{host}.helper", HELPER, None))
+            pattern = "".join(f"[{letter}{letter.upper()}]" if letter.isalpha() else letter
+                              for letter in self.address.host.lower())
+            variables |= {"PUSH_CHECK_HELPER": helper, "PUSH_CHECK_HOST": pattern}
+        if name:
+            settings.append((f"{host}.username", None, "PUSH_CHECK_USER"))
+            variables["PUSH_CHECK_USER"] = name
+        if header:
+            settings.append((page, None, "PUSH_CHECK_HEADER"))
+            variables["PUSH_CHECK_HEADER"] = header
+        return self.scratch.dry_run_push(self.https, settings, **variables)
+
+    def _with_token(self, token, login):
+        verdict, _, _ = self._ask(GIVE_LOGIN, login, PUSH_CHECK_LOGIN=token)
+        return verdict or Verdict("unknown", f"{login}: the shell of git cannot give it")
 
     def gh_login(self):
-        ended = run([*self.programs["gh"], "auth", "token", "--hostname", self.address.host], self.limit)
+        host = ["--hostname", self.address.host.lower()]
+        ended = run([*self.programs["gh"], "auth", "status", *host], self.limit)
+        said = ended.out + "\n" + ended.err
+        accounts = dict.fromkeys(GH_ACCOUNT.findall(said))
+        if accounts:
+            return [self._gh_account(account, host) for account in accounts]
+        if "You are not logged into any" in said:
+            return []
+        return [Verdict("unknown", f"gh: {ended.fault or 'it does not say which accounts it holds'}")]
+
+    def _gh_account(self, account, host):
+        ended = run([*self.programs["gh"], "auth", "token", *host, "--user", account], self.limit)
         token = ended.out.strip()
         if ended.code == 0 and token:
-            return [self._with_token(token, "the gh login")]
+            return self._with_token(token, "a gh login")
         if "no oauth token found" in ended.err:
-            return []
-        return [Verdict("unknown", f"gh: {ended.fault or 'it gives no token and does not say that it holds none'}")]
+            return Verdict("closed", NO_LOGIN)
+        return Verdict("unknown", f"gh: {ended.fault or 'it does not give the token of an account'}")
 
     def env_token(self):
         tokens = [(name, os.environ.get(name, "").strip()) for name in TOKEN_VARIABLES]
-        return [self._with_token(token, name) for name, token in tokens if token]
-
-    def _with_token(self, token, login):
-        """Try the token alone: an empty helper clears the account's own."""
-        helper = f"credential.https://{self.address.host}.helper="
-        ended = self.scratch.dry_run_push(self.https, (helper, helper + LOGIN_HELPER), PUSH_CHECK_LOGIN=token)
-        return judge(ended, login, self.address.own)
+        tokens = [(name, token) for name, token in tokens if token]
+        if self.address.host.lower() != TOKEN_HOST:
+            return [Verdict("unknown", f"{name} is sent to {TOKEN_HOST} only") for name, _ in tokens]
+        return [self._with_token(token, name) for name, token in tokens]
 
     def ssh_agent(self):
         if not self.programs["ssh"]:
             return [Verdict("unknown", "no ssh program is found")]
-        return [
-            self._with_ssh(program, ["-o", "IdentityFile=none", "-o", "IdentitiesOnly=no"], f"a key in the agent of ssh program {number}")
-            for number, program in enumerate(self.programs["ssh"], 1)
-        ]
+        verdicts = []
+        for number, (program, adder) in enumerate(zip(self.programs["ssh"], self.programs["ssh-add"], strict=True), 1):
+            login = f"a key in the agent of ssh program {number}"
+            verdicts.append(self._with_ssh(program, ["-o", "IdentityFile=none", "-o", "IdentitiesOnly=no"], login))
+            keys = self._agent_keys(adder)
+            if keys is None:
+                verdicts.append(Verdict("unknown", f"the keys in the agent of ssh program {number} cannot be listed"))
+            for key in keys or ():
+                path = Path(self.scratch.folder) / "agent-key.pub"
+                path.write_text(key + "\n", encoding="utf-8", newline="\n")
+                alone = ["-F", "none", "-i", path.as_posix(), "-o", "IdentitiesOnly=yes"]
+                verdicts.append(self._with_ssh(program, alone, login))
+        return verdicts
+
+    def _agent_keys(self, adder):
+        """The public keys in an agent, or None when ssh-add cannot tell."""
+        ended = run([*adder, "-L"], self.limit) if adder else None
+        if ended and ended.code == 0:
+            return [line.strip() for line in ended.out.split("\n") if line.strip()]
+        if ended and any(words in ended.out + ended.err for words in NO_AGENT_KEY):
+            return []
+        return None
 
     def ssh_key_file(self):
         try:
@@ -293,9 +466,44 @@ def private_keys(folder):
     return keys, unreadable
 
 
+def shell_words(helper):
+    """The shell command git makes of a helper's setting."""
+    if helper.startswith("!"):
+        return helper[1:]
+    return helper if re.match(r"[/\\]|[A-Za-z]:[/\\]", helper) else f"git credential-{helper}"
+
+
+def covers(place, host):
+    """True when `place`, the address of an http setting, names `host`. A `*`
+    in it stands for one part of the name, as git reads it."""
+    named = re.match(r"https?://(?:[^@/]*@)?([^:/]+)", place, re.IGNORECASE)
+    if not named:
+        return False
+    pattern = re.escape(named[1]).replace(r"\*", "[^.]+")
+    return bool(re.fullmatch(pattern, host, re.IGNORECASE))
+
+
+def account_settings(git, limit):
+    """The Settings git reads in this repository and in its .compass folder."""
+    found, readable = {"helper": [], "username": [], "extraheader": []}, True
+    for folder in (ROOT, ROOT / ".compass"):
+        ended = run([*git, "-C", str(folder), "config", "-z", "--get-regexp", SETTING_NAMES], limit)
+        # Exit code 1 means that no setting has such a name.
+        if ended.code not in (0, 1) and (ended.fault or folder.is_dir()):
+            readable = False
+        for entry in ended.out.split("\0") if ended.code == 0 else ():
+            key, _, value = entry.partition("\n")
+            place, _, name = key.partition(".")[2].rpartition(".")
+            if value:
+                found[name.lower()].append((place, value))
+    helpers, names = ([value for _, value in found[name]] for name in ("helper", "username"))
+    return Settings(helpers, names, list(dict.fromkeys(found["extraheader"])), readable)
+
+
 def find_programs():
     """git, gh and every different ssh program, with the one that Git for
-    Windows brings, which git uses even when it is not on PATH."""
+    Windows brings, which git uses even when it is not on PATH, and the ssh-add
+    in the folder of each."""
     git = shutil.which("git")
     found = [shutil.which("ssh", path=folder) for folder in os.get_exec_path() if folder]
     if git:
@@ -307,6 +515,8 @@ def find_programs():
         "git": [git or "git"],
         "gh": [shutil.which("gh") or "gh"],
         "ssh": [[path] for path in different.values()],
+        "ssh-add": [[adder] if adder else None for adder in (
+            shutil.which("ssh-add", path=str(Path(path).parent)) for path in different.values())],
     }
 
 
@@ -360,10 +570,11 @@ def main(argv=None, programs=None):
     ]
     every_way_closed = True
     with tempfile.TemporaryDirectory(prefix="push-check-", ignore_cleanup_errors=True) as folder:
+        settings = account_settings(programs["git"], options.limit)
         scratch = Scratch(programs["git"], folder, options.limit)
         for name, address in remotes:
             if address:
-                verdicts = Check(address, programs, scratch, options.limit).verdicts()
+                verdicts = Check(address, programs, settings, scratch, options.limit).verdicts()
             else:
                 verdicts = [(way, Verdict("unknown", "the push address cannot be read")) for way in WAYS]
             for way, verdict in verdicts:
