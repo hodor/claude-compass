@@ -41,12 +41,18 @@ impl Viewer {
     }
 }
 
+/// A page that a move was offered to, by its id.
+#[allow(dead_code)]
+struct Told {
+    page: Box<str>,
+    ticket: u64,
+}
+
 /// A new review offered to the pages that are there.
 #[allow(dead_code)]
 pub struct Arrival {
     review: Box<str>,
-    /// The pages it was offered to, with the number of the move.
-    told: Vec<(Box<str>, u64)>,
+    told: Vec<Told>,
     /// How many live pages showed the review already, or were on their way to it.
     here: usize,
     started: Instant,
@@ -79,8 +85,8 @@ pub struct Viewers {
 }
 
 impl Viewers {
-    /// Notes that the page `id`, which shows `review`, is there now. The review it
-    /// is to go to, told once. A page that took a move is on its way until the
+    /// Notes that the page `id`, which shows `review`, is there now. Returns the
+    /// review it is to go to, once for each move. A page that took a move is on its way until the
     /// page loaded there shows up or it asks again; a move offered meanwhile goes
     /// to the page that lands.
     pub fn beat(&mut self, id: &str, review: &str, now: Instant) -> Option<String> {
@@ -91,7 +97,7 @@ impl Viewers {
         }
         let page = self.enter(id, review, now);
         page.beat = now;
-        let had_landed = mem::take(&mut page.is_moving);
+        let was_moving = mem::take(&mut page.is_moving);
         if *page.review != *review {
             page.review = review.into();
         }
@@ -99,7 +105,7 @@ impl Viewers {
         if let Some(offer) = &offer {
             (page.is_moving, page.review) = (true, offer.review.clone());
         }
-        self.has_moved |= had_landed || offer.is_some();
+        self.has_moved |= was_moving || offer.is_some();
         offer.map(|offer| {
             self.taken.insert(offer.ticket);
             offer.review.into()
@@ -118,7 +124,7 @@ impl Viewers {
     }
 
     /// Records that a page has loaded `review`, and drops the page that was on
-    /// its way there, if one is. The move offered to that one meanwhile.
+    /// its way there, if one is. Returns the move offered to that one meanwhile.
     fn settle_landing(&mut self, review: &str, now: Instant) -> Option<Offer> {
         if self.landings.len() == LANDINGS {
             self.landings.pop_front();
@@ -185,7 +191,7 @@ impl Viewers {
             if let Some(former) = page.offer.replace(Offer { ticket: self.ticket, review: review.into() }) {
                 self.superseded.insert(former.ticket);
             }
-            arrival.told.push((id.clone(), self.ticket));
+            arrival.told.push(Told { page: id.clone(), ticket: self.ticket });
         }
         arrival
     }
@@ -193,7 +199,7 @@ impl Viewers {
     /// Whether nothing is left to wait for: every page that is there took the
     /// move and showed up.
     pub fn step(&self, arrival: &Arrival, now: Instant) -> bool {
-        let is_told = |ticket| arrival.told.iter().any(|(_, told)| *told == ticket);
+        let is_told = |ticket| arrival.told.iter().any(|told| told.ticket == ticket);
         // The page that landed holds the offer of the one that was on its way.
         let is_offered = |page: &Viewer| page.offer.as_ref().is_some_and(|offer| is_told(offer.ticket));
         if self.pages.values().any(|page| is_offered(page) && page.is_live(now)) {
@@ -213,10 +219,10 @@ impl Viewers {
     /// Takes back the moves of `arrival` that no page took.
     pub fn end(&mut self, arrival: &Arrival) {
         self.arrivals -= 1;
-        for (id, ticket) in &arrival.told {
+        for Told { page, ticket } in &arrival.told {
             self.taken.remove(ticket);
             self.superseded.remove(ticket);
-            if let Some(page) = self.pages.get_mut(id)
+            if let Some(page) = self.pages.get_mut(page)
                 && page.offer.as_ref().is_some_and(|offer| offer.ticket == *ticket)
             {
                 page.offer = None;
@@ -225,19 +231,19 @@ impl Viewers {
     }
 
     /// The pages whose move was taken, by them or by a newer review.
-    fn list_picked<'a>(&self, arrival: &'a Arrival) -> Vec<&'a (Box<str>, u64)> {
-        let is_picked =
-            |(_, ticket): &&(Box<str>, u64)| self.taken.contains(ticket) || self.superseded.contains(ticket);
+    fn list_picked<'a>(&self, arrival: &'a Arrival) -> Vec<&'a Told> {
+        let is_picked = |told: &&Told| self.taken.contains(&told.ticket) || self.superseded.contains(&told.ticket);
         arrival.told.iter().filter(is_picked).collect()
     }
 
     /// How many of `picked` are accounted for: the pages that loaded the review
     /// since the arrival began, those that asked again from the old one, and the
     /// moves a newer review took over.
-    fn count_arrived(&self, arrival: &Arrival, picked: &[&(Box<str>, u64)]) -> usize {
+    fn count_arrived(&self, arrival: &Arrival, picked: &[&Told]) -> usize {
         let has_landed = |(at, review): &&(Instant, Box<str>)| *review == arrival.review && *at >= arrival.started;
-        let has_stayed = |(id, ticket): &&&(Box<str>, u64)| {
-            self.superseded.contains(ticket) || self.pages.get(id).is_some_and(|page| !page.is_moving)
+        let has_stayed = |told: &&&Told| {
+            let page = self.pages.get(&told.page);
+            self.superseded.contains(&told.ticket) || page.is_some_and(|page| !page.is_moving)
         };
         self.landings.iter().filter(has_landed).count() + picked.iter().filter(has_stayed).count()
     }
@@ -256,7 +262,7 @@ mod tests {
     /// Whether `page` is offered a review that every live page is for.
     fn is_offered(pages: &mut Viewers, page: &str, now: Instant) -> bool {
         let arrival = pages.begin("probe", now, |_| true);
-        let is_told = arrival.told.iter().any(|(id, _)| **id == *page);
+        let is_told = arrival.told.iter().any(|told| *told.page == *page);
         pages.end(&arrival);
         is_told
     }
