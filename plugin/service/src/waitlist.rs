@@ -1,9 +1,10 @@
 //! The list of the reviews of a project that wait on the human, with its
 //! versions and changes, as `ReviewIndex` of `reviewindex.py` keeps it.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cmp;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::OsString;
-use std::io::{self, BufRead};
+use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -11,7 +12,7 @@ use crate::print;
 use crate::pyvalue::{Value, loads, write_string};
 use crate::server::read_review_id;
 use crate::status::open_at;
-use crate::waiting::{Files, Meta, Project, Waiting, format_list, is_filed};
+use crate::waiting::{Files, Meta, Project, Waiting, compare_waiting, format_list, is_filed};
 
 /// The most reviews sent at once, as `WAITING_SHOWN` of `web.py`.
 pub const SHOWN: usize = 20;
@@ -89,14 +90,25 @@ impl WaitingList {
             let clock = (project.now() * 1000.0) as u64;
             self.version = clock.max(LAST_VERSION.load(Ordering::Relaxed) + 1);
         } else {
-            let mut left: HashMap<&str, &Waiting> = former.iter().map(|review| (&*review.id, review)).collect();
-            let is_new = |review: &&Waiting| {
-                left.remove(&*review.id).is_none_or(|held| held.sent != review.sent || held.title != review.title)
-            };
-            let mut changed: Vec<Arc<str>> =
-                self.reviews.iter().filter(is_new).map(|review| Arc::clone(&review.id)).collect();
-            changed.extend(left.values().map(|review| Arc::clone(&review.id)));
-            changed.sort_unstable();
+            let mut changed: Vec<Arc<str>> = Vec::new();
+            let (mut old, mut new) = (former.iter().peekable(), self.reviews.iter().peekable());
+            // Both are in the order of `compare_waiting`.
+            loop {
+                let order = match (old.peek(), new.peek()) {
+                    (Some(old), Some(new)) => compare_waiting(old, new),
+                    (Some(_), None) => cmp::Ordering::Less,
+                    (None, Some(_)) => cmp::Ordering::Greater,
+                    (None, None) => break,
+                };
+                let review = if order.is_le() { old.next() } else { new.next() };
+                if order.is_eq() {
+                    new.next();
+                } else if let Some(Waiting { id, .. }) = review
+                    && let Err(at) = changed.binary_search(id)
+                {
+                    changed.insert(at, Arc::clone(id));
+                }
+            }
             for id in changed {
                 self.version += 1;
                 if self.history.len() == HISTORY {
@@ -186,11 +198,21 @@ pub fn format_pairs(reviews: &[&Waiting]) -> String {
 pub fn answer_commands(args: &[OsString]) -> Option<io::Result<()>> {
     let mut project = open_at(args)?;
     let mut list = WaitingList::default();
-    let answer = |line: io::Result<String>| {
-        let answer = loads(&line?).and_then(|command| answer_command(&mut project, &mut list, command.as_list()?));
-        print(&(answer.ok_or_else(|| io::Error::other("a line is no command"))? + "\n"))
+    let mut line = String::new();
+    let mut answer_line = || {
+        line.clear();
+        if io::stdin().read_line(&mut line)? == 0 {
+            return Ok(false);
+        }
+        let answer = loads(&line).and_then(|command| answer_command(&mut project, &mut list, command.as_list()?));
+        print(&(answer.ok_or_else(|| io::Error::other("a line is no command"))? + "\n")).map(|()| true)
     };
-    Some(io::stdin().lock().lines().try_for_each(answer))
+    Some(loop {
+        match answer_line() {
+            Ok(true) => {}
+            end => break end.map(|_| ()),
+        }
+    })
 }
 
 fn answer_command(project: &mut Project, list: &mut WaitingList, command: &[Value]) -> Option<String> {

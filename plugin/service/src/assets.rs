@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use crate::pyvalue::{self, Value};
-use crate::{fault, records};
+use crate::{fault, order, records};
 
 /// The assets of one Compass home.
 pub struct Assets {
@@ -117,8 +117,8 @@ impl Folder {
                 _ => {}
             }
         }
-        styles.sort();
-        scripts.sort();
+        order::sort(&mut styles);
+        order::sort(&mut scripts);
         let (Ok([style, band_style]), Ok([reading_script, script])) =
             (<[_; 2]>::try_from(styles), <[_; 2]>::try_from(scripts))
         else {

@@ -14,7 +14,7 @@
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -22,6 +22,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fs, io};
 
 use crate::fault;
+use crate::order;
 use crate::pypath::{self, Resolver, plain};
 use crate::pytext::{parse_iso, read_number};
 use crate::pyvalue::{self, Value, codes, from_os, to_os};
@@ -127,7 +128,7 @@ impl Listing {
                 Some(Entry { fold: fold(&name).into_owned(), meta: metadata.ok().map(|m| Meta::of(&m)), name })
             })
             .collect();
-        entries.sort_unstable_by(|a, b| (&a.fold, &a.name).cmp(&(&b.fold, &b.name)));
+        order::sort_by(&mut entries, |a, b| (&a.fold, &a.name).cmp(&(&b.fold, &b.name)));
         Self(entries)
     }
 
@@ -184,7 +185,7 @@ impl Listing {
             .starting(prefix)
             .filter_map(|name| Some((read_number(name[prefix.len()..].strip_suffix(".json")?)?, name.to_string())))
             .collect();
-        found.sort_by(|a, b| a.0.cmp(&b.0));
+        order::sort_by(&mut found, |a, b| a.0.cmp(&b.0));
         found
     }
 }
@@ -608,7 +609,7 @@ impl Project {
         sort_waiting(&mut waiting);
         let row = |held: Waiting| Row { id: held.id.to_string(), title: held.title, at: held.sent as f64 / 1e9 };
         rows.waiting = waiting.into_iter().map(row).collect();
-        over.sort_by(|a, b| b.0.total_cmp(&a.0));
+        order::sort_by(&mut over, |a, b| b.0.total_cmp(&a.0));
         let mut ended: Vec<(Row, Files)> = Vec::new();
         for (written, name) in over {
             if ended.len() >= most && ended.last().is_some_and(|(last, _)| last.at > written + CLOCK_SLACK) {
@@ -736,10 +737,13 @@ pub fn is_filed(stem: &str) -> bool {
 
 /// Sorts the waiting reviews, the newest request first.
 fn sort_waiting(found: &mut [Waiting]) {
-    found.sort_by(|a, b| {
-        let ids = || codes(&b.id).cmp(codes(&a.id));
-        b.sent.cmp(&a.sent).then_with(ids).then_with(|| codes(&b.title).cmp(codes(&a.title)))
-    });
+    order::sort_by(found, compare_waiting);
+}
+
+/// The order of two waiting reviews, the newest request first.
+pub fn compare_waiting(a: &Waiting, b: &Waiting) -> Ordering {
+    let ids = || codes(&b.id).cmp(codes(&a.id));
+    b.sent.cmp(&a.sent).then_with(ids).then_with(|| codes(&b.title).cmp(codes(&a.title)))
 }
 
 /// `items` as a JSON array, each written by `write`.
@@ -994,7 +998,7 @@ impl<'a> Reader<'a> {
                 found.push((position, number, file, answer));
             }
         }
-        found.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        order::sort_by(&mut found, |a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
         found.into_iter().map(|(position, _, file, answer)| (position, file.to_string(), answer)).collect()
     }
 
@@ -1058,9 +1062,11 @@ impl<'a> Reader<'a> {
         if count <= 1 {
             return false;
         }
-        let moved = self.moved(name, request);
-        let answered: HashSet<usize> = self.partials(name, request).into_iter().flat_map(|part| part.2).collect();
-        (0..count).all(|i| answered.contains(&i) || moved.contains(&i))
+        let mut covered = self.moved(name, request);
+        for position in self.partials(name, request).into_iter().flat_map(|part| part.2) {
+            covered[position] = true;
+        }
+        !covered.contains(&false)
     }
 
     /// `(ends, aged)` of an answered, revisable review. Its window starts at its
@@ -1093,9 +1099,10 @@ impl<'a> Reader<'a> {
         is_filed(stem) && (request.read_only || answer(".verdict.") || answer(".revision."))
     }
 
-    /// The positions a newer review took over, by their `.moved.<i>` markers.
-    pub fn moved(&self, name: &str, request: &Request) -> BTreeSet<usize> {
-        (0..request.files.len()).filter(|i| self.listing.has(&beside(name, &format!(".moved.{i}")))).collect()
+    /// For each position, whether a `.moved.<i>` marker says that a newer review
+    /// took it over.
+    pub fn moved(&self, name: &str, request: &Request) -> Vec<bool> {
+        (0..request.files.len()).map(|i| self.listing.has(&beside(name, &format!(".moved.{i}")))).collect()
     }
 
     // Newer reviews of the same documents.
@@ -1145,16 +1152,14 @@ impl<'a> Reader<'a> {
         })
     }
 
-    /// The positions a newer review holds: moved there, or listed by a later
-    /// request, itself or as the record or page paired with it.
-    pub fn taken_over(&mut self, name: &str, request: &Request) -> BTreeSet<usize> {
+    /// For each position, whether a newer review holds it: moved there, or listed
+    /// by a later request, itself or as the record or page paired with it.
+    pub fn taken_over(&mut self, name: &str, request: &Request) -> Vec<bool> {
         let mut taken = self.moved(name, request);
         let all: Vec<usize> = (0..request.files.len()).collect();
         if self.listed_later(name, request, &all) {
-            for &i in &all {
-                if self.listed_later(name, request, &request.unit_positions(i)) {
-                    taken.insert(i);
-                }
+            for i in all {
+                taken[i] = taken[i] || self.listed_later(name, request, &request.unit_positions(i));
             }
         }
         taken
@@ -1166,7 +1171,7 @@ impl<'a> Reader<'a> {
     pub fn is_replaced(&mut self, name: &str, request: &Request) -> bool {
         let all: Vec<usize> = (0..request.files.len()).collect();
         self.listed_later(name, request, &all)
-            && (request.read_only || self.taken_over(name, request).len() == request.files.len())
+            && (request.read_only || !self.taken_over(name, request).contains(&false))
     }
 
     /// Where the review of the request file `name`, whose name before
@@ -1220,7 +1225,7 @@ impl<'a> Reader<'a> {
             return false;
         }
         let taken_over = self.taken_over(name, request);
-        let mut kept = (0..request.files.len()).filter(|at| !taken_over.contains(at));
+        let mut kept = (0..request.files.len()).filter(|&at| !taken_over[at]);
         self.is_located(request) && kept.any(|at| !self.find_open_answers(name, request, at).is_empty())
     }
 
