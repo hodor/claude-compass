@@ -39,7 +39,10 @@ the binary of this system's target. A service runs from
 file that a running service holds. A copy is in use while a process named by a
 file `<copy>/pids/<pid>` is alive. A copy is built in a `.new-*` folder beside
 the copies, and one left by a client that stopped part way is removed once it is
-`STAGING_SECONDS` old.
+`STAGING_SECONDS` old. `service/assets/` of the install holds the scripts, styles
+and words that the service shows. A client places them in
+`<COMPASS_HOME>/service/assets/<digest>/` and names that folder in
+`<COMPASS_HOME>/service/assets.json`, which a running service reads for each page.
 """
 
 import contextlib
@@ -264,8 +267,8 @@ def _is_own_folder(path):
 def _remove_unused_copies(root, kept):
     """Removes under `root` each copy, of a binary or of the assets, that is not
     in `kept` and no live process uses, and each staging folder older than
-    `STAGING_SECONDS`. A copy is a folder named by a SHA-256. A binary goes first, so where the removal of a
-    running binary is refused the copy stays whole."""
+    `STAGING_SECONDS`. A copy is a folder named by a SHA-256. A binary goes first,
+    so where the removal of a running binary is refused the copy stays whole."""
     try:
         folders = list(root.iterdir())
     except OSError:
@@ -483,9 +486,10 @@ def _read_assets_record(path):
 def _place_assets():
     """Puts this install's assets into `<COMPASS_HOME>/service/assets/<digest>/`
     and names that folder in `<COMPASS_HOME>/service/assets.json`, when none is
-    named there or this install's are later. The caller holds the start lock. The
-    folder named before stays, for the pages that show it; older ones go. Assets
-    that cannot be placed leave the ones that are, and the log says why."""
+    named there, the one named is gone or this install's are later. The caller
+    holds the start lock. The folder named before stays, for the pages that show
+    it; older ones go. Assets that cannot be placed leave the ones that are, and
+    the log says why."""
     mine = _read_assets_record(SERVICE_ASSETS / ASSETS_RECORD)
     if mine is None:
         return
@@ -504,8 +508,11 @@ def _place_assets():
             return
         _write_copy(root / digest, files, 0o644)
         draft = pointer.with_name(f"{pointer.name}.{os.getpid()}.new")
-        draft.write_bytes(record)
-        retry_while_refused(lambda: os.replace(draft, pointer))
+        try:
+            draft.write_bytes(record)
+            retry_while_refused(lambda: os.replace(draft, pointer))
+        finally:
+            draft.unlink(missing_ok=True)
     except (OSError, RuntimeError) as error:
         log(f"the scripts and words of the review service cannot be placed: {error}")
         return
@@ -788,8 +795,9 @@ def _name_build(digest):
 def _reach_service():
     """`(record, challenge)` of the machine's service, started when none runs,
     and replaced first when this install is later than it, under the start
-    lock. A start that failed while this call waited for the
-    lock is its failure too, when this call would start the same binary."""
+    lock. This install's assets are placed first, under the same lock. A start
+    that failed while this call waited for the lock is its failure too, when this
+    call would start the same binary."""
     import reviewserve
 
     seen = _read_failure()

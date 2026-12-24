@@ -102,15 +102,23 @@ impl Progress {
     /// How long until the latest read is over its limit, zero once it is.
     pub fn time_left(&self) -> Duration {
         match self.read_at.load(Ordering::Acquire) {
-            0 => READ_LIMIT,
+            0 | RESTING => READ_LIMIT,
             at => READ_LIMIT.saturating_sub(Duration::from_millis(now_ms().saturating_sub(at))),
         }
     }
 }
 
+/// What `Progress` holds in place of a time while the thread waits for a lock.
+const RESTING: u64 = u64::MAX;
+
 /// Reports the reads of this thread to `progress`.
 pub fn follow(progress: Arc<Progress>) {
     PROGRESS.with(|current| *current.borrow_mut() = Some(progress));
+}
+
+/// Whether this thread reports its reads.
+pub fn is_followed() -> bool {
+    PROGRESS.with(|current| current.borrow().is_some())
 }
 
 /// Says that a read of a project's files starts, or that a wait goes on.
@@ -120,6 +128,19 @@ pub fn tick() {
             progress.read_at.store(now_ms(), Ordering::Release);
         }
     });
+}
+
+/// Sleeps for `time` while another program holds a lock: no read waits for the
+/// project's folder meanwhile, however long the thread goes on resting.
+#[cfg_attr(not(feature = "fault-injection"), allow(dead_code))]
+pub fn rest(time: Duration) {
+    PROGRESS.with(|current| {
+        if let Some(progress) = current.borrow().as_ref() {
+            progress.read_at.store(RESTING, Ordering::Release);
+        }
+    });
+    thread::sleep(time);
+    tick();
 }
 
 // -- the logs -----------------------------------------------------------------
@@ -344,14 +365,106 @@ pub fn install(home: &Path) {
 }
 
 /// The faults a test asks for, by a review id or by the name of a project's
-/// folder.
+/// folder, and the routes by which it reaches the lanes, a file part, a held
+/// connection and the asset folder.
 #[cfg(feature = "fault-injection")]
 pub mod inject {
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{self, Write};
     use std::path::Path;
     use std::thread;
     use std::time::Duration;
 
-    use crate::project::Table;
+    use crate::http::write_stream_head;
+    use crate::project::{FilePart, Table};
+    use crate::routes::{Access, Body, Call, Check, Ground, Hold, Lane, News, Route, Run, Served, Shape};
+    use crate::server::Answer;
+
+    const fn row(method: &'static str, shape: Shape, lane: Lane, body: Body, run: Run) -> Route {
+        Route { method, shape, access: Access::Token, lane, body, run }
+    }
+
+    pub const ROUTES: &[Route] = &[
+        row("POST", Shape::Bar("fault-write"), Lane::Write, Body::Open(1024 * 1024), write),
+        row("POST", Shape::Bar("fault-write-large"), Lane::Write, Body::Open(4 * 1024 * 1024), write),
+        row("GET", Shape::Bar("fault-part"), Lane::Read, Body::None, send_part),
+        row("GET", Shape::Bar("fault-asset"), Lane::Read, Body::None, send_asset),
+        row("GET", Shape::Page("fault-held"), Lane::Read, Body::None, hold),
+    ];
+
+    /// The value of `name` in the query of `call`, taken as it is written.
+    fn field<'a>(call: &'a Call<'_>, name: &str) -> Option<&'a str> {
+        let mut fields = call.request.query.split('&').filter_map(|field| field.split_once('='));
+        fields.find(|(held, _)| *held == name).map(|(_, value)| value)
+    }
+
+    fn fail(error: io::Error) -> Answer {
+        Answer::refusal_with(500, &error.to_string())
+    }
+
+    /// Writes the name of the post, waits while its gate exists as for a lock,
+    /// and reads a file of the project.
+    fn write(call: &mut Call<'_>) -> Result<Served, Answer> {
+        let tmp = call.ground.project.vault.join("tmp");
+        let body = &call.request.body;
+        let first = body.split(|&byte| byte == b'\n').next().unwrap_or_default();
+        let name = String::from_utf8_lossy(first).into_owned();
+        let started = OpenOptions::new().append(true).create(true).open(tmp.join("fault-started"));
+        started.and_then(|mut file| file.write_all(format!("{name}\n").as_bytes())).map_err(fail)?;
+        let gate = tmp.join("fault-gates").join(&name);
+        while gate.exists() {
+            super::rest(Duration::from_millis(50));
+        }
+        super::tick();
+        let _ = fs::read(tmp.join("fault-read"));
+        let size = body.len();
+        call.ground.wakes = true;
+        Ok(Served::Answer(Answer::json(format!("{{\"size\": {size}}}"))))
+    }
+
+    fn send_part(call: &mut Call<'_>) -> Result<Served, Answer> {
+        let path = call.ground.project.vault.join("tmp").join(field(call, "file").unwrap_or_default());
+        let file = File::open(&path).map_err(fail)?;
+        let size = file.metadata().map_err(fail)?.len();
+        let number = |name| field(call, name).and_then(|value| value.parse().ok());
+        let (first, count) = (number("first").unwrap_or(0), number("count").unwrap_or(size));
+        let part = FilePart::new(path, file, first, count).map_err(fail)?;
+        Ok(Served::File(Answer { kind: "application/octet-stream", ..Answer::refusal(200) }, part))
+    }
+
+    fn send_asset(call: &mut Call<'_>) -> Result<Served, Answer> {
+        let folder = call.ground.project.assets.open();
+        let body = folder.and_then(|folder| folder.read(field(call, "file").unwrap_or_default())).map_err(fail)?;
+        Ok(Served::Answer(Answer { kind: "application/octet-stream", body, ..Answer::refusal(200) }))
+    }
+
+    /// Tells its page of each check.
+    struct Teller {
+        again: Option<Duration>,
+    }
+
+    impl Check for Teller {
+        fn check(&mut self, ground: &mut Ground<'_>) -> News {
+            let ends = ground.project.vault.join("tmp").join("fault-end").exists();
+            let bytes = if ends { b"data: end\n\n".to_vec() } else { b"data: check\n\n".to_vec() };
+            News { bytes, ends, again: self.again }
+        }
+    }
+
+    fn hold(call: &mut Call<'_>) -> Result<Served, Answer> {
+        let folder = crate::events::find_page_folder(call)?;
+        let again = field(call, "again").and_then(|value| value.parse().ok()).map(Duration::from_millis);
+        let mut opening = Vec::new();
+        write_stream_head(&mut opening, "");
+        Ok(Served::Hold(Hold { folder, opening, check: Box::new(Teller { again }) }))
+    }
+
+    /// The next part of the file `path` is being read.
+    pub fn at_part(path: &Path) {
+        if path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("fault-slow")) {
+            thread::sleep(Duration::from_millis(400));
+        }
+    }
 
     /// A request file is being read.
     pub fn at_read(path: &Path) {
@@ -447,7 +560,11 @@ pub mod inject {
     use std::path::Path;
 
     use crate::project::Table;
+    use crate::routes::Route;
 
+    pub const ROUTES: &[Route] = &[];
+
+    pub fn at_part(_: &Path) {}
     pub fn at_read(_: &Path) {}
     pub fn at_look(_: &Path) {}
     pub fn at_page(_: &str, _: &Table) {}
@@ -462,7 +579,27 @@ pub mod inject {
 
 #[cfg(test)]
 mod tests {
-    use super::ends_process;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::{Progress, READ_LIMIT, ends_process, follow, now_ms, rest, tick};
+
+    #[test]
+    fn a_rest_for_a_lock_does_not_run_the_time_of_a_read_out() {
+        now_ms();
+        let progress = Arc::new(Progress::default());
+        let held = Arc::clone(&progress);
+        let thread = std::thread::spawn(move || {
+            follow(held);
+            tick();
+            rest(READ_LIMIT + Duration::from_millis(400));
+            std::thread::sleep(READ_LIMIT + Duration::from_millis(400));
+        });
+        std::thread::sleep(READ_LIMIT + Duration::from_millis(200));
+        assert!(!progress.time_left().is_zero(), "the rest counted as a read");
+        thread.join().unwrap();
+        assert!(progress.time_left().is_zero(), "the read after the rest is not timed");
+    }
 
     #[test]
     fn only_a_panic_of_the_inotify_thread_leaves_the_process_running() {

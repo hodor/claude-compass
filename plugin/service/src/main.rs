@@ -7,7 +7,8 @@
 //! `parity waiting <vault>` prints the reviews of one `.compass` folder that
 //! wait on the human, as `[{"id", "title"}]`. `parity open <vault>` prints the
 //! reviews of it that are not over, with the time age ends each, as
-//! `[{"id", "ends"}]`. `selftest watch <folder>` runs the cases of the folder
+//! `[{"id", "ends"}]`. `parity json <file>` prints the forms in which the
+//! service writes the JSON value of each line of `<file>`. `selftest watch <folder>` runs the cases of the folder
 //! watch inside `<folder>`, and `selftest follow <folder>...` writes what the
 //! watches of the folders report. `--version` prints the protocol number and
 //! the code stamp of the build.
@@ -25,6 +26,7 @@ mod locks;
 mod pages;
 mod parity;
 mod pending;
+mod posts;
 mod project;
 mod projects;
 mod proof;

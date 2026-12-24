@@ -480,7 +480,7 @@ impl Home {
                         None => (500, String::new()),
                     };
                     self.clicks.remove(&token);
-                    acts.push(Act::Answer(vec![token], Answer { body, ..refuse(status) }));
+                    acts.push(Act::Answer(vec![token], Answer { body: body.into(), ..refuse(status) }));
                 }
                 _ => {}
             }

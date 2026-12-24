@@ -3,7 +3,6 @@
 //! `service/assets.json` names the folder `service/assets/<digest>/` that holds
 //! them. That file is read for each page or bar and no asset is kept, so a
 //! folder placed later is shown at the next request.
-#![allow(dead_code)]
 
 use std::fs::{self, File};
 use std::io;
@@ -28,6 +27,7 @@ pub struct Folder(PathBuf);
 /// The names of the files that a bar loads. The two styles and the two scripts
 /// are told apart by their sizes: the style of the band and the note layer are
 /// in the longer ones alone.
+#[allow(dead_code)]
 pub struct BarFiles {
     pub style: String,
     /// The style of a bar that shows the band of a review at work.
@@ -75,6 +75,7 @@ impl Assets {
     }
 
     /// The file `name` of the folder placed last, or of the one shown before it.
+    #[allow(dead_code)]
     pub fn open_file(&self, name: &str) -> io::Result<File> {
         self.open()?.open_file(name).or_else(|error| {
             let before = self.shown.lock().unwrap_or_else(PoisonError::into_inner)[1].clone();
@@ -90,12 +91,14 @@ impl Folder {
     }
 
     /// The bytes of the file `name`.
+    #[cfg_attr(not(feature = "fault-injection"), allow(dead_code))]
     pub fn read(&self, name: &str) -> io::Result<Vec<u8>> {
         fault::tick();
         if is_file_name(name) { fs::read(self.0.join(name)) } else { Err(not_found()) }
     }
 
     /// The names of the files that a bar loads.
+    #[allow(dead_code)]
     pub fn list_bar_files(&self) -> io::Result<BarFiles> {
         fault::tick();
         let (mut styles, mut scripts) = (Vec::new(), Vec::new());

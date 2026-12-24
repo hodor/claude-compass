@@ -575,6 +575,7 @@ impl Reader<'_> {
             ("-Infinity", Value::Float(f64::NEG_INFINITY)),
         ];
         let rest = &self.text[self.at..];
+        // The first three are those of JSON itself.
         let known = if self.is_strict { 3 } else { words.len() };
         match words.into_iter().take(known).find(|(word, _)| rest.starts_with(word)) {
             Some((word, value)) => {
