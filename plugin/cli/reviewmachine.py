@@ -17,7 +17,10 @@ protocol number, or the same with a later code stamp, as the install's
 its projects over (`/handover`), waits for the process to end, and starts its
 own copy, which serves each of them again on its port. A process is stopped by
 its recorded id alone, and only once it is seen to run a service binary of the
-code home.
+code home. A service has ended once its process is gone or no longer runs that
+binary. A copy takes over only after its binary ran `--version`, and a failure
+note that names it holds further automatic replacements back until a start
+succeeds.
 
 A service whose process runs and does not answer is asked for `SILENT_SECONDS`
 and is never doubled: a send the machine's service does not answer uses the
@@ -381,7 +384,7 @@ def _read_record():
             and isinstance(secret, str) and secret):
         return None
     return {"pid": pid, "port": port, "secret": secret, "protocol": record.get("protocol"),
-            "stamp": record.get("stamp"), "handing_over": "handover" in record}
+            "stamp": record.get("stamp"), "handing_over": record.get("ending") is True}
 
 
 def _read_order(held):
@@ -492,10 +495,17 @@ def _ask_recorded_service():
     return record, challenge
 
 
-def _wait_for_end(pid, seconds):
-    """Whether the process `pid` ended within `seconds`."""
+def _has_ended(pid, was_service):
+    """Whether the process `pid` is gone, or, for one that ran the service
+    binary (`was_service`), no longer runs it, as a process that has ended and
+    waits for its parent to take its exit code."""
+    return not proctree.is_running(pid) or (was_service and not _is_service_process(pid))
+
+
+def wait_for_end(pid, was_service, seconds):
+    """Whether the process `pid` ended within `seconds`, as `_has_ended` says."""
     deadline = time.monotonic() + seconds
-    while proctree.is_running(pid):
+    while not _has_ended(pid, was_service):
         if time.monotonic() > deadline:
             return False
         time.sleep(0.02)
@@ -521,24 +531,60 @@ def _kill_service(pid):
 def _end_service(service, challenge):
     """Have the service `service`, which gave `challenge` with its proof, hand
     its projects over and end; whether its process has ended. One that knows no
-    handover (404), or does not end within `HANDOVER_SECONDS`, is stopped."""
+    handover (404), or accepts it and does not end within `HANDOVER_SECONDS`, is
+    stopped. One that gives no other answer is waited for and left running."""
     import reviewserve
 
     pid = service["pid"]
+    was_service = _is_service_process(pid)
     answer = reviewserve.post_call(service, "handover", {}, challenge, HANDOVER_SECONDS)
-    if answer is not None and answer[0] == 200:
-        ended = _wait_for_end(pid, HANDOVER_SECONDS)
-    elif answer is not None and answer[0] == 404:
-        ended = False
-    else:
-        ended = not proctree.is_running(pid)
-        if not ended:
-            log(f"the review service, process {pid}, took no handover")
-            return False
-    if not ended:
-        ended = (_kill_service(pid) and _wait_for_end(pid, HANDOVER_SECONDS)) or not proctree.is_running(pid)
+    status = None if answer is None else answer[0]
+    ended = status != 404 and wait_for_end(pid, was_service, HANDOVER_SECONDS)
+    if not ended and status in (200, 404):
+        ended = (_kill_service(pid) and wait_for_end(pid, was_service, HANDOVER_SECONDS)) or _has_ended(pid, was_service)
     log(f"the review service, process {pid}, " + ("ended for a handover" if ended else "did not end"))
     return ended
+
+
+def _check_copy():
+    """Why this install's binary cannot take over, or None: it is copied into
+    the code home and run with `--version`."""
+    import reviewserve
+
+    folder = code_home()
+    if folder is None:
+        return find_binary()[1] or "the review service binary cannot be copied into the Compass home"
+    binary = os.path.abspath(folder / Path(find_build_file(find_target()[0])).name)
+    try:
+        # An antivirus can take this long to scan a new binary before it first runs.
+        done = subprocess.run([binary, "--version"], stdin=subprocess.DEVNULL, capture_output=True,
+                              timeout=reviewserve.DETACH_SECONDS,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError) as error:
+        return f"{binary} cannot run: {error}"
+    return None if done.returncode == 0 else f"{binary} --version ended with exit code {done.returncode}"
+
+
+def find_successor(vault, info):
+    """The `serve.json` of the project of `vault` once it names a live process
+    other than that of `info`, the machine's service that ended: the one that
+    took over serves the project again. None when no service took over, or it
+    does not within `HANDOVER_SECONDS`."""
+    import reviewserve
+
+    # A replacement holds the lock from the handover to the start.
+    with contextlib.suppress(OSError), reviewserve.hold_file_lock(find_compass_home() / LOCK_NAME, LOCK_SECONDS):
+        pass
+    deadline = time.monotonic() + HANDOVER_SECONDS
+    while True:
+        found = reviewserve.read_info(vault)
+        if found is not None and found["pid"] != info["pid"] and proctree.is_running(found["pid"]):
+            return found
+        record = _read_record()
+        if (record is None or record["pid"] == info["pid"] or not proctree.is_running(record["pid"])
+                or time.monotonic() > deadline):
+            return None
+        time.sleep(0.05)
 
 
 def restart():
@@ -550,8 +596,9 @@ def restart():
         with reviewserve.hold_file_lock(find_compass_home() / LOCK_NAME, LOCK_SECONDS):
             service, challenge = _ask_recorded_service()
             if challenge is not None:
-                if code_home() is None:
-                    raise _NoBuild(find_binary()[1] or "the review service binary cannot be copied into the Compass home")
+                why = _check_copy()
+                if why:
+                    raise _NoBuild(why)
                 if not challenge or not _end_service(service, challenge):
                     raise _NoService(f"the review service, process {service['pid']}, did not end")
             _start_service()
@@ -585,12 +632,14 @@ def _read_failure():
     return reviewlib.read_json(find_compass_home() / FAILURE_NAME)
 
 
-def _note_failure(why, build):
+def _note_failure(why, build, replacing=False):
+    """Note that `build` failed to start, or, with `replacing`, to take over from
+    a service that still runs."""
     import reviewserve
 
     with contextlib.suppress(OSError):
         reviewserve.write_ports(find_compass_home() / FAILURE_NAME,
-                                {"id": os.urandom(8).hex(), "why": str(why), "build": build})
+                                {"id": os.urandom(8).hex(), "why": str(why), "build": build, "replacing": replacing})
 
 
 def _name_build(digest):
@@ -610,13 +659,18 @@ def _reach_service():
     build = _name_build(_read_build()[2])
     with reviewserve.hold_file_lock(find_compass_home() / LOCK_NAME, LOCK_SECONDS):
         failed = _read_failure()
-        if failed is not None and failed != seen and failed.get("build") in (None, build):
+        if (failed is not None and failed != seen and not failed.get("replacing")
+                and failed.get("build") in (None, build)):
             raise _NoService(f"the start this send waited for failed: {failed.get('why')}")
         try:
             service, challenge = _ask_recorded_service()
-            # The copy is made before the service ends, so that a start can follow.
-            if challenge and _is_later(_read_copy_order(), _read_order(service)) and code_home() is not None:
-                if _end_service(service, challenge):
+            held_back = failed is not None and failed.get("build") == build
+            if challenge and not held_back and _is_later(_read_copy_order(), _read_order(service)):
+                why = _check_copy()
+                if why:
+                    log(f"the review service, process {service['pid']}, stays: {why}")
+                    _note_failure(why, build, replacing=True)
+                elif _end_service(service, challenge):
                     challenge = None
                 else:
                     service, challenge = _ask_recorded_service()
@@ -798,10 +852,15 @@ def _start_service():
             _stop(child, record_file)
             raise
         if found is not None:
+            with contextlib.suppress(OSError):
+                (find_compass_home() / FAILURE_NAME).unlink(missing_ok=True)
             return found
         _stop(child, record_file)
         if not _is_taken(port):
             raise _NoService(f"the review service ended with exit code {child.returncode} and gave no record")
+        service, challenge = _ask_recorded_service()
+        if challenge:
+            return service, challenge
     raise _NoService(f"no free main port from {first} down")
 
 
