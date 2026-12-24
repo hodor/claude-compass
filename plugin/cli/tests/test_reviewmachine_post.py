@@ -326,10 +326,6 @@ def serving_ports(*infos):
             if reviewpost.is_alive(one["pid"]) and proves(one["port"], one["secret"])}
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="TASK-786 refuses, with 409, an attach of a project whose serve.json names another live "
-                          "service that proves its secret, read again just before serve.json is written; a release "
-                          "client writes no serve-python.json for the client to find its service by")
 def test_a_release_client_that_sends_during_an_attach_leaves_one_service_for_the_project(
         world, monkeypatch, tmp_path_factory):
     """Adversarial where: the client of a release that writes no
@@ -380,9 +376,6 @@ def test_a_python_service_that_answers_late_keeps_its_project_alone(world):
     assert len(serving) == 1, f"the project is served on {serving} (port: pid)"
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="TASK-786 serves the release of a project whose serve.json another process took; "
-                          "an attach the service has read still writes serve.json after the client gave up")
 def test_an_attach_read_before_the_client_gave_up_leaves_serve_json_with_the_python_service(world, monkeypatch):
     """Adversarial where: the service holds the attach, waiting for the
     project's own port, when the client gives up; the client's reset cannot

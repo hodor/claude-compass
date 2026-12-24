@@ -14,6 +14,13 @@
 //! time passes with no page and no open review. Once a proved attach has
 //! arrived, the process ends as soon as it serves no project and no attach
 //! waits.
+//!
+//! A project whose `serve.json` names another live service is left to it: an
+//! attach of it is answered 409, and a reading of its reviews releases it.
+//! `/handover` on the main port ends the process for a successor: it takes no
+//! further attach, waits for the answers it is making, names its projects in the
+//! machine record, and releases them all. The service that starts next attaches
+//! each project the record names.
 
 use std::collections::HashMap;
 use std::env;
@@ -32,10 +39,10 @@ use mio::{Events, Interest, Poll, Token, Waker};
 use crate::fault::{self, Context, Progress};
 use crate::http::{Parsed, Request, parse_request, write_response, write_stream_opening};
 use crate::project::{
-    Attached, Attacher, Attaches, Done, Job, Outcome, Reply, STACK, Start, Table, Worker, open_listener,
+    Attached, Attacher, Attaches, Caller, Done, Job, Outcome, Reply, STACK, Start, Table, Worker, open_listener,
 };
 use crate::proof::{self, Challenges};
-use crate::pyvalue::{self, Value, to_os};
+use crate::pyvalue::{self, Value, from_os, to_os};
 use crate::records;
 use crate::timers::{Clock, Times};
 use crate::waiting::Project;
@@ -50,6 +57,9 @@ const TURN: u32 = 32;
 const ACCEPT_RETRY: Duration = Duration::from_secs(1);
 /// How long an ending process waits for its answers to be read.
 const END_WAIT: Duration = Duration::from_secs(1);
+/// The longest a handover waits for the answers being made, below the time a
+/// client gives the process to end.
+const HANDOVER_WAIT: Duration = Duration::from_secs(4);
 /// The longest a connection may take to send a whole request.
 const REQUEST_WAIT: Duration = Duration::from_secs(30);
 /// The largest body of a `/stop` and of an `/attach`.
@@ -106,6 +116,8 @@ struct Connection {
     waiting: bool,
     /// The client stopped sending while its answer was made.
     ended: bool,
+    /// The client as the thread of its attach sees it.
+    caller: Option<Arc<Caller>>,
     /// The page the connection is held open for. It takes no further request,
     /// and lasts until the client leaves or the project is released.
     page: Option<Page>,
@@ -262,6 +274,12 @@ struct Server {
     retry: Vec<Token>,
     retry_at: Option<Instant>,
     main_port: u16,
+    /// The Compass home.
+    home: PathBuf,
+    stamp: crate::Stamp,
+    /// Set once a handover is asked for: the time by which the projects are
+    /// handed on whatever is still being answered.
+    handover: Option<Instant>,
     /// The machine secret, which opens `/attach`.
     secret: String,
     challenges: Challenges,
@@ -329,6 +347,7 @@ impl Server {
                         refused: false,
                         waiting: false,
                         ended: false,
+                        caller: None,
                         page: None,
                         due: Some(Instant::now() + REQUEST_WAIT),
                         interest: Interest::READABLE,
@@ -353,6 +372,9 @@ impl Server {
 
     fn close(&mut self, token: Token) {
         if let Some(mut connection) = self.connections.remove(&token) {
+            if let Some(caller) = &connection.caller {
+                caller.close();
+            }
             let _ = self.poll.registry().deregister(&mut connection.stream);
             self.attaches.forget(token);
             if let Some(page) = connection.page {
@@ -433,9 +455,9 @@ impl Server {
                 }
                 match connection.stream.read(&mut chunk) {
                     Ok(0) => {
-                        // An attach that runs is answered: the client may only
-                        // have shut its sending side. One that waits for its
-                        // turn is not started.
+                        // An attach that waits for its turn is not started.
+                        // One that runs is answered, since the client may only
+                        // have shut its sending side.
                         connection.ended = true;
                         if !self.attaches.forget(token) {
                             return self.watch_socket(token, Interest::READABLE, false);
@@ -557,10 +579,11 @@ impl Server {
         Some(match (request.method.as_str(), request.path.as_str()) {
             ("GET", "/ping") => self.ping(port, &secret, &request.query),
             ("POST", "/attach") if main => return self.attach(token, request),
+            ("POST", "/handover") if main => self.ask_handover(request),
             ("POST", "/stop") if !main => self.stop(port, &secret, request),
             ("GET", path) if !main && path.starts_with("/r/") => return self.take_page(token, port, &secret, request),
             (_, "/ping") => Answer::refusal(405),
-            (_, "/attach") if main => Answer::refusal(405),
+            (_, "/attach" | "/handover") if main => Answer::refusal(405),
             (_, "/stop") if !main => Answer::refusal(405),
             _ => Answer::refusal(404),
         })
@@ -651,6 +674,7 @@ impl Server {
         };
         let released = match done {
             Some(Done::Reading(open)) => project.clock.read(Instant::now(), self.times, Some(open)),
+            Some(Done::Taken) => true,
             Some(Done::Page { found, is_stream }) => {
                 if let Some(token) = token {
                     match found {
@@ -795,15 +819,19 @@ impl Server {
         if request.body.len() > ATTACH_BODY || !self.is_proved(self.main_port, &secret, "attach", request) {
             return Some(Answer::refusal(403));
         }
+        if self.handover.is_some() {
+            return Some(Answer::unreachable());
+        }
         self.used = true;
         let body = std::str::from_utf8(&request.body).ok().and_then(pyvalue::loads);
         let Some(vault) = body.as_ref().and_then(|body| body.get("vault")).and_then(Value::as_str) else {
             return Some(Answer::refusal(400));
         };
-        if let Some(connection) = self.connections.get_mut(&token) {
-            connection.waiting = true;
-        }
-        self.attaches.push(token, vault.to_string());
+        let connection = self.connections.get_mut(&token)?;
+        connection.waiting = true;
+        let caller = Caller::of(&connection.stream);
+        connection.caller = Some(Arc::clone(&caller));
+        self.attaches.push(token, vault.to_string(), Some(caller));
         self.start_attaches();
         None
     }
@@ -814,6 +842,65 @@ impl Server {
             let answer = if status == 503 { Answer::unreachable() } else { Answer::refusal(status) };
             self.reply(token, &answer);
         }
+    }
+
+    fn ask_handover(&mut self, request: &Request) -> Answer {
+        let secret = self.secret.clone();
+        if request.body.len() > STOP_BODY || !self.is_proved(self.main_port, &secret, "handover", request) {
+            return Answer::refusal(403);
+        }
+        if self.handover.is_none() {
+            self.handover = Some(Instant::now() + HANDOVER_WAIT);
+            // Written at once, so that a process ended before its wait is over
+            // has named its projects.
+            self.write_handover();
+        }
+        Answer::json("{}".to_string())
+    }
+
+    fn write_handover(&self) {
+        if records::names_another_process(&self.home) {
+            return;
+        }
+        let projects: Vec<(String, u16)> =
+            self.projects.iter().map(|(&port, project)| (from_os(project.vault.as_os_str()), port)).collect();
+        let written =
+            records::write_machine_record(&self.home, self.main_port, &self.secret, &self.stamp, Some(&projects));
+        if let Err(error) = written {
+            fault::report(&format!("handover: {error}"));
+        }
+    }
+
+    /// Whether an answer is being made or sent.
+    fn is_answering(&self) -> bool {
+        self.attaches.is_waiting()
+            || self.connections.values().any(|held| held.waiting || (held.page.is_none() && held.has_unsent()))
+    }
+
+    /// Names the projects in the machine record and releases them all. A
+    /// connection of a project is closed with no answer, which its client takes
+    /// as a reason to connect again, to the successor.
+    fn hand_over(&mut self) {
+        self.write_handover();
+        let ports: Vec<u16> = self.projects.keys().copied().collect();
+        for port in ports {
+            let queued: Vec<Token> =
+                self.listeners.iter().filter(|(_, held)| held.port == port).map(|(&token, _)| token).collect();
+            for token in queued {
+                self.accept(token);
+            }
+            let unanswered: Vec<Token> = self
+                .connections
+                .iter()
+                .filter(|(_, held)| held.port == port && !held.has_unsent())
+                .map(|(&token, _)| token)
+                .collect();
+            for token in unanswered {
+                self.close(token);
+            }
+            self.release(port);
+        }
+        self.used = true;
     }
 
     fn stop(&mut self, port: u16, secret: &str, request: &Request) -> Answer {
@@ -874,6 +961,7 @@ impl Server {
         }
         let project = Served { key, secret, vault, review: None, clock: Clock::default(), worker: Worker::default() };
         self.projects.insert(port, project);
+        self.used = true;
         fault::inject::at_serve(&self.projects[&port].vault);
         self.start_release(port);
         Answer::attached()
@@ -920,11 +1008,19 @@ impl Server {
                             Answer::refusal(503)
                         }
                         None => {
-                            self.attaches.push_first(token, vault);
+                            let caller = self.connections.get(&token).and_then(|held| held.caller.clone());
+                            self.attaches.push_first(token, vault, caller);
                             self.start_attaches();
                             continue;
                         }
                     }
+                }
+                Outcome::Taken(key) => {
+                    let port = self.table.lock().served.get(&key).map(|held| held.port);
+                    if let Some(port) = port {
+                        self.release(port);
+                    }
+                    Answer::refusal(409)
                 }
                 Outcome::Refused(503) => Answer::unreachable(),
                 Outcome::Refused(status) => Answer::refusal(status),
@@ -984,6 +1080,9 @@ impl Server {
             }
             self.start_attaches();
         }
+        if self.end_by.is_none() && self.handover.is_some_and(|by| by <= now || !self.is_answering()) {
+            self.hand_over();
+        }
         if self.end_by.is_none() && self.used && self.projects.is_empty() && !self.attaches.is_waiting() {
             self.end_by = Some(now + END_WAIT);
             // The connections the main port still holds are taken, so that their
@@ -1013,6 +1112,7 @@ impl Server {
             .chain(fault::flush_repeats(now, false))
             .chain(self.folders.next_retry())
             .chain(self.retry_at)
+            .chain(self.handover.filter(|_| self.end_by.is_none()))
             .chain(self.end_by)
             .min();
         due.map(|at| at.saturating_duration_since(now))
@@ -1054,6 +1154,9 @@ fn serve_until_end(home: &Path, options: Options) -> io::Result<()> {
         retry: Vec::new(),
         retry_at: None,
         main_port: options.port,
+        home: home.to_path_buf(),
+        stamp: options.stamp,
+        handover: None,
         secret: proof::new_secret()?,
         challenges: Challenges::new()?,
         table,
@@ -1068,7 +1171,14 @@ fn serve_until_end(home: &Path, options: Options) -> io::Result<()> {
         end_by: None,
     };
     server.listen(MAIN, options.port, socket)?;
-    records::write_machine_record(home, options.port, &server.secret, &options.stamp)?;
+    // Read before this process writes its own record over it.
+    let listed = records::read_handover(home);
+    records::write_machine_record(home, options.port, &server.secret, &server.stamp, None)?;
+    for vault in listed {
+        let token = server.token();
+        server.attaches.push(token, vault, None);
+    }
+    server.start_attaches();
 
     let mut events = Events::with_capacity(128);
     loop {

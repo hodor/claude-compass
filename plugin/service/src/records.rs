@@ -82,16 +82,60 @@ fn replace_whole(path: &Path, text: &str, private: bool) -> io::Result<()> {
     done
 }
 
-/// Writes the machine record of this process, which listens on `port`.
-pub fn write_machine_record(home: &Path, port: u16, secret: &str, stamp: &Stamp) -> io::Result<()> {
+/// Writes the machine record of this process, which listens on `port`. A
+/// service that ends for a successor names in `handover` each attached project,
+/// as its vault and its port.
+pub fn write_machine_record(
+    home: &Path,
+    port: u16,
+    secret: &str,
+    stamp: &Stamp,
+    handover: Option<&[(String, u16)]>,
+) -> io::Result<()> {
     let started = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |since| since.as_secs_f64());
     let mut text = format!("{{\n  \"pid\": {},\n  \"port\": {port},\n  \"secret\": ", std::process::id());
     pyvalue::write_string(&mut text, secret);
     let _ = write!(text, ",\n  \"protocol\": {},\n  \"stamp\": {{\"commit\": ", crate::PROTOCOL);
     pyvalue::write_string(&mut text, stamp.commit);
     let edited = stamp.edited.map_or_else(|| "\"\"".to_string(), |at| at.to_string());
-    let _ = write!(text, ", \"time\": {}, \"edited\": {edited}}},\n  \"started\": {started}\n}}", stamp.time);
+    let _ = write!(text, ", \"time\": {}, \"edited\": {edited}}},\n  \"started\": {started}", stamp.time);
+    if let Some(projects) = handover {
+        text.push_str(",\n  \"handover\": [");
+        for (at, (vault, port)) in projects.iter().enumerate() {
+            text.push_str(if at > 0 { ", [" } else { "[" });
+            pyvalue::write_string(&mut text, vault);
+            let _ = write!(text, ", {port}]");
+        }
+        text.push(']');
+    }
+    text.push_str("\n}");
     replace_whole(&home.join(MACHINE_RECORD), &text, true)
+}
+
+fn read_machine(home: &Path) -> Option<Value> {
+    read_text(&home.join(MACHINE_RECORD)).ok().flatten().and_then(|text| pyvalue::loads(&text))
+}
+
+/// Whether the machine record names a process other than this one.
+pub fn names_another_process(home: &Path) -> bool {
+    let own = std::process::id().to_string();
+    let record = read_machine(home);
+    matches!(record.as_ref().and_then(|record| record.get("pid")), Some(Value::Int(pid)) if **pid != *own)
+}
+
+/// The vaults of the projects the machine record hands on.
+pub fn read_handover(home: &Path) -> Vec<String> {
+    let record = read_machine(home);
+    let Some(Value::List(projects)) = record.as_ref().and_then(|record| record.get("handover")) else {
+        return Vec::new();
+    };
+    projects
+        .iter()
+        .filter_map(|project| match project {
+            Value::List(fields) => fields.first().and_then(Value::as_str).map(str::to_string),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The text of `path` without its byte order mark, None when there is no file.

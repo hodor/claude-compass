@@ -11,6 +11,14 @@ The main port is `COMPASS_REVIEW_HOME_PORT`, else `HOME_PORT`, else the next
 free one below it. A client that cannot attach a project starts that project's
 Python service, and `review-service-<YYYY-MM>.log` in the Compass home says why.
 
+A client replaces the running service when its own install is later: a higher
+protocol number, or the same with a later code stamp, as the install's
+`manifest.json` and the machine record give them. It asks the service to hand
+its projects over (`/handover`), waits for the process to end, and starts its
+own copy, which serves each of them again on its port. A process is stopped by
+its recorded id alone, and only once it is seen to run a service binary of the
+code home.
+
 A service whose process runs and does not answer is asked for `SILENT_SECONDS`
 and is never doubled: a send the machine's service does not answer uses the
 Python service, and a send of a project whose Python service does not answer
@@ -39,6 +47,7 @@ import os
 import platform
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -76,8 +85,11 @@ AFTER_ATTACH_SECONDS = 6
 LOCK_SECONDS = 60
 # The longest a service takes to answer an attach, which can wait on the port record.
 ATTACH_SECONDS = 30
-# How long an attach answered 503, as by a service that is ending, is sent again.
+# How long an attach answered 503, as by a service that is ending, is sent again,
+# and likewise one that met a service being replaced.
 BUSY_SECONDS = 20
+# How long a service has to end after it answered a handover, before it is stopped.
+HANDOVER_SECONDS = 5
 
 _WINDOWS = "x86_64-pc-windows-msvc"
 # The target of each pair of `sys.platform` and `platform.machine()` in lower
@@ -105,6 +117,10 @@ class _NoBuild(_NoService):
 
 class _Silent(_NoService):
     """The recorded service runs and does not answer, whatever the install."""
+
+
+class _Again(_NoService):
+    """The service is ending or was replaced, so the attach is sent again."""
 
 
 def find_compass_home():
@@ -352,8 +368,9 @@ def _list_project(vault):
 
 
 def _read_record():
-    """`{pid, port, secret}` of the machine record, or None when there is no
-    whole one."""
+    """`{pid, port, secret, protocol, stamp, handing_over}` of the machine
+    record, or None when its first three are not whole. The other three are as
+    the record holds them."""
     import reviewlib
 
     record = reviewlib.read_json(find_compass_home() / RECORD_NAME)
@@ -363,7 +380,46 @@ def _read_record():
     if not (type(pid) is int and pid > 0 and type(port) is int and 0 < port < 65536
             and isinstance(secret, str) and secret):
         return None
-    return {"pid": pid, "port": port, "secret": secret}
+    return {"pid": pid, "port": port, "secret": secret, "protocol": record.get("protocol"),
+            "stamp": record.get("stamp"), "handing_over": "handover" in record}
+
+
+def _read_order(held):
+    """`(protocol, time, commit, edited)` of a manifest entry or a machine
+    record, or None when it does not give all of them; `edited` is 0 for
+    committed sources."""
+    stamp = held.get("stamp") if isinstance(held, dict) else None
+    if not isinstance(stamp, dict) or type(held.get("protocol")) is not int:
+        return None
+    commit, at, edited = stamp.get("commit"), stamp.get("time"), stamp.get("edited")
+    if edited == "":
+        edited = 0
+    if not (isinstance(commit, str) and type(at) is int and type(edited) is int):
+        return None
+    return held["protocol"], at, commit, edited
+
+
+def _read_copy_order():
+    """`_read_order` of this install's entry for this system, or None."""
+    try:
+        entry = json.loads((SERVICE_BIN / MANIFEST).read_text(encoding="utf-8"))[find_target()[0]]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return _read_order(entry)
+
+
+def _is_later(mine, theirs):
+    """Whether the copy `mine` takes the place of the service `theirs`, each as
+    `_read_order` gives it: a higher protocol, else a later commit time, else
+    later edits of one commit. Two commits of one time are neither later."""
+    if mine is None or theirs is None:
+        return False
+    (protocol, at, commit, edited), (their_protocol, their_at, their_commit, their_edited) = mine, theirs
+    if protocol != their_protocol:
+        return protocol > their_protocol
+    if at != their_at:
+        return at > their_at
+    return commit == their_commit and edited > their_edited
 
 
 def _find_image(pid):
@@ -436,6 +492,93 @@ def _ask_recorded_service():
     return record, challenge
 
 
+def _wait_for_end(pid, seconds):
+    """Whether the process `pid` ended within `seconds`."""
+    deadline = time.monotonic() + seconds
+    while proctree.is_running(pid):
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.02)
+    return True
+
+
+def _kill_service(pid):
+    """Stop the process `pid` alone, when it runs a review service binary of the
+    code home; whether it was told to stop."""
+    # The start time, read first, keeps the stop from a later process of the same id.
+    started = proctree.read_start_time(pid) if sys.platform == "win32" else None
+    if not _is_service_process(pid):
+        return False
+    if sys.platform == "win32":
+        return proctree.terminate_pid(pid, started)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        return False
+    return True
+
+
+def _end_service(service, challenge):
+    """Have the service `service`, which gave `challenge` with its proof, hand
+    its projects over and end; whether its process has ended. One that knows no
+    handover (404), or does not end within `HANDOVER_SECONDS`, is stopped."""
+    import reviewserve
+
+    pid = service["pid"]
+    answer = reviewserve.post_call(service, "handover", {}, challenge, HANDOVER_SECONDS)
+    if answer is not None and answer[0] == 200:
+        ended = _wait_for_end(pid, HANDOVER_SECONDS)
+    elif answer is not None and answer[0] == 404:
+        ended = False
+    else:
+        ended = not proctree.is_running(pid)
+        if not ended:
+            log(f"the review service, process {pid}, took no handover")
+            return False
+    if not ended:
+        ended = (_kill_service(pid) and _wait_for_end(pid, HANDOVER_SECONDS)) or not proctree.is_running(pid)
+    log(f"the review service, process {pid}, " + ("ended for a handover" if ended else "did not end"))
+    return ended
+
+
+def restart():
+    """Replace the machine's service with one of this install's copy, or start
+    one when none runs: None, or why it cannot be done."""
+    import reviewserve
+
+    try:
+        with reviewserve.hold_file_lock(find_compass_home() / LOCK_NAME, LOCK_SECONDS):
+            service, challenge = _ask_recorded_service()
+            if challenge is not None:
+                if code_home() is None:
+                    raise _NoBuild(find_binary()[1] or "the review service binary cannot be copied into the Compass home")
+                if not challenge or not _end_service(service, challenge):
+                    raise _NoService(f"the review service, process {service['pid']}, did not end")
+            _start_service()
+    except (_NoService, OSError, RuntimeError) as why:
+        log(f"restart: {why}")
+        return str(why)
+    return None
+
+
+def stop_all():
+    """End the machine's service with every project it serves; the next start
+    serves them again. `(was running, None)`, or `(True, reason)` when it cannot
+    be ended."""
+    import reviewserve
+
+    try:
+        with reviewserve.hold_file_lock(find_compass_home() / LOCK_NAME, LOCK_SECONDS):
+            service, challenge = _ask_recorded_service()
+            if challenge is None:
+                return False, None
+            if not challenge or not _end_service(service, challenge):
+                return True, f"the review service, process {service['pid']}, did not end"
+    except (_NoService, OSError, RuntimeError) as why:
+        return True, str(why)
+    return True, None
+
+
 def _read_failure():
     import reviewlib
 
@@ -458,7 +601,8 @@ def _name_build(digest):
 
 def _reach_service():
     """`(record, challenge)` of the machine's service, started when none runs,
-    under the start lock. A start that failed while this call waited for the
+    and replaced first when this install is later than it, under the start
+    lock. A start that failed while this call waited for the
     lock is its failure too, when this call would start the same binary."""
     import reviewserve
 
@@ -470,6 +614,12 @@ def _reach_service():
             raise _NoService(f"the start this send waited for failed: {failed.get('why')}")
         try:
             service, challenge = _ask_recorded_service()
+            # The copy is made before the service ends, so that a start can follow.
+            if challenge and _is_later(_read_copy_order(), _read_order(service)) and code_home() is not None:
+                if _end_service(service, challenge):
+                    challenge = None
+                else:
+                    service, challenge = _ask_recorded_service()
             if challenge is None:
                 service, challenge = _start_service()
         except (_NoService, OSError, RuntimeError) as why:
@@ -532,12 +682,33 @@ def _give_back(vault, attached, python):
     return True
 
 
+def _was_replaced(service):
+    """Whether the service `service` names has handed over, ended or given its
+    place to another."""
+    record = _read_record()
+    return (record is None or record["pid"] != service["pid"] or record["handing_over"]
+            or not proctree.is_running(service["pid"]))
+
+
 def _attach(vault, on_silent):
     """Attach the project of `vault` to the machine's service and return its
     `serve.json`; `_NoService` when it is not attached."""
+    give_up = None
+    while True:
+        try:
+            return _attach_once(vault, on_silent)
+        except _Again as why:
+            give_up = give_up or time.monotonic() + BUSY_SECONDS
+            if time.monotonic() > give_up:
+                raise _NoService(f"{why} for {BUSY_SECONDS} s") from why
+            time.sleep(0.2)
+
+
+def _attach_once(vault, on_silent):
+    """`_attach`, with `_Again` for a service that is ending or was replaced."""
     import reviewserve
 
-    give_up, begun, repeats = None, None, 2
+    begun, repeats = None, 2
     while True:
         service, challenge = _reach_service()
         if not challenge:
@@ -545,22 +716,16 @@ def _attach(vault, on_silent):
         begun = begun or time.monotonic()
         answer = reviewserve.post_call(service, "attach", {"vault": os.path.abspath(vault)}, challenge,
                                        ATTACH_SECONDS)
-        if answer is None:
-            raise _NoService(f"the review service on port {service['port']} dropped the attach")
-        if answer[0] == 200:
-            info = reviewserve.read_info(vault)
-            # A service that bound meanwhile wrote over `serve.json`: an attach writes it again.
-            if info is None or info["pid"] == service["pid"] or not repeats:
-                break
-            repeats -= 1
-            continue
-        refused = f"the review service on port {service['port']} answered the attach with {answer[0]}"
-        if answer[0] != 503:
-            raise _NoService(refused)
-        give_up = give_up or time.monotonic() + BUSY_SECONDS
-        if time.monotonic() > give_up:
-            raise _NoService(f"{refused} for {BUSY_SECONDS} s")
-        time.sleep(0.2)
+        if answer is None or answer[0] != 200:
+            refused = f"the review service on port {service['port']} " + (
+                "dropped the attach" if answer is None else f"answered the attach with {answer[0]}")
+            busy = answer is not None and answer[0] == 503
+            raise (_Again if busy or _was_replaced(service) else _NoService)(refused)
+        info = reviewserve.read_info(vault)
+        # A service that bound meanwhile wrote over `serve.json`: an attach writes it again.
+        if info is None or info["pid"] == service["pid"] or not repeats:
+            break
+        repeats -= 1
     if info is None:
         state = reviewserve.ABSENT
     elif info["pid"] == service["pid"]:
@@ -569,7 +734,8 @@ def _attach(vault, on_silent):
     else:
         state = reviewserve.wait_for_service(info, SILENT_SECONDS, may_be_service)[0]
     if state == reviewserve.ABSENT:
-        raise _NoService("the project was attached and no service proves the secret of its serve.json")
+        why = "the project was attached and no service proves the secret of its serve.json"
+        raise (_Again if _was_replaced(service) else _NoService)(why)
     if state == reviewserve.SILENT:
         silent = f"process {info['pid']} does not answer on port {info['port']}"
         if info["pid"] == service["pid"]:

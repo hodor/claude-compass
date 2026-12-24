@@ -258,7 +258,12 @@ With `COMPASS_REVIEW_SERVICE=rust` set, `--serve`, `--editor web` and a send use
 the machine's one service (`reviewmachine.start`): `--serve` attaches this
 project to it, starting it when none answers, prints the same lines and returns,
 whatever `--port` and `--detach` say, and `--stop` releases this project alone.
-Without that value, each project has its own Python service.
+A send or `--serve` from a later copy of Compass replaces the service, which
+serves each project again on its port; `--serve --restart` replaces it with the
+caller's copy at once, whichever is later, or starts one. `--serve --stop --all`
+stops the whole service, and the next start serves its projects again.
+Without that value, each project has its own Python service, and `--restart`
+exits 1.
 
 `--editor <name>` makes `<name>` (`web`, `obsidian`, `vscode`, `cursor`) the
 editor the project's reviews open in: it writes or replaces the top-level
@@ -323,7 +328,8 @@ USAGE = ("usage: compass review <file>... [--why <path>=<line>]... [--title T] [
          "       compass review --editor <web|obsidian|vscode|cursor>\n"
          "       compass review --serve [--port N]\n"
          "       compass review --serve --detach [--port N]\n"
-         "       compass review --serve --stop\n")
+         "       compass review --serve --restart\n"
+         "       compass review --serve --stop [--all]\n")
 
 
 def _parse(args):
@@ -331,7 +337,7 @@ def _parse(args):
             "status": False, "status_id": None, "json": False, "install": False, "cancel": None, "rewait": None, "close": None,
             "editor": None, "selected": False, "reply": None, "progress": None,
             "tour": None, "propose": None, "step": None, "of": None,
-            "serve": False, "detach": False, "stop": False, "port": None, "read_only": False}
+            "serve": False, "detach": False, "stop": False, "restart": False, "all": False, "port": None, "read_only": False}
     i = 0
     while i < len(args):
         arg = args[i]
@@ -377,7 +383,7 @@ def _parse(args):
                 opts[arg[2:]] = int(args[i])
             except ValueError:
                 raise ValueError(f"{arg} needs a whole number, got {args[i]!r}")
-        elif arg in ("--serve", "--detach", "--stop"):
+        elif arg in ("--serve", "--detach", "--stop", "--restart", "--all"):
             opts[arg[2:]] = True
         elif arg == "--read-only":
             opts["read_only"] = True
@@ -429,13 +435,15 @@ def _parse(args):
         raise ValueError("--status takes one review id")
     if opts["json"] and not (opts["status"] and opts["status_id"] is not None):
         raise ValueError("--json goes with --status <id>")
-    if (opts["detach"] or opts["stop"] or opts["port"] is not None) and not opts["serve"]:
-        raise ValueError("--detach, --stop and --port go with --serve")
+    if (opts["detach"] or opts["stop"] or opts["restart"] or opts["port"] is not None) and not opts["serve"]:
+        raise ValueError("--detach, --stop, --restart and --port go with --serve")
+    if opts["all"] and not opts["stop"]:
+        raise ValueError("--all goes with --stop")
     if opts["serve"] and (opts["files"] or opts["whys"] or opts["title"] is not None or opts["timeout"] is not None
                           or not opts["wait"] or opts["selected"] or opts["step"] is not None
                           or opts["of"] is not None):
-        raise ValueError("--serve takes --port, --detach and --stop only")
-    if opts["stop"] and (opts["detach"] or opts["port"] is not None):
+        raise ValueError("--serve takes --port, --detach, --restart and --stop only")
+    if opts["stop"] and (opts["detach"] or opts["restart"] or opts["port"] is not None):
         raise ValueError("--stop takes no other option")
     if (opts["step"] is not None or opts["of"] is not None) and opts["progress"] is None:
         raise ValueError("--step and --of go with --progress")
@@ -1051,17 +1059,33 @@ def _is_last_open_row(compass_vault, request):
 
 
 def _serve(opts):
-    """`--serve`: run, start in the background, or stop the note service of the
-    project."""
+    """`--serve`: run, start in the background, restart or stop the note service
+    of the project."""
     try:
         vault = vaultlib.find_vault_root()
     except FileNotFoundError:
         sys.stderr.write("compass review: no .compass vault found\n")
         return 1
     import reviewserve
-    if opts["stop"]:
-        return reviewserve.stop_running(vault)
     import reviewmachine
+    if opts["stop"]:
+        if not opts["all"]:
+            return reviewserve.stop_running(vault)
+        running, why = reviewmachine.stop_all()
+        if why:
+            sys.stderr.write(f"compass review: {why}\n")
+            return 1
+        print("the review service stopped" if running else "no review service is running")
+        return 0
+    if opts["restart"]:
+        if not reviewmachine.is_selected():
+            sys.stderr.write(f"compass review: --restart replaces the machine's one service, which "
+                             f"{reviewmachine.SWITCH}=rust selects\n")
+            return 1
+        why = reviewmachine.restart()
+        if why:
+            sys.stderr.write(f"compass review: the service did not restart: {why}\n")
+            return 1
     if reviewmachine.is_selected():
         info = reviewmachine.start(vault)
         if info is None:
