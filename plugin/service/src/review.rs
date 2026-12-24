@@ -3,6 +3,7 @@
 //! They are the rules of `reviewlib.py`, on the reading of the review folder
 //! that `waiting` holds.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -222,17 +223,15 @@ fn split_guess(id: &str) -> Option<(&str, (usize, String))> {
 /// The id of each answer of a page, in page order, a card's own answer before
 /// its guesses.
 pub fn list_answer_ids(page: &str) -> Vec<String> {
-    let mut cards: Vec<String> = Vec::new();
+    let mut cards: HashMap<String, usize> = HashMap::new();
     let mut listed = Vec::new();
     for (tag, _) in find_tags(page, "<fieldset") {
         let Some(id) = read_answer_id(tag) else {
             continue;
         };
         let (card, number) = split_guess(&id).unwrap_or((&id, (0, String::new())));
-        let place = cards.iter().position(|held| held == card).unwrap_or_else(|| {
-            cards.push(card.to_string());
-            cards.len() - 1
-        });
+        let next = cards.len();
+        let place = *cards.entry(card.to_string()).or_insert(next);
         listed.push((place, number, id));
     }
     order::sort_by(&mut listed, |a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
@@ -297,6 +296,20 @@ mod tests {
             + r#""last": {"about": "", "choices": ["end", "other"]}}"#;
         assert_eq!(dumps(&page_fields(page), Form::Line), Some(expected));
         assert_eq!(list_answer_ids(page), ["q&1", "c", "c.g2", "c.g10", "a", "last"]);
+    }
+
+    #[test]
+    fn the_answers_of_a_page_are_listed_in_a_time_that_grows_with_their_number() {
+        let measure = |count: usize| {
+            let page: String =
+                (0..count).map(|at| format!("<fieldset data-answer-id=\"question-{at}\"></fieldset>")).collect();
+            let start = std::time::Instant::now();
+            assert_eq!(list_answer_ids(&page).len(), count);
+            start.elapsed()
+        };
+        let least = |count| (0..3).map(|_| measure(count)).min().unwrap();
+        // Ten times the questions take a hundred times as long where each is searched for in turn.
+        assert!(least(20_000) < least(2_000) * 30);
     }
 
     #[test]
