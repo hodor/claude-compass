@@ -2909,16 +2909,63 @@ def _without_removed(messages, removed):
                                         and _message_key(m) in gone)]
 
 
+def _first_keys(have, note):
+    """The author and time (`_message_key`) of the first message of each of two
+    notes that neither deleted, None for a note that has none."""
+    removed = _removed_of(have, note)
+    firsts = [next(iter(_without_removed(merge_messages([], _messages_of(n)), removed)), None) for n in (have, note)]
+    return [None if first is None else _message_key(first) for first in firsts]
+
+
+def _anchor_of(note):
+    return note["anchor"] if isinstance(note.get("anchor"), dict) else {}
+
+
 def _same_note(have, note):
     """Whether a page's note and a file's note are one note: the same first
     message that neither deleted, or, when one of them has none, the same card
     and quote."""
-    removed = _removed_of(have, note)
-    firsts = [next(iter(_without_removed(merge_messages([], _messages_of(n)), removed)), None) for n in (have, note)]
+    firsts = _first_keys(have, note)
     if None not in firsts:
-        return _message_key(firsts[0]) == _message_key(firsts[1])
-    spots = [n["anchor"] if isinstance(n.get("anchor"), dict) else {} for n in (have, note)]
-    return all(spots[0].get(k) == spots[1].get(k) for k in ("card_id", "quote"))
+        return firsts[0] == firsts[1]
+    return all(_anchor_of(have).get(k) == _anchor_of(note).get(k) for k in ("card_id", "quote"))
+
+
+def _share_words(have, note):
+    """Whether two notes have the same first message that neither deleted."""
+    first, other = _first_keys(have, note)
+    return first is not None and first == other
+
+
+def _is_same_empty_mark(have, note):
+    """Whether a file's note holds no message and marks what a page's note
+    marks: the whole anchor but `spot`, which the page works out at each save. A
+    deleted one is no mark of a note that is not deleted."""
+    def mark(n):
+        return {k: v for k, v in _anchor_of(n).items() if k != "spot"}
+
+    return (_first_keys(have, note)[0] is None and mark(have) == mark(note)
+            and (note.get("deleted") is True or have.get("deleted") is not True))
+
+
+def _find_stored(note, held, used, rules=(_share_words, _is_same_empty_mark)):
+    """The id of the first note of `held`, `{file id: note}`, that is a page's
+    note by the first of `rules` that finds one, or None. Ids in `used` are left
+    out."""
+    return next((file_id for is_same in rules for file_id, have in held.items()
+                 if file_id not in used and is_same(have, note)), None)
+
+
+def _keeps_id(note, held, given):
+    """Whether a page's note with no id of its own in the file is stored under
+    the id the page gave it: the id is not in `given`, those of the page's other
+    notes, and `held` has no note there, or this one. A note there that is this
+    one by its card and quote alone gives way to one with this note's words."""
+    have = held.get(note["id"])
+    if note["id"] in given or have is None:
+        return note["id"] not in given
+    return _share_words(have, note) or (_same_note(have, note)
+                                        and _find_stored(note, held, given, (_share_words,)) is None)
 
 
 def _fresh_note_id(taken):
@@ -2928,18 +2975,23 @@ def _fresh_note_id(taken):
 
 
 def _claim_note_ids(id_map, notes, bases, file_notes):
-    """`(notes under the file's ids, {file id: base})`. A page note whose id the
-    file holds for another note (two pages number their notes alike) is given a
-    fresh id, recorded in `id_map`."""
+    """`(notes under the file's ids, {file id: base})`. A page note that does not
+    keep its id (`_keeps_id`; two pages number their notes alike) gets the id the
+    file holds it under (`_find_stored`; `id_map` is empty for a page opened
+    before the service began), else a fresh one, recorded in `id_map`."""
     held = {n["id"]: n for n in file_notes if isinstance(n, dict) and isinstance(n.get("id"), str)}
     taken = set(held) | set(id_map.values()) | {n["id"] for n in notes}
+    given = set(id_map.values())
+    kept = {n["id"] for n in notes if n["id"] not in id_map and _keeps_id(n, held, given)}
+    used = given | kept
     claimed, claimed_bases = [], {}
     for note in notes:
         frame_id = note["id"]
         file_id = id_map.get(frame_id, frame_id)
-        if frame_id not in id_map and frame_id in held and not _same_note(held[frame_id], note):
-            file_id = _fresh_note_id(taken)
+        if frame_id not in id_map and frame_id not in kept:
+            file_id = _find_stored(note, held, used) or _fresh_note_id(taken)
             taken.add(file_id)
+            used.add(file_id)
             id_map[frame_id] = file_id
         claimed_bases[file_id] = bases.get(frame_id)
         claimed.append(note if file_id == frame_id else {**note, "id": file_id})
