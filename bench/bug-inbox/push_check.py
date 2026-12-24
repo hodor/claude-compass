@@ -23,6 +23,7 @@ what git, gh or ssh print can repeat a login, so it is read and never shown.
 """
 
 import argparse
+import itertools
 import math
 import os
 import re
@@ -34,6 +35,7 @@ import sys
 import tempfile
 from collections import namedtuple
 from pathlib import Path
+from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "plugin" / "cli"))
@@ -58,7 +60,7 @@ ADDRESS = re.compile(
 
 REFUSED = re.compile(
     r"Authentication failed for "
-    r"|could not read (?:Username|Password) for "
+    r"|could not read (?:Username|Password) for 'https://"
     r"|Permission to \S+ denied to "
     r"|Write access to repository not granted"
     r"|Permission denied \([a-z0-9,-]+\)"
@@ -73,6 +75,8 @@ NOT_JUDGED = (
     ("UNPROTECTED PRIVATE KEY FILE", "ssh ignores the key because other accounts may read its file"),
     ("Host key verification failed", "ssh does not know the host's key"),
     ("Could not resolve host", "the host is not reachable"),
+    ("agent refused operation", "the agent does not sign with a key it holds"),
+    ('Load key "', "ssh cannot read the key"),
 )
 
 CANNOT_PROMPT = "Cannot prompt because user interactivity has been disabled"
@@ -85,11 +89,15 @@ NO_AGENT_KEY = (
 
 SETTING_NAMES = r"^(credential\.(.*\.)?(helper|username)|http\.(.*\.)?extraheader)$"
 
+# Variables that name other files of settings for git.
+SETTINGS_FILES = ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM")
 # Variables that lead git to another repository, hand it the settings of a git
-# that called this program, make a program log what it does, or hold a token.
+# that called this program, make a program log what it does or colour its words,
+# or hold a token.
 DROPPED = {
     "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX",
+    "CLICOLOR_FORCE", "GH_FORCE_TTY", *SETTINGS_FILES,
     "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_NOSYSTEM",
     "GIT_CURL_VERBOSE", *TOKEN_VARIABLES,
 }
@@ -111,6 +119,7 @@ request= login=none user= place= kept=
 while IFS= read -r line; do
   line=${line%"$cr"}
   test -n "$line" || break
+  case $line in username=?*) user=asked ;; esac
   case $line in username=) ;; *) request=$request$line$nl ;; esac
 done
 printf '%s start\n' "$PUSH_CHECK_MARK" >&2
@@ -299,8 +308,9 @@ class Check:
         if not self.settings.readable:
             verdicts.append(Verdict("unknown", "git's settings cannot be read"))
         accounts = self._manager_accounts()
+        known = (*(accounts or ()), *names_in_store(self.address.host))
         for helper in dict.fromkeys((*self.settings.helpers, *STORES)):
-            names = ["", *self.settings.names, *(accounts or () if helper in STORES else ())]
+            names = ["", *self.settings.names, *(known if helper in STORES else ())]
             for name in dict.fromkeys(names):
                 verdicts.append(self._stored_in(helper, name, accounts is not None))
         for place, header in self.settings.headers:
@@ -350,14 +360,17 @@ class Check:
         if gave == "given":
             return judge(ended._replace(err=ended.err[asked.end():]), login, self.address.own), None, ""
         if gave == "elsewhere":
-            return Verdict("closed", NO_LOGIN), None, ""
+            return Verdict("unknown", f"{login}: it names another host and is not sent"), None, ""
         return None, int(code), words.strip()
 
     def _https_push(self, helper="", name="", header="", **variables):
         """A push over https with only the given helper, user name and header.
         An empty value takes out of use what the account's settings hold."""
         host, page = f"credential.https://{self.address.host}", f"http.{self.https}.extraHeader"
-        settings = [(f"{host}.helper", "", None), (f"{host}.username", "", None), (page, "", None)]
+        settings = [
+            ("credential.helper", "", None), (f"{host}.helper", "", None), (f"{host}.username", "", None),
+            (f"{host}.useHttpPath", "false", None), (page, "", None),
+        ]
         if helper:
             settings.append((f"{host}.helper", HELPER, None))
             pattern = "".join(f"[{letter}{letter.upper()}]" if letter.isalpha() else letter
@@ -409,19 +422,31 @@ class Check:
         for number, (program, adder) in enumerate(zip(self.programs["ssh"], self.programs["ssh-add"], strict=True), 1):
             login = f"a key in the agent of ssh program {number}"
             verdicts.append(self._with_ssh(program, ["-o", "IdentityFile=none", "-o", "IdentitiesOnly=no"], login))
-            keys = self._agent_keys(adder)
-            if keys is None:
-                verdicts.append(Verdict("unknown", f"the keys in the agent of ssh program {number} cannot be listed"))
-            for key in keys or ():
-                path = Path(self.scratch.folder) / "agent-key.pub"
-                path.write_text(key + "\n", encoding="utf-8", newline="\n")
-                alone = ["-F", "none", "-i", path.as_posix(), "-o", "IdentitiesOnly=yes"]
-                verdicts.append(self._with_ssh(program, alone, login))
+            named = [os.path.expandvars(os.path.expanduser(agent))
+                     for agent in self._ssh_names(program, "identityagent")
+                     if agent.lower() not in ("none", "ssh_auth_sock")]
+            for agent in ("", *named):
+                keys = self._agent_keys(adder, agent)
+                if keys is None:
+                    verdicts.append(Verdict("unknown", f"{login}: ssh-add cannot list the keys"))
+                for key in keys or ():
+                    path = Path(self.scratch.folder) / "agent-key.pub"
+                    path.write_text(key + "\n", encoding="utf-8", newline="\n")
+                    alone = ["-F", "none", "-i", path.as_posix(), "-o", "IdentitiesOnly=yes"]
+                    alone += ["-o", f'IdentityAgent="{agent}"'] if agent else []
+                    verdicts.append(self._with_ssh(program, alone, login))
         return verdicts
 
-    def _agent_keys(self, adder):
-        """The public keys in an agent, or None when ssh-add cannot tell."""
-        ended = run([*adder, "-L"], self.limit) if adder else None
+    def _ssh_names(self, program, setting):
+        """What ssh's own settings give for `setting` and this host."""
+        ended = run([*program, "-G", f"git@{self.address.host}"], self.limit)
+        lines = [line.strip().partition(" ") for line in ended.out.split("\n")]
+        return [value for name, _, value in lines if name.lower() == setting and value]
+
+    def _agent_keys(self, adder, agent):
+        """The public keys in an agent, or None when ssh-add cannot tell. With
+        no `agent`, ssh-add asks the one it finds itself."""
+        ended = run([*adder, "-L"], self.limit, **({"SSH_AUTH_SOCK": agent} if agent else {})) if adder else None
         if ended and ended.code == 0:
             return [line.strip() for line in ended.out.split("\n") if line.strip()]
         if ended and any(words in ended.out + ended.err for words in NO_AGENT_KEY):
@@ -435,6 +460,11 @@ class Check:
             return [Verdict("unknown", "the .ssh folder cannot be read")]
         if keys and not self.programs["ssh"]:
             return [Verdict("unknown", "no ssh program is found")]
+        named = {Path(name).expanduser() for program in self.programs["ssh"]
+                 for name in self._ssh_names(program, "identityfile")}
+        for path in sorted(path for path in named if path.is_file() and path.parent != Path.home() / ".ssh"):
+            holds = holds_private_key(path)
+            (unreadable if holds is None else keys).extend([path] if holds is not False else [])
         alone = ["-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none"]
         return [
             Verdict("unknown", f"the file {ascii(path.name)} cannot be read") for path in unreadable
@@ -444,8 +474,10 @@ class Check:
         ]
 
     def _with_ssh(self, program, options, login):
-        """Try with one ssh program, which leaves known_hosts and the agent as they are."""
-        keep = ["-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no", "-o", "AddKeysToAgent=no"]
+        """Try with one ssh program, over a connection of its own, which leaves
+        known_hosts and the agent as they are."""
+        keep = ["-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no", "-o", "AddKeysToAgent=no",
+                "-o", "ControlMaster=no", "-o", "ControlPath=none"]
         command = shlex.join([*program, "-o", "BatchMode=yes", *keep, *options])
         return judge(self.scratch.dry_run_push(self.ssh, GIT_SSH_COMMAND=command), login, self.address.own)
 
@@ -455,15 +487,36 @@ def private_keys(folder):
     key, and the files that cannot be read."""
     keys, unreadable = [], []
     for path in sorted(folder.iterdir()) if folder.is_dir() else ():
-        if not path.is_file():
-            continue
-        try:
-            with open(path, "rb") as handle:
-                if b"PRIVATE KEY-----" in handle.readline(200):
-                    keys.append(path)
-        except OSError:
+        holds = holds_private_key(path) if path.is_file() else False
+        if holds is None:
             unreadable.append(path)
+        elif holds:
+            keys.append(path)
     return keys, unreadable
+
+
+def holds_private_key(path):
+    """True when the first line of the file says so, None when it cannot be read."""
+    try:
+        with open(path, "rb") as handle:
+            return b"PRIVATE KEY-----" in handle.readline(200)
+    except OSError:
+        return None
+
+
+def names_in_store(host):
+    """The user names that the files of `git credential-store` hold for `host`.
+    The helper itself gives the first of them only."""
+    config = os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"
+    names = []
+    for path in (Path.home() / ".git-credentials", Path(config) / "git" / "credentials"):
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").split("\n")
+        except OSError:
+            continue
+        entries = [re.match(r"https://([^:@/]+):[^@/]*@([^/]+)", line) for line in lines]
+        names += [unquote(entry[1]) for entry in entries if entry and entry[2].strip().lower() == host.lower()]
+    return names
 
 
 def shell_words(helper):
@@ -484,10 +537,12 @@ def covers(place, host):
 
 
 def account_settings(git, limit):
-    """The Settings git reads in this repository and in its .compass folder."""
+    """The Settings git reads in this repository and in its .compass folder,
+    from the usual files and from the files the environment names."""
     found, readable = {"helper": [], "username": [], "extraheader": []}, True
-    for folder in (ROOT, ROOT / ".compass"):
-        ended = run([*git, "-C", str(folder), "config", "-z", "--get-regexp", SETTING_NAMES], limit)
+    files = {name: os.environ[name] for name in SETTINGS_FILES if name in os.environ}
+    for folder, variables in itertools.product((ROOT, ROOT / ".compass"), ({}, files) if files else ({},)):
+        ended = run([*git, "-C", str(folder), "config", "-z", "--get-regexp", SETTING_NAMES], limit, **variables)
         # Exit code 1 means that no setting has such a name.
         if ended.code not in (0, 1) and (ended.fault or folder.is_dir()):
             readable = False
@@ -504,19 +559,21 @@ def find_programs():
     """git, gh and every different ssh program, with the one that Git for
     Windows brings, which git uses even when it is not on PATH, and the ssh-add
     in the folder of each."""
-    git = shutil.which("git")
-    found = [shutil.which("ssh", path=folder) for folder in os.get_exec_path() if folder]
+    def find(name, folders):
+        # With a folder in the name, `which` leaves the working folder out.
+        return list(filter(None, (shutil.which(os.path.join(folder, name)) for folder in folders if folder)))
+
+    git, gh, found = (find(name, os.get_exec_path()) for name in ("git", "gh", "ssh"))
     if git:
-        found += [shutil.which("ssh", path=str(above / "usr" / "bin")) for above in Path(git).resolve().parents[:3]]
+        found += find("ssh", [above / "usr" / "bin" for above in Path(git[0]).resolve().parents[:3]])
     different = {}
-    for path in filter(None, found):
+    for path in found:
         different.setdefault(os.path.normcase(os.path.realpath(path)), Path(path).as_posix())
     return {
-        "git": [git or "git"],
-        "gh": [shutil.which("gh") or "gh"],
+        "git": (git or ["git"])[:1],
+        "gh": (gh or ["gh"])[:1],
         "ssh": [[path] for path in different.values()],
-        "ssh-add": [[adder] if adder else None for adder in (
-            shutil.which("ssh-add", path=str(Path(path).parent)) for path in different.values())],
+        "ssh-add": [find("ssh-add", [Path(path).parent]) or None for path in different.values()],
     }
 
 
