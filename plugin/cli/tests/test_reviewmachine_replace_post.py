@@ -1,11 +1,12 @@
 """A newer copy of Compass takes the machine's review service over while pages,
 waits, sends, stops and other clients are at work, and when a part of the
-takeover fails.
+takeover fails; and the list of projects that the service after it reads.
 
 Every install is this checkout in a scratch folder with a binary of a chosen
 code stamp, on a scratch Compass home and scratch ports, with invented vaults.
 Where a client has to die or fail at one step, it runs as a process of its own
-with that step replaced.
+with that step replaced. Where no process adds to a rule, a fake service and a
+written machine record stand for one.
 
 Adversarial themes: a message acknowledged by the old service and lost by the
 new one; two services after a race or a killed client; a project that a slow
@@ -36,6 +37,7 @@ import reviewlib  # noqa: E402
 import reviewmachine  # noqa: E402
 import reviewpost  # noqa: E402
 import reviewserve  # noqa: E402
+from tests import servicectl  # noqa: E402
 from tests.test_review_notes import make_note  # noqa: E402
 from tests.test_review_serve import http_request  # noqa: E402
 from tests.test_review_serve_projects import is_taken, proves, wait_until  # noqa: E402
@@ -44,7 +46,9 @@ from tests.test_reviewmachine import (  # noqa: E402,F401
     MACHINE_RECORD,
     NO_WINDOW,
     FakeService,
+    end,
     finished_pid,
+    is_lock_held,
     list_services,
     world,
 )
@@ -275,7 +279,6 @@ def test_restart_starts_a_service_when_the_recorded_one_ends_without_taking_the_
     threading.Thread(target=ending.wait, daemon=True).start()
     fake = FakeService(record["secret"], status=status, ends=False)
     record.update(pid=ending.pid, port=fake.port)
-    record.pop("handover", None)
     (world.home / MACHINE_RECORD).write_text(json.dumps(record), encoding="utf-8")
     try:
         done = world.run(vault, "--serve", "--restart", script=current.script)
@@ -317,11 +320,10 @@ def test_an_ended_service_whose_starter_has_not_read_its_exit_counts_as_ended(wo
 # -- a folder that does not answer at the handover ------------------------------
 
 @pytest.mark.skipif(sys.platform != "win32", reason="the folder that does not answer is a link to a dead share")
-@pytest.mark.parametrize("handovers", [1, 2], ids=["one handover", "a second before it was attached"])
-def test_a_folder_that_answers_late_is_served_again_without_a_command(world, current, handovers):
+def test_a_folder_that_answers_late_is_served_again_without_a_command(world, current):
     """Adversarial where: a project whose folder does not answer while the new
-    service attaches the list is given up for good, or a second handover drops
-    it from the list, or it holds up the other projects."""
+    service attaches the list is given up for good, or it holds up the other
+    projects."""
     slow = world.project("alpha")
     others = [world.project(name) for name in ("beta", "gamma", "delta", "epsilon")]
     mine = serve(world, slow, current)
@@ -334,9 +336,6 @@ def test_a_folder_that_answers_late_is_served_again_without_a_command(world, cur
         serve(world, others[0], current)
         for info in theirs:
             assert wait_until(lambda: is_served(info), 6), f"port {info['port']} waits for the slow folder"
-        if handovers == 2:
-            hand_over(world)
-            serve(world, others[0], current)
         time.sleep(3)
     finally:
         if folder.is_symlink():
@@ -349,35 +348,26 @@ def test_a_folder_that_answers_late_is_served_again_without_a_command(world, cur
 
 # -- a stop in the moment of a handover -----------------------------------------
 
-@pytest.mark.parametrize("moment, words", [
-    ("ended", ("--stop",)),
-    ("waiting", ("--stop",)),
-    ("waiting", ("--stop", "--all")),
-], ids=["project, after the old process ended", "project, while it waits", "all, while it waits"])
-def test_a_stop_in_a_handover_ends_the_service_or_says_that_it_runs(world, current, moment, words):
-    """Adversarial where: the stop finds no service to ask, or asks one that is
-    about to end, exits 0, and the successor serves the project again."""
+@pytest.mark.parametrize("words", [("--stop",), ("--stop", "--all")], ids=["project", "all"])
+def test_a_stop_in_a_handover_ends_the_service_or_says_that_it_runs(world, current, words):
+    """Adversarial where: the stop asks a service that is about to end, exits 0,
+    and the successor serves the project again."""
     first, second, slow = (world.project(name) for name in ("alpha", "beta", "slow"))
     one = serve(world, first, current)
     serve(world, second, current)
-    holder = caller = None
+    main = main_info(world)
+    port = free_start_port(1)
+    holder = reviewserve.open_listener(port)
     try:
-        if moment == "ended":
-            hand_over(world)
-        else:
-            main = main_info(world)
-            port = free_start_port(1)
-            holder = reviewserve.open_listener(port)
-            reviewserve.write_info(slow, {"port": port, "pid": finished_pid(), "secret": SECRET})
-            caller = threading.Thread(target=attach_status, args=(main, slow), daemon=True)
-            caller.start()
-            time.sleep(0.5)
-            ask_handover(main)
+        reviewserve.write_info(slow, {"port": port, "pid": finished_pid(), "secret": SECRET})
+        caller = threading.Thread(target=attach_status, args=(main, slow), daemon=True)
+        caller.start()
+        time.sleep(0.5)
+        ask_handover(main)
 
         done = world.run(first, "--serve", *words, script=current.script)
 
-        if caller:
-            caller.join(20)
+        caller.join(20)
         if "--all" in words:
             stopped = not wait_until(lambda: list_services(world.base) != [], 3)
         else:
@@ -385,8 +375,7 @@ def test_a_stop_in_a_handover_ends_the_service_or_says_that_it_runs(world, curre
             stopped = not wait_until(lambda: proves(one["port"], one["secret"]), 4)
         assert stopped or done.returncode != 0, (done.returncode, done.stdout, done.stderr)
     finally:
-        if holder:
-            holder.close()
+        holder.close()
 
 
 # -- a proof without a nonce ----------------------------------------------------
@@ -423,3 +412,291 @@ def test_a_proof_without_a_nonce_counts_only_for_a_running_recorded_process(worl
 
     assert status == expected
     assert (reviewserve.read_info(vault)["port"] == program.server_address[1]) is alive
+
+
+# -- a binary that failed is held back ------------------------------------------
+
+def read_failure_note(world):
+    return json.loads((world.home / reviewmachine.FAILURE_NAME).read_text(encoding="utf-8"))
+
+
+def write_failure_note(world, note):
+    (world.home / reviewmachine.FAILURE_NAME).write_text(json.dumps(note), encoding="utf-8")
+
+
+def test_a_binary_that_failed_is_tried_again_only_after_an_hour_or_by_restart(world, copies):
+    """Adversarial where: the note of the failure is cleared when an older copy
+    starts a service, so every send tries the binary again; an old note holds it
+    back for good; or `--restart` obeys the hold."""
+    old, new = copies("base", stamped("base")), copies("later", stamped("later"))
+    broken = copies("unrunnable", stamped("later"))
+    make_unrunnable(broken)
+    vault = world.project("alpha")
+    serve(world, vault, old)
+    serve(world, vault, broken)
+    first = read_failure_note(world)
+
+    hand_over(world)
+    running = serve(world, vault, old)
+    after = serve(world, vault, broken)
+
+    assert after["pid"] == running["pid"] and read_failure_note(world)["id"] == first["id"]
+
+    write_failure_note(world, {**first, "at": first["at"] - 3601})
+    serve(world, vault, broken)
+
+    assert read_failure_note(world)["id"] != first["id"], "no new try after an hour"
+    assert reviewpost.is_alive(running["pid"])
+
+    write_failure_note(world, {**first, "build": new.sha, "at": time.time()})
+    held_back = serve(world, vault, new)
+
+    assert held_back["pid"] == running["pid"], "the noted binary was tried within the hour"
+    restarted = serve(world, vault, new, "--restart")
+    assert restarted["pid"] != running["pid"] and image_sha(restarted["pid"]) == new.sha, restarted
+
+
+# -- a machine record and a service written by hand -----------------------------
+
+def write_machine(world, pid, port, **extra):
+    """A machine record of a copy older than any build, with `extra` in it."""
+    record = {"pid": pid, "port": port, "secret": SECRET, "protocol": 0,
+              "stamp": {"commit": "0" * 40, "time": 1, "edited": ""}, **extra}
+    (world.home / MACHINE_RECORD).write_text(json.dumps(record), encoding="utf-8")
+
+
+def list_handed_on(world):
+    """The vaults the machine record hands on, each as this system compares
+    paths."""
+    return {os.path.normcase(vault) for vault, _ in world.record().get("handover", [])}
+
+
+def name_vaults(*vaults):
+    return {os.path.normcase(str(vault.resolve())) for vault in vaults}
+
+
+@pytest.fixture
+def fakes():
+    """`fakes(status)`: a fake service that proves `SECRET`."""
+    made = []
+
+    def make(status):
+        made.append(FakeService(SECRET, status=status, ends=False))
+        return made[-1]
+
+    yield make
+    for fake in made:
+        fake.close()
+
+
+@pytest.mark.parametrize("act", ["send", "restart"])
+def test_the_start_lock_is_free_while_the_new_binary_is_tried(world, monkeypatch, fakes, act):
+    """Adversarial where: the binary is run under the start lock, so a slow scan
+    of it holds up the send of every other project."""
+    write_machine(world, os.getpid(), fakes(503).port)
+    held = []
+
+    def check():
+        held.append(is_lock_held(world.home / reviewmachine.LOCK_NAME))
+        return "invented failure"
+
+    monkeypatch.setattr(reviewmachine, "_check_copy", check)
+
+    if act == "send":
+        assert reviewmachine._reach_service()[0]["pid"] == os.getpid()
+    else:
+        assert reviewmachine.restart() == "invented failure"
+
+    assert held == [False], held
+
+
+@pytest.mark.parametrize("looks, ended", [([False, True], False), ([False, False], True)],
+                         ids=["one look fails", "no look finds the binary"])
+def test_one_failed_look_at_a_running_process_is_not_its_end(monkeypatch, looks, ended):
+    """Adversarial where: a process image that cannot be read once makes a live
+    service count as ended, and a second one is started."""
+    seen = iter(looks)
+    monkeypatch.setattr(reviewmachine, "_is_service_process", lambda pid: next(seen, looks[-1]))
+
+    assert reviewmachine.wait_for_end(os.getpid(), True, 0.3) is ended
+
+
+def test_the_record_is_read_when_the_first_read_meets_a_file_in_use(world, monkeypatch):
+    """Adversarial where: a read that meets the record being replaced says there
+    is no service, and a second one is started."""
+    write_machine(world, os.getpid(), 40000)
+    real, refused = Path.read_text, []
+
+    def read_text(path, *args, **kwargs):
+        if path.name == reviewmachine.RECORD_NAME and not refused:
+            refused.append(path)
+            raise PermissionError(13, "invented: the file is in use")
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+
+    record = reviewmachine._read_record()
+
+    assert refused and record and record["pid"] == os.getpid(), record
+
+
+@pytest.mark.parametrize("status", [403, 503])
+def test_a_stop_refused_by_a_service_that_stays_says_it_did_not_answer(world, monkeypatch, capsys, fakes, status):
+    """Adversarial where: the refusal of a service that changes hands is told as
+    a wrong secret, or as a stop that was done."""
+    vault = world.project("alpha")
+    fake = fakes(status)
+    reviewserve.write_info(vault, {"port": fake.port, "pid": os.getpid(), "secret": SECRET})
+    monkeypatch.setattr(reviewmachine, "_is_service_process", lambda pid: True)
+    monkeypatch.setattr(reviewserve, "STOP_SECONDS", 0.3)
+
+    code = reviewserve.stop_running(vault)
+
+    said = capsys.readouterr()
+    assert code == 1 and "did not answer" in said.err, (code, said.out, said.err)
+    assert "did not accept" not in said.err
+
+
+# -- a stop of a project that is only listed ------------------------------------
+
+def test_a_stop_with_no_service_takes_the_project_off_the_list(world):
+    """Adversarial where: nothing answers for a listed project, the stop says
+    that nothing runs, and the next start serves it; or the stop drops the other
+    projects from the list."""
+    vault, other = world.project("alpha"), world.project("beta")
+    write_machine(world, finished_pid(), 40000,
+                  handover=[[str(vault.resolve()), 40001], [str(other.resolve()), 40002]])
+
+    assert reviewserve.stop_running(vault) == 0
+
+    assert list_handed_on(world) == name_vaults(other)
+
+
+def test_a_stop_of_a_listed_project_that_cannot_be_attached_says_it_waits(world, capsys, fakes):
+    """Adversarial where: the service answers the attach 503 and the stop exits
+    0, though the project is served later."""
+    vault = world.project("alpha")
+    write_machine(world, os.getpid(), fakes(503).port, handover=[[str(vault.resolve()), 40001]])
+
+    code = reviewserve.stop_running(vault)
+
+    said = capsys.readouterr().err
+    assert code == 1 and "still waits for the review service" in said, (code, said)
+    assert list_handed_on(world) == name_vaults(vault)
+
+
+def test_a_stop_of_a_listed_project_that_another_service_holds_stops_that_one(world, monkeypatch, fakes):
+    """Adversarial where: the attach is answered 409 and the stop reports on the
+    machine's service while the service that holds the project runs on."""
+    vault = world.project("alpha")
+    write_machine(world, os.getpid(), fakes(409).port, handover=[[str(vault.resolve()), 40001]])
+    holder = fakes(200)
+    reviewserve.write_info(vault, {"port": holder.port, "pid": os.getpid(), "secret": SECRET})
+    monkeypatch.setattr(reviewserve, "STOP_SECONDS", 0.3)
+
+    assert reviewmachine.stop_listed(vault) == 0
+
+    assert holder.posts == ["/stop"], holder.posts
+
+
+def test_a_stop_of_a_listed_project_attaches_it_and_stops_it(world, current):
+    """Adversarial where: the running service has not attached a listed project
+    yet, the stop finds no service of its own, and the project is served
+    later."""
+    vault = world.project("beta")
+    serve(world, world.project("alpha"), current)
+    port = free_start_port(1)
+    reviewserve.write_info(vault, {"port": port, "pid": finished_pid(), "secret": SECRET})
+    change_record(world, lambda record: record.setdefault("handover", []).append([str(vault.resolve()), port]))
+
+    done = world.run(vault, "--serve", "--stop", script=current.script)
+
+    assert done.returncode == 0, (done.returncode, done.stdout, done.stderr)
+    assert not wait_until(lambda: proves(port, SECRET), 2), "the stopped project is served"
+    assert wait_until(lambda: not (list_handed_on(world) & name_vaults(vault)), 2), world.record()
+
+
+# -- the list the next service reads --------------------------------------------
+
+@pytest.mark.parametrize("handovers", [1, 2], ids=["one handover", "a second before it was attached"])
+def test_an_away_folder_is_served_again_and_a_moved_project_is_dropped(world, current, handovers):
+    """Adversarial where: the folder above a project is away at the handover and
+    the project is dropped for good, at once or at a second handover; or a
+    project whose own folder was moved is kept and served when it returns."""
+    away, moved = world.project("disk/alpha"), world.project("kept/beta")
+    other = world.project("gamma")
+    mine, gone = serve(world, away, current), serve(world, moved, current)
+    serve(world, other, current)
+    listed = name_vaults(away, other)
+    moves = [(world.base / "disk", world.base / "disk.away"),
+             (world.base / "kept" / "beta", world.base / "kept" / "beta.moved")]
+    hand_over(world)
+    for here, there in moves:
+        here.rename(there)
+    try:
+        for _ in range(handovers - 1):
+            serve(world, other, current)
+            hand_over(world)
+        serve(world, other, current)
+        assert wait_until(lambda: list_handed_on(world) == listed, 8), (list_handed_on(world), listed)
+    finally:
+        for here, there in moves:
+            there.rename(here)
+
+    assert wait_until(lambda: is_served(mine), 20), f"port {mine['port']} is not served after the folder came back"
+    assert read_address(away) == (mine["port"], mine["secret"])
+    assert not proves(gone["port"], gone["secret"]), "the moved project came back"
+
+
+def test_a_project_stopped_after_a_client_attached_it_stays_stopped(world, current):
+    """Adversarial where: a client attaches a project that the service still
+    waits to attach, the wait is not given up, and its next try serves the
+    project again after the stop."""
+    vault, other = world.project("disk/alpha"), world.project("beta")
+    mine = serve(world, vault, current)
+    serve(world, other, current)
+    disk, there = world.base / "disk", world.base / "disk.away"
+    hand_over(world)
+    disk.rename(there)
+    try:
+        serve(world, other, current)
+        # The tries come 1, 3 and 7 s after the start.
+        time.sleep(3.5)
+    finally:
+        there.rename(disk)
+
+    serve(world, vault, current)
+    serve(world, vault, current, "--stop")
+
+    assert not wait_until(lambda: proves(mine["port"], mine["secret"]), 6), "the stopped project is served again"
+    assert not (list_handed_on(world) & name_vaults(vault)), world.record()
+
+
+def test_a_killed_service_loses_no_project_and_brings_back_no_stopped_one(world, current):
+    """Adversarial where: the record names the projects only at a handover, so a
+    killed service takes them with it, or a stop is written too late and the
+    next service serves the project again."""
+    vaults = [world.project(name) for name in ("alpha", "beta", "gamma", "stopped")]
+    infos = [serve(world, vault, current) for vault in vaults]
+    time.sleep(0.5)
+    serve(world, vaults[-1], current, "--stop")
+
+    end(world.record()["pid"])
+    serve(world, vaults[0], current)
+
+    for vault, info in zip(vaults[:-1], infos[:-1]):
+        assert wait_until(lambda: is_served(info), 5), f"{vault.parent.name} is not served on {info['port']}"
+        assert read_address(vault) == (info["port"], info["secret"])
+    assert not wait_until(lambda: proves(infos[-1]["port"], infos[-1]["secret"]), 2), "a stopped project came back"
+
+
+def test_a_service_that_can_attach_none_of_its_list_ends_after_the_release_time(world):
+    """Adversarial where: an inherited project that cannot be attached keeps a
+    service with no project running, and listed, for ever."""
+    write_machine(world, finished_pid(), 40000,
+                  handover=[[str(world.base / "nowhere" / "project" / ".compass"), 40001]])
+
+    info = servicectl.start_service(world.home, ["--idle-release-seconds", "1"])
+
+    assert wait_until(lambda: not world.record().get("handover"), 8), world.record()
+    assert wait_until(lambda: info["pid"] not in list_services(world.base), 8), "the service stays"
