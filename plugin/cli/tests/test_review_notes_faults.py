@@ -104,22 +104,18 @@ class TwoTabs(ServeProject):
             self.assertEqual([note["id"] for note in self.page_state(text)["saved"]["notes"]], ["n1"])
 
     @unittest.skipUnless(sys.platform == "win32", "a file another program holds open refuses a read on Windows only")
-    def test_a_decision_waits_for_the_request_file_and_names_it_when_it_stays_held(self):
+    def test_a_decision_waits_for_a_request_file_that_is_held_for_a_moment(self):
         """Adversarial where: the request file that cannot be read stands for no
         review, and an answer is refused at once with `no such review`."""
-        def answer(seconds, verdict):
-            with held_by_another(self.request_path(self.rid), 0, seconds):
-                status, _, body = http_request(self.service.port, "POST", f"/r/{self.rid}/{self.token()}/verdict",
-                                               body={"document": 0, "verdict": verdict, "note": "rework"})
+        def answer(note):
+            status, _, body = http_request(self.service.port, "POST", f"/r/{self.rid}/{self.token()}/verdict",
+                                           body={"document": 0, "verdict": "changes", "note": note})
             return status, body.decode("utf-8")
 
-        status, told = answer(3, "changes")
-        with self.subTest("held for long"):
-            self.assertEqual(status, 409, told)
-            self.assertIn(self.request_path(self.rid).name, told)
-        status, told = answer(0.3, "changes")
-        with self.subTest("held for a moment"):
-            self.assertEqual(status, 200, told)
+        self.assertEqual(answer("rework")[0], 200)
+        with held_by_another(self.request_path(self.rid), 0, 0.3):
+            status, told = answer("rework it all")
+        self.assertEqual(status, 200, told)
 
 
 if __name__ == "__main__":

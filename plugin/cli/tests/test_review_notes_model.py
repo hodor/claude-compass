@@ -212,8 +212,8 @@ class Walk:
 
     def __init__(self, host, seed, pages=None, older=None, steps=STEPS, bare=True, at_once=False):
         """With `bare` False Compass writes to no mark without words, no page shows such
-        a mark of its own to be judged at the end, each mark has a quote of its own, and no
-        message is deleted beside an older page, which knows a note by its first message:
+        a mark of its own to be judged at the end, and beside an older page, which knows a note by its card,
+        its quote and its first message, each mark has a quote and no message is deleted:
         `test_review_notes_faults.py` and `test_notes.js` hold cases left out. With `at_once` each note has its words from its first save."""
         self.host, self.rng, self.steps = host, random.Random(seed), steps
         self.bare, self.at_once = bare, at_once
@@ -274,10 +274,10 @@ class Walk:
         return note
 
     def draw(self, page):
-        uid = f"u{self.next()}"
+        uid, plain = f"u{self.next()}", not self.bare and any(p.older for p in self.pages)
         ids = [int(n["id"][1:]) for n in page.notes]
         note = {"id": f"n{max(ids, default=0) + 1}", "kind": "note", "uid": uid, "resolved": False, "deleted": False,
-                "messages": [], "anchor": {"card_id": "c1", "quote": self.rng.choice(("" if self.bare else uid, uid)),
+                "messages": [], "anchor": {"card_id": "c1", "quote": self.rng.choice((uid if plain else "", uid)),
                                            "share": {"x": self.next(), "y": 0, "w": 1, "h": 1}}}
         page.notes.append(note)
         self.log[-1] += f" {note['id'], uid}"
