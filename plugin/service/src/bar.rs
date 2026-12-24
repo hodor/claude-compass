@@ -598,11 +598,11 @@ fn limit(words: &Value, key: &str) -> usize {
 }
 
 /// Appends the first `most` characters of the held string `text` as markup, as
-/// `html.escape` writes them. Half of a surrogate pair is the replacement
-/// character.
+/// `html.escape` writes them. Half of a surrogate pair is a `?`, as in the
+/// answers of `reviewserve.py`.
 fn escape_into(out: &mut String, text: &str, most: usize) {
     for code in codes(text).take(most) {
-        match char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER) {
+        match char::from_u32(code).unwrap_or('?') {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
