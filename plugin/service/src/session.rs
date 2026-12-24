@@ -53,7 +53,7 @@ pub fn message_key(message: &Value) -> Mark {
     let part = |name| message.get(name).filter(|value| is_true(value));
     match (part("author"), part("at")) {
         (Some(author), Some(at)) => {
-            mark(&format!("[{}, {}]", dump(Some(author), Form::Line), dump(Some(at), Form::Line)))
+            mark(&format!("[{}, {}]", dump(Some(author), Form::Sorted), dump(Some(at), Form::Sorted)))
         }
         _ => mark(&dump(Some(message), Form::Sorted)),
     }

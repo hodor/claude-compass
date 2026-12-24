@@ -8,6 +8,7 @@ twice by a service that starts anew.
 """
 
 import contextlib
+import datetime
 import hashlib
 import json
 import random
@@ -198,6 +199,24 @@ def test_a_held_record_is_saved_once_it_is_free_or_left_as_it_was(open_side, pro
     with held_by_another(record_of(side, 1), share, 4):
         answer = side.ask("POST", side.bar(ids[1], "/record"), body)
     assert (answer.status, record_of(side, 1).read_bytes()) == (503, b"# Record\n"), words(answer)
+    assert leftovers(side) == []
+
+
+@WINDOWS_ONLY
+def test_a_record_save_that_waited_sees_the_send_made_meanwhile(open_side, project):
+    """Adversarial where: the folder is listed before the wait for the record, so
+    the text is saved while Compass works on a send."""
+    side, (rid,) = open_answered(open_side, project)
+    body = {"document": 0, "text": "# Mine\n", "base": hashlib.sha256(b"# Record\n").hexdigest()}
+    with held_by_another(record_of(side, 0), 0, 0.6):
+        thread, answers = in_thread(lambda: side.ask("POST", side.bar(rid, "/record"), body))
+        time.sleep(0.2)
+        send = {"id": rid, "n": 1, "index": PAGE, "file": "specs/d0.html", "at": datetime.datetime.now(datetime.timezone.utc).isoformat()}
+        side.put(f".compass/tmp/review/{rid}.send.1.json", json.dumps(send), time.time_ns())
+    thread.join()
+    if side.name == "rust":
+        assert (answers[0].status, words(answers[0])) == (409, "Compass is working on your send")
+        assert record_of(side, 0).read_bytes() == b"# Record\n"
     assert leftovers(side) == []
 
 

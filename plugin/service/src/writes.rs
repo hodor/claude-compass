@@ -381,7 +381,8 @@ fn copy(value: &Value) -> Value {
 /// Adds to `messages` those of `others` that it does not hold, and puts all in
 /// the order of their times.
 fn merge_messages(messages: &mut Vec<Value>, others: &[Value]) {
-    let mut seen: HashSet<Mark> = messages.iter().map(message_key).collect();
+    let held = messages.iter().filter(|message| matches!(message, Value::Dict(_)));
+    let mut seen: HashSet<Mark> = held.map(message_key).collect();
     for message in others {
         if matches!(message, Value::Dict(_)) && seen.insert(message_key(message)) {
             messages.push(copy(message));
@@ -598,13 +599,15 @@ impl<'a> Names<'a> {
         taken.extend(held.keys().chain(given.keys()).cloned());
         let numbers = taken.iter().filter_map(|id| read_number(id.strip_prefix('n')?)?.1.parse::<u64>().ok());
         let mut number = numbers.max().unwrap_or(0);
-        // The id of the first note of the file that is `note` by `is_one`. Of notes
-        // with one id only the last counts, the one that a merge changes.
+        // The notes of the file by their ids, in the order the ids first come. Of
+        // notes with one id the last counts, the one that a merge changes.
+        let mut listed = HashSet::new();
+        let ids = notes.iter().filter_map(id_of).filter(|id| !id.is_empty() && listed.insert(*id));
+        let named: Vec<(&str, &Value)> = ids.filter_map(|id| Some((id, &notes[*held.get(id)?]))).collect();
+        // The id of the first of them that is `note` by `is_one`.
         let find = |note: &Value, used: &HashSet<&str>, is_one: fn(&Value, &Value) -> bool| {
-            let named = notes.iter().enumerate().filter_map(|(at, have)| Some((id_of(have)?, at, have)));
-            let mut free =
-                named.filter(|(id, at, _)| !id.is_empty() && held.get(*id) == Some(at) && !used.contains(id));
-            free.find(|(_, _, have)| is_one(have, note)).map(|(id, ..)| id)
+            let mut free = named.iter().filter(|(id, _)| !used.contains(id));
+            free.find(|(_, have)| is_one(have, note)).map(|(id, _)| *id)
         };
         let is_told = self.origin.loaded.is_some();
         let keeps = |id: &str, note: &Value| {
@@ -1518,6 +1521,25 @@ mod tests {
         assert_eq!(list_added(&held, &[make_note("n1", 5)]), [pair("n1", "n0")]);
         let held = [make_note("n1", 1), make_note("n0", 3), make_note("n18446744073709551615", 2)];
         assert_eq!(list_added(&held, &[make_note("n1", 5)]), [pair("n1", "n2")]);
+    }
+
+    #[test]
+    fn the_first_place_of_an_id_and_its_last_note_count() {
+        let mark = |id: &str| read(&format!(r#"{{"id": "{id}", "anchor": {{"card_id": "d"}}, "messages": []}}"#));
+        let held = [make_note("n1", 1), mark("n3"), mark("n2"), mark("n3")];
+        assert_eq!(list_added(&held, &[mark("n1")]), [pair("n1", "n3")]);
+    }
+
+    #[test]
+    fn a_held_value_that_is_no_message_hides_none() {
+        let mut messages = vec![read(r#"["human", "T"]"#)];
+        let sent = [read(r#"{"author": "human", "at": "T", "text": "x"}"#)];
+        merge_messages(&mut messages, &sent);
+        merge_messages(&mut messages, &sent);
+        assert_eq!(messages.len(), 2);
+        let mut messages = vec![read(r#"{"author": {"a": 1, "b": 2}, "at": "T"}"#)];
+        merge_messages(&mut messages, &[read(r#"{"author": {"b": 2, "a": 1}, "at": "T"}"#)]);
+        assert_eq!(messages.len(), 1);
     }
 
     #[test]

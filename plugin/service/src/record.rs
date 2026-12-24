@@ -117,9 +117,17 @@ pub fn save(call: &mut Call<'_>) -> Result<String, Fault> {
     let Some(text) = codes(text).map(char::from_u32).collect::<Option<String>>() else {
         return refuse(400, "the text is not valid Unicode");
     };
+    let mut saving = None;
     answer_review(files, &name, false, &mut |reader| {
         let record = find_record(reader, &request, position)?;
-        let _saving = Saving::take(&record)?;
+        if saving.is_none() {
+            let begun = Instant::now();
+            saving = Some(Saving::take(&record)?);
+            if begun.elapsed() >= REST {
+                // The folder is listed again, with the turn kept.
+                reader.waited = Some(format!("{} is held open by another process", name_of(&record)));
+            }
+        }
         reader.decide();
         if reader.compass_works(&name) {
             return refuse(409, "Compass is working on your send");
