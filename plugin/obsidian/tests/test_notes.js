@@ -3024,6 +3024,27 @@ describe("layer adversarial: nothing the human wrote is lost", () => {
     assert.deepEqual(savedNote(ctx, id).messages.map((m) => m.text), ["my words", "more"]);
   });
 
+  it("clears a draft it took over when another tab said it, and never text typed here", () => {
+    /** Adversarial where: the same words are said once more by the Send of this tab, or words typed
+     *  here, the same or others, are gone. */
+    const words = "half typed";
+    const open = () => startLayer({ options: { saved: { drafts: { n1: words }, status: null, tour: [], notes: [
+      { id: "n1", kind: "note", anchor: { card_id: "c1", quote: "" }, resolved: false, deleted: false, messages: [msg("human", "one", -500)] }] } } });
+    const hear = (ctx, author, text) => ctx.layer.receive({ type: "replies", notes: [replyTo("n1", [msg("human", "one", -500), msg(author, text, 3600)])] });
+    const left = (type, author, text) => {
+      const ctx = open();
+      openNote(ctx, "n1");
+      if (type !== null) kit.type(textareaOf(ctx, "n1"), type);
+      hear(ctx, author, text);
+      return textareaOf(ctx, "n1").value;
+    };
+    assert.equal(left(null, "human", words), "");
+    assert.equal(left(words, "human", words), words, "typed here again");
+    assert.equal(left("half typed, more", "human", words), "half typed, more");
+    assert.equal(left(null, "human", "other words"), words);
+    assert.equal(left(null, "compass", words), words);
+  });
+
   it("does not take a move proposed for another page's note under the id of its own", () => {
     /** Adversarial where: the note told first is left out as another page's, and the move proposed for
      *  it comes in a message that names only the id. */
