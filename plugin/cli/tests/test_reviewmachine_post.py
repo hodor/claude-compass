@@ -475,12 +475,17 @@ def test_an_unconfirmed_release_is_not_reported_and_the_next_send_repairs_it(wor
     post, older, lost = reviewserve.post_call, [], [True]
 
     def interleaved(info, name, *args):
-        if name == "attach" and not older:
-            older.append(reviewserve.start_detached(vault, reviewserve.default_port()))
-            world.pids.add(older[0]["pid"])
         if name == "stop" and lost:
             return None
-        return post(info, name, *args)
+        answer = post(info, name, *args)
+        if name == "attach" and not older:
+            attached = reviewserve.read_info(vault)
+            # A start finds no live service in this `serve.json`, so it makes one.
+            reviewserve.write_info(vault, {**attached, "pid": finished_pid(), "port": free_start_port(1)})
+            older.append(reviewserve.start_detached(vault, reviewserve.default_port()))
+            world.pids.add(older[0]["pid"])
+            reviewserve.write_info(vault, attached)
+        return answer
 
     monkeypatch.setattr(reviewserve, "post_call", interleaved)
 
@@ -597,12 +602,12 @@ def test_a_hung_python_service_does_not_take_the_project_from_a_working_one(worl
     vault = world.project("beta")
     older = reviewserve.start_detached(vault, reviewserve.default_port())
     world.pids.add(older["pid"])
-    attach_again(world, vault)
-    assert wait_until(lambda: reviewserve.read_info(vault)["pid"] == world.record()["pid"], 10)
-    working = reviewserve.read_info(vault)
 
     thaw = freeze(older["pid"])
     try:
+        attach_again(world, vault)
+        assert wait_until(lambda: reviewserve.read_info(vault)["pid"] == world.record()["pid"], 10)
+        working = reviewserve.read_info(vault)
         used = world.start(vault)
         answers = proves(used["port"], used["secret"])
     finally:
