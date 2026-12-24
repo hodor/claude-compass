@@ -205,25 +205,63 @@ impl Page {
     }
 }
 
+/// How many named loads of one document have a session.
+const LOADS: usize = 16;
+
+/// The sessions of one document: that of the pages which give no name, and those
+/// of the loads that have one, the newest last.
+#[derive(Default)]
+struct Loads {
+    unnamed: Arc<Mutex<Page>>,
+    named: Vec<(String, Arc<Mutex<Page>>)>,
+}
+
+impl Default for Page {
+    fn default() -> Self {
+        Self::new(None, None)
+    }
+}
+
+type Held = HashMap<(String, usize), Loads>;
+
 /// The page sessions of one project, by review and position.
 #[derive(Default)]
-pub struct Sessions(Mutex<HashMap<(String, usize), Arc<Mutex<Page>>>>);
+pub struct Sessions(Mutex<Held>);
 
 impl Sessions {
-    fn lock(&self) -> MutexGuard<'_, HashMap<(String, usize), Arc<Mutex<Page>>>> {
+    fn lock(&self) -> MutexGuard<'_, Held> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The session of the document at `position` of the review `id`, a new one
-    /// when it has none, as after the service began anew.
+    /// The session that the pages with no name share for the document at
+    /// `position` of the review `id`, a new one when it has none, as after the
+    /// service began anew.
     pub fn get(&self, id: &str, position: usize) -> Arc<Mutex<Page>> {
-        let new = || Arc::new(Mutex::new(Page::new(None, None)));
-        Arc::clone(self.lock().entry((id.to_string(), position)).or_insert_with(new))
+        self.get_load(id, position, "")
+    }
+
+    /// The session of the page load `view`, "" for a page that gives no name. One
+    /// that is not held begins empty.
+    pub fn get_load(&self, id: &str, position: usize, view: &str) -> Arc<Mutex<Page>> {
+        let mut held = self.lock();
+        let loads = held.entry((id.to_string(), position)).or_default();
+        if view.is_empty() {
+            return Arc::clone(&loads.unnamed);
+        }
+        if let Some((_, page)) = loads.named.iter().find(|(name, _)| name == view) {
+            return Arc::clone(page);
+        }
+        if loads.named.len() == LOADS {
+            loads.named.remove(0);
+        }
+        let page = Arc::default();
+        loads.named.push((view.to_string(), Arc::clone(&page)));
+        page
     }
 
     /// Begins the session of a page that was just served.
     pub fn replace(&self, id: &str, position: usize, page: Page) {
-        self.lock().insert((id.to_string(), position), Arc::new(Mutex::new(page)));
+        self.lock().entry((id.to_string(), position)).or_default().unnamed = Arc::new(Mutex::new(page));
     }
 
     /// How many documents of the review `id` have a session.
@@ -380,5 +418,23 @@ mod tests {
         assert!(held.is_some() && hold_within(&page, Duration::from_millis(20)).is_none());
         drop(held);
         assert!(hold_within(&page, Duration::ZERO).is_some());
+    }
+
+    #[test]
+    fn each_load_of_a_page_has_a_session_of_its_own_and_the_newest_are_kept() {
+        let sessions = Sessions::default();
+        let set = |view: &str, rev| sessions.get_load("r", 1, view).lock().unwrap().notes_rev = Some(rev);
+        let get = |view: &str| sessions.get_load("r", 1, view).lock().unwrap().notes_rev;
+        set("", 1);
+        for number in 0..LOADS as u64 {
+            set(&format!("load{number}"), number);
+        }
+        assert_eq!((get("load0"), get("load15"), get("")), (Some(0), Some(15), Some(1)));
+        assert_eq!(sessions.count("r"), 1);
+        set("one more", 7);
+        assert_eq!((get("load1"), get("one more"), get("")), (Some(1), Some(7), Some(1)));
+        assert_eq!(get("load0"), None, "the oldest went");
+        sessions.replace("r", 1, Page::new(None, None));
+        assert_eq!((get(""), get("one more")), (None, Some(7)));
     }
 }
