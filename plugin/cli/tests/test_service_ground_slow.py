@@ -38,6 +38,7 @@ from tests.test_review_machine_faults import (  # noqa: E402
     request_path,
     start_faulty,  # noqa: F401  (fixture)
 )
+from tests.test_review_serve import post_call  # noqa: E402
 from tests.test_review_serve_projects import (  # noqa: E402
     WINDOWS_ONLY,
     proves,
@@ -108,17 +109,42 @@ def test_a_page_waits_10_s_for_its_own_read_and_holds_up_nothing_else(world, sta
 
 
 @WINDOWS_ONLY
-def test_a_page_with_no_words_to_show_still_loads_again(world, start_faulty, block):  # noqa: F811
+def test_a_page_with_no_words_to_show_loads_again_later_each_time(world, start_faulty, block):  # noqa: F811
     """Adversarial where: the asset folder is torn or missing, and the person gets
-    JSON, no answer or a closed connection."""
+    JSON, no answer or a closed connection; or the waits start over because each
+    slow read did end, though after its page was refused."""
     project = world.project()
     start_faulty(project)
     (world.home / "service").mkdir(exist_ok=True)
     (world.home / "service" / "assets.json").write_bytes(b"{")
-    block(project.vault / "tmp" / "fault-page.html", b"x")
     path = part_path(project, "fault-page.html")
-    page = receive(send(project.port, "GET", path, seconds=30, headers=NAVIGATION))
+    waits = []
+    for _ in range(2):
+        blocked = block(project.vault / "tmp" / "fault-page.html", b"x")
+        page = receive(send(project.port, "GET", path, seconds=30, headers=NAVIGATION))
+        assert page.status == 503, page
+        waits.append(find_wait(page))
+        blocked.release()
+        assert wait_until(lambda: open_events(world, project, seconds=10) == 200, 10), "the project stayed marked"
+    assert 0 < waits[0] < waits[1], waits
+
+
+@WINDOWS_ONLY
+def test_a_page_that_waits_as_the_service_hands_over_is_told_to_load_again(world, start_faulty, block):  # noqa: F811
+    """Adversarial where: the page holds the handover up to its limit and is then
+    closed with no answer, so the person is left with an error of the browser."""
+    project = world.project()
+    process = start_faulty(project)
+    record = world.read_record()
+    block(project.vault / "tmp" / "fault-page.html", b"x")
+    waiting = send(project.port, "GET", part_path(project, "fault-page.html"), seconds=30, headers=NAVIGATION)
+    time.sleep(0.5)
+    began = time.monotonic()
+    assert post_call(record["port"], record["secret"], "handover", {})[0] == 200
+    page = receive(waiting)
     assert page.status == 503 and find_wait(page) > 0
+    assert time.monotonic() - began < 3, "the page held the handover up"
+    assert wait_until(lambda: process.poll() is not None, 10), "the process stayed after its handover"
 
 
 @WINDOWS_ONLY

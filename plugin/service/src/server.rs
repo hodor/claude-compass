@@ -1110,8 +1110,10 @@ impl Server {
                 }
                 self.start_posts();
             } else if let Some(token) = self.apart.finish(serial) {
-                if let Some(token) = token {
-                    self.guarded(port, |server| server.take_apart(token, done));
+                if let Some(token) = token
+                    && self.guarded(port, |server| server.take_apart(token, done)).is_none()
+                {
+                    self.close(token);
                 }
             } else {
                 let project = self.projects.get_mut(&port);
@@ -1151,8 +1153,15 @@ impl Server {
             Some(Done::Part(Some(part))) => self.send_part(token, part),
             Some(Done::Answer(answer)) => self.reply(token, answer),
             // A file that ends early closes here; one asking for words does not.
-            _ => self.reply(token, reload::build_bare(Duration::ZERO)),
+            _ => self.reply(token, reload::build_bare(self.count_refused(token))),
         }
+    }
+
+    /// How many pages of the project of the connection `token` were refused since
+    /// the last one that came.
+    fn count_refused(&self, token: Token) -> u32 {
+        let port = self.connections.get(&token).map(|connection| connection.port);
+        port.and_then(|port| self.projects.get(&port)).map_or(0, |project| project.worker.refused)
     }
 
     /// Answers the connection of `token` with what a route gave, None when it
@@ -1215,14 +1224,15 @@ impl Server {
     /// do not answer. A person who waits for a page gets one that loads again.
     fn refuse_unreachable(&mut self, token: Token, port: u16) {
         let navigates = self.connections.get(&token).is_some_and(|connection| connection.navigates);
-        let Some(project) = self.projects.get(&port).filter(|_| navigates) else {
+        let Some(project) = self.projects.get_mut(&port).filter(|_| navigates) else {
             return self.reply(token, Answer::unreachable());
         };
-        let (assets, silent) = (Arc::clone(&project.shared.assets), project.worker.read_time());
-        let read = Box::new(move || Done::Answer(reload::build(&assets, silent)));
+        project.worker.refused = project.worker.refused.saturating_add(1);
+        let (assets, refused) = (Arc::clone(&project.shared.assets), project.worker.refused);
+        let read = Box::new(move || Done::Answer(reload::build(&assets, refused)));
         let whom = For { port, token, limit: READ_LIMIT };
         if !self.apart.start(whom, Context::Service, read, &self.reply_sender, &self.waker) {
-            self.reply(token, reload::build_bare(silent));
+            self.reply(token, reload::build_bare(refused));
         }
     }
 
@@ -1230,7 +1240,7 @@ impl Server {
     /// who have waited long enough for one.
     fn mark_unreachable(&mut self) {
         for token in self.apart.take_stalled() {
-            self.reply(token, reload::build_bare(Duration::ZERO));
+            self.reply(token, reload::build_bare(self.count_refused(token)));
         }
         let stalled = |project: &Served| project.worker.time_left().is_some_and(|left| left.is_zero());
         let ports: Vec<u16> =
@@ -1561,6 +1571,10 @@ impl Server {
         }
         if self.handover.is_none() {
             self.handover = Some(Instant::now() + HANDOVER_WAIT);
+            // A page refused before the end loads again from the successor.
+            for project in self.projects.values_mut() {
+                project.worker.is_ending = true;
+            }
             // The successor attaches the inherited projects, which no client
             // waits for.
             for token in self.pending.halt() {
@@ -1683,7 +1697,7 @@ impl Server {
         }
         let mut waiting = project.worker.take_waiting();
         waiting.append(&mut self.posts.take_waiting(port));
-        waiting.append(&mut self.apart.take_waiting(port));
+        waiting.append(&mut self.apart.release(port));
         for token in waiting {
             self.reply(token, Answer::refusal_with(503, RELEASED));
         }
