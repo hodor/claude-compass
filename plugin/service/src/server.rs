@@ -189,11 +189,31 @@ impl Gathered {
     }
 }
 
+/// Gives the freed memory that the heaps of the process hold for later requests
+/// back to the system. It takes some 0.1 ms.
+#[cfg(windows)]
+fn give_back_memory() {
+    use std::ptr::null_mut;
+
+    use windows_sys::Win32::System::Memory::{HeapOptimizeResources, HeapSetInformation};
+    use windows_sys::Win32::System::SystemServices::HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION;
+
+    // `HEAP_OPTIMIZE_RESOURCES_INFORMATION`: its version, and no flags.
+    let what = [HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, 0];
+    // SAFETY: no heap named means every heap, and `what` is read for its own size.
+    unsafe { HeapSetInformation(null_mut(), HeapOptimizeResources, (&raw const what).cast(), size_of_val(&what)) };
+}
+
+#[cfg(not(windows))]
+fn give_back_memory() {}
+
 impl Served {
     /// Lets go what the worker keeps while the review folder is watched, and
     /// returns that folder, when it was.
     fn end_watch(&mut self) -> Option<PathBuf> {
-        self.memory = None;
+        if self.memory.take().is_some() {
+            give_back_memory();
+        }
         self.changed = Vec::new();
         self.review.take()
     }
