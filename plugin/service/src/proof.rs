@@ -51,6 +51,18 @@ pub fn ping_proof(secret: &str, nonce: &str) -> String {
     hmac(secret.as_bytes(), &[b"ping\0compass-review\0", nonce.as_bytes()])
 }
 
+/// The `proof` of a service that takes no nonce, the form in which an older
+/// release answers every `/ping`.
+pub fn fixed_ping_proof(secret: &str) -> String {
+    hmac(secret.as_bytes(), &[b"ping\0compass-review"])
+}
+
+/// The token in the address of the main page and of its links, under the machine
+/// secret.
+pub fn page_token(secret: &str) -> String {
+    hmac(secret.as_bytes(), &[b"home\0compass-review"])
+}
+
 /// The proof of one `POST /<name>` to the service on `port`, over the
 /// service's one-time `challenge` and the body.
 pub fn call_proof(secret: &str, name: &str, port: u16, challenge: &str, body: &[u8]) -> String {

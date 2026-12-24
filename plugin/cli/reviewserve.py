@@ -530,6 +530,12 @@ def ping_proof(secret, nonce):
                     hashlib.sha256).hexdigest()
 
 
+def compute_fixed_proof(secret):
+    """The proof of a service that takes no nonce: the one value with which an
+    older release answers every `/ping`."""
+    return hmac.new(secret.encode("utf-8"), b"ping\x00compass-review", hashlib.sha256).hexdigest()
+
+
 def make_channel_key(secret, review_id, index):
     """The key the bar's frame of page `index` and the page served in it share:
     the bar hears a frame's message only when it carries this key, so a frame
@@ -545,10 +551,14 @@ def build_python_info_path(compass_vault):
     return reviewlib.review_dir(compass_vault).parent / PYTHON_INFO_NAME
 
 
-def read_info(compass_vault):
+def read_info(compass_vault, waits=False):
     """The whole `serve.json` of the project, or None when it is absent or not
-    a port, a pid and a secret."""
-    body = reviewlib.read_json(info_path(compass_vault))
+    a port, a pid and a secret. With `waits`, one that another process holds
+    open is read again until it is free, as `read_released_json` does."""
+    try:
+        body = (reviewlib.read_released_json if waits else reviewlib.read_json)(info_path(compass_vault))
+    except PermissionError:
+        return None
     if body is None:
         return None
     port, pid, secret = body.get("port"), body.get("pid"), body.get("secret")
@@ -3325,7 +3335,7 @@ def ask_service_challenge(info):
     return ping_service(info)[1]
 
 
-def wait_for_service(info, seconds, is_ours, ping_past_end=True):
+def wait_for_service(info, seconds, is_ours, ping_past_end=True, takes_fixed=False):
     """`(state, challenge)` of the service `info` names. `PROVED`, with its
     challenge, once it proves the secret. `SILENT` when its process runs,
     `is_ours(info, answered)` holds and no proof came within `seconds`; `answered`
@@ -3333,11 +3343,11 @@ def wait_for_service(info, seconds, is_ours, ping_past_end=True):
     ended, or runs and is not that service. Without `ping_past_end`, a ping ends
     with the wait, or after `SHORT_PING_SECONDS` when less than that is left, so
     the limit of the wait is `seconds` plus about 1.2 s: one pause between pings
-    and one short ping."""
+    and one short ping. `takes_fixed` is as `ping_service` takes it."""
     deadline = time.monotonic() + seconds
     while reviewpost.is_alive(info["pid"]):
         left = PROBE_SECONDS if ping_past_end else deadline - time.monotonic()
-        answered, challenge = ping_service(info, min(PROBE_SECONDS, max(SHORT_PING_SECONDS, left)))
+        answered, challenge = ping_service(info, min(PROBE_SECONDS, max(SHORT_PING_SECONDS, left)), takes_fixed)
         if challenge is not None:
             return PROVED, challenge
         if not is_ours(info, answered):
@@ -3348,10 +3358,12 @@ def wait_for_service(info, seconds, is_ours, ping_past_end=True):
     return ABSENT, None
 
 
-def ping_service(info, timeout=PROBE_SECONDS):
+def ping_service(info, timeout=PROBE_SECONDS, takes_fixed=False):
     """`(answered, challenge)` of one `/ping` of the service `info` names:
     whether any answer came, and the challenge as `ask_service_challenge` gives
-    it."""
+    it. With `takes_fixed` the proof of an older release, which takes no nonce
+    and gives no challenge, counts too: any program that once asked the service
+    can repeat it, so a caller asks for it only while the process of `info` runs."""
     import http.client
 
     nonce = secrets.token_hex(32)
@@ -3366,10 +3378,13 @@ def ping_service(info, timeout=PROBE_SECONDS):
         return True, None
     finally:
         connection.close()
-    proof = ping_proof(info["secret"], nonce)
     if not (response.status == 200 and isinstance(body, dict) and body.get("service") == SERVICE_NAME
-            and isinstance(body.get("proof"), str)
-            and hmac.compare_digest(body["proof"].encode("utf-8"), proof.encode("utf-8"))):
+            and isinstance(body.get("proof"), str)):
+        return True, None
+    given = body["proof"].encode("utf-8")
+    if takes_fixed and hmac.compare_digest(given, compute_fixed_proof(info["secret"]).encode("utf-8")):
+        return True, ""
+    if not hmac.compare_digest(given, ping_proof(info["secret"], nonce).encode("utf-8")):
         return True, None
     challenge = body.get("challenge")
     return True, challenge if isinstance(challenge, str) and _NONCE.fullmatch(challenge) else ""
@@ -3689,7 +3704,10 @@ def stop_running(compass_vault):
             found.setdefault(info["port"], info)
     outcomes = [stop_service_of(info) for info in found.values()]
     if all(outcome is None for outcome in outcomes):
-        print("no review service is running")
+        listed = reviewmachine.stop_listed(compass_vault)
+        if listed is None:
+            print("no review service is running")
+        outcomes = [listed]
     return 1 if 1 in outcomes else 0
 
 
@@ -3701,9 +3719,14 @@ def stop_service_of(info):
         sys.stderr.write(f"compass review: the service on port {info['port']} takes no proof of the secret; "
                          f"end process {info['pid']} to stop it\n")
         return 1
+    was_service = state == PROVED and reviewmachine._is_service_process(info["pid"])
     answered = post_call(info, "stop", {}, challenge, STOP_ANSWER_SECONDS) if state == PROVED else None
+    # The machine's service refuses with these while it changes hands.
+    if was_service and answered is not None and answered[0] in (403, 503):
+        answered = None
     if answered is None:
-        if state == ABSENT or not reviewpost.is_alive(info["pid"]):
+        # A service that closed the connection to end takes a moment to do so.
+        if state == ABSENT or reviewmachine.wait_for_end(info["pid"], was_service, STOP_SECONDS):
             return None
         sys.stderr.write(f"compass review: the service on port {info['port']}, process {info['pid']}, did not "
                          "answer; it may still be running\n")

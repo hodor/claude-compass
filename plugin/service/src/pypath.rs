@@ -127,7 +127,7 @@ fn list_names(folder: &Path) -> Names {
 const HOPS: usize = 40;
 
 /// `path` with no `.`, and with `up` with each `..` taking the part before it.
-fn collapse(path: &Path, up: bool) -> PathBuf {
+pub fn collapse(path: &Path, up: bool) -> PathBuf {
     let mut out = PathBuf::new();
     for part in path.components() {
         match part {

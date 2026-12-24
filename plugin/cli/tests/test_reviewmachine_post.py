@@ -326,10 +326,6 @@ def serving_ports(*infos):
             if reviewpost.is_alive(one["pid"]) and proves(one["port"], one["secret"])}
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="TASK-786 refuses, with 409, an attach of a project whose serve.json names another live "
-                          "service that proves its secret, read again just before serve.json is written; a release "
-                          "client writes no serve-python.json for the client to find its service by")
 def test_a_release_client_that_sends_during_an_attach_leaves_one_service_for_the_project(
         world, monkeypatch, tmp_path_factory):
     """Adversarial where: the client of a release that writes no
@@ -380,9 +376,6 @@ def test_a_python_service_that_answers_late_keeps_its_project_alone(world):
     assert len(serving) == 1, f"the project is served on {serving} (port: pid)"
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="TASK-786 serves the release of a project whose serve.json another process took; "
-                          "an attach the service has read still writes serve.json after the client gave up")
 def test_an_attach_read_before_the_client_gave_up_leaves_serve_json_with_the_python_service(world, monkeypatch):
     """Adversarial where: the service holds the attach, waiting for the
     project's own port, when the client gives up; the client's reset cannot
@@ -482,12 +475,17 @@ def test_an_unconfirmed_release_is_not_reported_and_the_next_send_repairs_it(wor
     post, older, lost = reviewserve.post_call, [], [True]
 
     def interleaved(info, name, *args):
-        if name == "attach" and not older:
-            older.append(reviewserve.start_detached(vault, reviewserve.default_port()))
-            world.pids.add(older[0]["pid"])
         if name == "stop" and lost:
             return None
-        return post(info, name, *args)
+        answer = post(info, name, *args)
+        if name == "attach" and not older:
+            attached = reviewserve.read_info(vault)
+            # A start finds no live service in this `serve.json`, so it makes one.
+            reviewserve.write_info(vault, {**attached, "pid": finished_pid(), "port": free_start_port(1)})
+            older.append(reviewserve.start_detached(vault, reviewserve.default_port()))
+            world.pids.add(older[0]["pid"])
+            reviewserve.write_info(vault, attached)
+        return answer
 
     monkeypatch.setattr(reviewserve, "post_call", interleaved)
 
@@ -604,12 +602,12 @@ def test_a_hung_python_service_does_not_take_the_project_from_a_working_one(worl
     vault = world.project("beta")
     older = reviewserve.start_detached(vault, reviewserve.default_port())
     world.pids.add(older["pid"])
-    attach_again(world, vault)
-    assert wait_until(lambda: reviewserve.read_info(vault)["pid"] == world.record()["pid"], 10)
-    working = reviewserve.read_info(vault)
 
     thaw = freeze(older["pid"])
     try:
+        attach_again(world, vault)
+        assert wait_until(lambda: reviewserve.read_info(vault)["pid"] == world.record()["pid"], 10)
+        working = reviewserve.read_info(vault)
         used = world.start(vault)
         answers = proves(used["port"], used["secret"])
     finally:

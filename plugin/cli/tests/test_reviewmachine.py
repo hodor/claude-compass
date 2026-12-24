@@ -50,7 +50,6 @@ from tests.test_review_serve import (  # noqa: E402
 )
 from tests.test_review_serve_projects import (  # noqa: E402
     is_taken,
-    mark_served_by,
     proves,
     read_image,
     wait_until,
@@ -355,7 +354,7 @@ def finished_pid():
 
 def write_record(home, **fields):
     record = {"pid": os.getpid(), "port": 0, "secret": "s" * 43, "protocol": 1,
-              "stamp": {"commit": "0" * 40, "time": 1798000000}, "started": time.time(), **fields}
+              "stamp": {"commit": "0" * 40, "time": 4_000_000_000}, "started": time.time(), **fields}
     (home / MACHINE_RECORD).write_text(json.dumps(record), encoding="utf-8")
 
 
@@ -825,7 +824,6 @@ def attach_again(world, vault):
         reviewserve.post_call(info, "attach", {"vault": str(vault)}, challenge, 10)
 
 
-@mark_served_by("TASK-786", "the release of a project whose `serve.json` another process took")
 def test_a_serve_json_that_names_another_live_process_releases_the_project(world):
     """Adversarial where: a project whose `serve.json` another live service has
     taken should be released and left to it, while a `serve.json` naming a dead
