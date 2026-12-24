@@ -394,11 +394,18 @@ impl Reader<'_> {
             return Rc::clone(owner);
         }
         let file = beside(name, ".owner");
+        let path = self.review.join(to_os(&file));
         let text = self.listing.get(&file).and_then(|_| {
-            fault::tick();
-            let read = fs::read(self.review.join(to_os(&file)));
-            self.is_whole &= !read.as_ref().is_err_and(|error| error.kind() != io::ErrorKind::NotFound);
-            String::from_utf8(read.ok()?).ok()
+            let read = || {
+                fault::tick();
+                match fs::read(&path) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                    read => read.map(Some),
+                }
+            };
+            let read = self.read_settled(&file, false, &read);
+            self.is_whole &= read.is_ok();
+            String::from_utf8(read.ok()??).ok()
         });
         let named = text.map(pyvalue::hold);
         let named = named.as_deref().map(strip).filter(|owner| !owner.is_empty());

@@ -110,9 +110,7 @@ pub fn find_open(files: &mut Project, id: &str) -> Result<(String, Arc<Request>)
     decide(files, &mut |reader| {
         let (name, request) = find_review(reader, id)?;
         let ended = refuse_ended(reader, &name);
-        if reader.unread.is_some() {
-            return refuse_unread(reader);
-        }
+        refuse_unread(reader)?;
         found = Some((name, request));
         ended
     })?;
@@ -152,8 +150,10 @@ fn decide(files: &mut Project, act: &mut dyn FnMut(&mut Reader<'_>) -> Result<()
 }
 
 /// `decide` under the answer lock of the review of the request file `name`, once
-/// it is seen that the review is not over. `act` gives the body of the answer;
-/// without `is_deciding` it reads the files as they are at once.
+/// it is seen that the review is not over. `act` gives the body of the answer. It
+/// begins on a folder that nothing was waited for since it was listed; without
+/// `is_deciding` it reads the files as they are at once, and so runs once unless
+/// it notes a wait of its own.
 pub fn answer_review(
     files: &mut Project,
     name: &str,
@@ -164,9 +164,7 @@ pub fn answer_review(
     let mut body = String::new();
     decide(files, &mut |reader| {
         let ended = refuse_ended(reader, name);
-        if reader.unread.is_some() {
-            return refuse_unread(reader);
-        }
+        refuse_unread(reader)?;
         ended?;
         reader.decide(is_deciding);
         body = act(reader)?;

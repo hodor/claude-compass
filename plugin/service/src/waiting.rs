@@ -913,7 +913,7 @@ impl<'a> Reader<'a> {
     }
 
     /// What `read` finds in the file `name`, None for one that is not there or not
-    /// whole. For a decision it is asked again for a second while the file is held
+    /// whole. For a decision it is asked again for a second while it gives an error
     /// or, with `is_needed`, while it finds nothing; `unread` then says so.
     pub fn read_settled<T>(
         &mut self,
@@ -928,6 +928,7 @@ impl<'a> Reader<'a> {
             let why = match &found {
                 Err(_) | Ok(None) if is_needed => "is absent or not yet whole",
                 Err(error) if is_held(error) => "is held open by another process",
+                Err(_) => "is there and gives an error",
                 _ => return found,
             };
             if self.is_deciding {

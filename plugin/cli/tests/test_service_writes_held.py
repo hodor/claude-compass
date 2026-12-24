@@ -129,7 +129,6 @@ def test_a_decision_over_a_held_answer_names_the_file(open_side, project):
         assert side.ask("POST", side.bar(ids[1], "/done"), {}).status == 200
 
 
-@WINDOWS_ONLY
 def ask_for_review(side, rid):
     """What each kind of request for the review `rid` is answered: a post of the
     page and of the bar, then what is read of it."""
@@ -139,6 +138,7 @@ def ask_for_review(side, rid):
         side.page(rid, PAGE), side.bar(rid), side.bar(rid, "/record") + "?document=0")]
 
 
+@WINDOWS_ONLY
 def test_a_review_whose_request_cannot_be_read_is_no_unknown_review(open_side, project):
     """Adversarial where: a held or torn request file reads as one that is not
     there, so the page is told that its review is unknown and drops what it had to
@@ -161,6 +161,7 @@ def test_a_review_whose_request_cannot_be_read_is_no_unknown_review(open_side, p
         assert (answer.status, words(answer)) == (404, "no such review")
 
 
+@WINDOWS_ONLY
 def test_a_page_whose_notes_cannot_be_read_says_so_and_loads_again(open_side, project):
     """Adversarial where: the page is drawn empty over a file that holds words, and
     the human believes that they are lost."""
@@ -179,6 +180,33 @@ def test_a_page_whose_notes_cannot_be_read_says_so_and_loads_again(open_side, pr
     for rid in ids:
         shown = [note["id"] for note in read_state(side.ask("GET", side.page(rid, PAGE)))["saved"]["notes"]]
         assert shown and shown == [note["id"] for note in notes_of(side, rid)["notes"]]
+
+
+@WINDOWS_ONLY
+def test_a_save_refused_after_a_wait_is_not_told_as_stored(open_side, project):
+    """Adversarial where: a wait for one file has the save run a second time, with
+    the notes already taken out of the message, and nothing is stored as saved."""
+    side, (rid,) = open_answered(open_side, project, 1)
+    first = {"document": 0, "verdict": "changes", "note": "shorter"}
+    assert side.ask("POST", side.bar(rid, "/verdict"), first).status == 200
+    folder = reviewlib.review_dir(side.vault)
+    verdict = folder / f"{rid}.verdict.json"
+    # Half an emoji is no text that a file can hold.
+    post = {"type": "notes", "rev": 1, "notes": [make_note("n9", messages=[make_message("human", "\ud83c", 2)])]}
+    turn = folder / f"{rid}.answer.lock"
+    turn.write_text("", encoding="utf-8")
+    thread, answers = run_in_thread(lambda: message(side, rid, post))
+    # The review was seen as open by then, and the save waits for its turn.
+    time.sleep(0.5)
+    verdict.write_text(verdict.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    with hold_by_another(verdict, 0, 0.4):
+        turn.replace(folder / "turn-given-back")
+        thread.join(30)
+    assert answers[0].status in (400, 409), words(answers[0])
+    assert [note["id"] for note in notes_of(side, rid)["notes"]] == ["n1"]
+    post["notes"] = [make_note("n9")]
+    assert message(side, rid, post).status == 200
+    assert [note["id"] for note in notes_of(side, rid)["notes"]] == ["n1", "n9"]
 
 
 def test_a_decision_that_waits_holds_up_no_other_request(open_side, project):
