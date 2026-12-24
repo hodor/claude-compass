@@ -45,10 +45,16 @@ def _set_switch(words):
     if not answer:
         sys.stdout.write("developer switch unchanged\n")
         return 0
-    if word == "on":
-        bugswitch.turn_on(vault)
-    else:
-        bugswitch.turn_off()
+    try:
+        if word == "on":
+            bugswitch.turn_on(vault)
+        else:
+            bugswitch.turn_off()
+    except OSError as exc:
+        sys.stderr.write(
+            f"compass capture-bug: the developer switch stays as it is, {bugswitch.switch_path()} "
+            f"cannot be changed: {exc.strerror or exc}\n")
+        return 1
     sys.stdout.write(f"developer switch {word}\n")
     return 0
 

@@ -39,6 +39,9 @@ _BLANK = re.compile(
 # Characters that no command line argument can hold.
 _UNSENDABLE = re.compile("[\x00\ud800-\udfff]")
 
+# The Windows error ERROR_FILENAME_EXCED_RANGE.
+_TOO_LONG = 206
+
 NO_TERMINAL = "compass file-bugs: an issue is posted only when a person types yes in a terminal\n"
 
 
@@ -58,8 +61,11 @@ def _gh(args):
     try:
         result = subprocess.run(["gh", *args], capture_output=True, encoding="utf-8", errors="replace")
         return result.returncode, result.stdout, result.stderr
-    except FileNotFoundError:
-        return 127, "", "gh not found on PATH"
+    except OSError as exc:
+        # Windows reports a command line that is too long as a missing file.
+        if isinstance(exc, FileNotFoundError) and getattr(exc, "winerror", None) != _TOO_LONG:
+            return 127, "", "gh not found on PATH"
+        return 126, "", f"gh cannot be started: {exc.strerror or exc}"
 
 
 class SearchFailed(Exception):
@@ -114,6 +120,10 @@ def _one_line(text):
     return " ".join(_sendable(text).split())
 
 
+def _code_span(text):
+    return "`" + _one_line(text)[:1000].replace("`", "'") + "`"
+
+
 def _issue_title(bug):
     # GitHub takes a title of at most 256 characters.
     command, signature = _one_line(bug.get("command"))[:140], _one_line(bug.get("signature"))[:80]
@@ -126,13 +136,12 @@ def _issue_body(bug):
     longest = max(map(len, re.findall("`+", detail)), default=0)
     fence = "`" * max(3, longest + 1)
     first, last = _one_line(str(bug.get("first_seen"))), _one_line(str(bug.get("last_seen")))
-    command = _one_line(bug.get("command")).replace("`", "'")
     return (
         "Auto-reported by `compass file-bugs`.\n\n"
         f"- fingerprint: `{bug['fingerprint']}`\n"
-        f"- command: `{command}`\n"
+        f"- command: {_code_span(bug.get('command'))}\n"
         f"- occurrences: {bug.get('count', 1)} (first {first}, last {last})\n"
-        f"- compass version: {_one_line(str(bug.get('version')))}\n\n"
+        f"- compass version: {_code_span(str(bug.get('version')))}\n\n"
         f"{fence}\n{detail}\n{fence}\n"
     )
 
