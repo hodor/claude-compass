@@ -21,9 +21,11 @@ import pytest
 
 import reviewlib
 from tests.servicepair import open_side, rust_service  # noqa: F401
+from tests.test_review_machine_faults import block  # noqa: F401  (fixture)
 from tests.test_review_notes import make_message, make_note
 from tests.test_review_page_writes import TORN_TEXT
 from tests import test_review_web_edit_links
+from tests.test_service_events import connect, hang_up
 from tests.test_service_pages import read_state
 from tests.test_service_writes_parity import (
     FILES, PAGE, QUESTIONS, compare_both, files_of, leftovers, make_project, message, notes_of, record_of, words)
@@ -223,6 +225,37 @@ def test_a_decision_that_waits_holds_up_no_other_request(open_side, project):
     assert (record.status, note.status, answers) == (200, 200, []), f"they were answered after {took:.2f} s"
     thread.join()
     assert answers[0].status == 409
+
+
+@WINDOWS_ONLY
+@pytest.mark.parametrize("open_side", ["rust"], indirect=True)
+def test_a_stream_whose_notes_file_hangs_holds_up_no_save_of_another_review(open_side, project, block):  # noqa: F811
+    """Adversarial where: the service reads the notes of an open page with a lock
+    held that the save of another review of the project takes. The Python service
+    reads them on the one thread that takes its requests, so all of them wait."""
+    side, (rid, other) = open_answered(open_side, project, 2)
+    streams = [connect(side.port, side.page(one, PAGE, "/events")) for one in (rid, other)]
+    try:
+        for stream in streams:
+            assert stream.recv(12).endswith(b" 200")
+        notes = notes_of(side, rid)
+        blocked = block(find_notes_file(side, rid), json.dumps({**notes, "notes": [make_note("n2")]}).encode("utf-8"))
+        pending, deadline = 0x103, time.monotonic() + 10
+        while blocked.overlapped.internal == pending:
+            assert time.monotonic() < deadline, "the service did not read the notes again"
+            time.sleep(0.01)
+        begun = time.monotonic()
+        answer = message(side, other, {"type": "notes", "rev": 1, "notes": [make_note("n9")]})
+        took = time.monotonic() - begun
+        assert answer.status == 200 and took < 1, f"{answer.status} after {took:.2f} s"
+        assert "n9" in [note["id"] for note in notes_of(side, other)["notes"]]
+        assert blocked.handle is not None
+        blocked.release()
+        save = {"type": "notes", "rev": 1, "notes": [make_note("n2", resolved=True)]}
+        assert message(side, rid, save).status == 200
+    finally:
+        for stream in streams:
+            hang_up(stream)
 
 
 def test_a_decision_sees_what_was_written_while_it_waited(open_side, project):
