@@ -66,9 +66,12 @@ def _set_switch(words):
         else:
             left = bugswitch.turn_off()
     except (OSError, ValueError) as exc:
-        # The text of an OSError names its file; a ValueError is about the settings.
-        place = f"{settings}: " if isinstance(exc, ValueError) else ""
-        sys.stderr.write(f"compass capture-bug: the developer switch stays as it is: {place}{exc}\n")
+        # A refused move names its target second. A ValueError is about the settings.
+        place, reason = settings, exc
+        if isinstance(exc, OSError):
+            place, reason = exc.filename2 or exc.filename or bugswitch.switch_path(), exc.strerror or exc
+        sys.stderr.write(
+            f"compass capture-bug: the developer switch stays as it is, {place} cannot be changed: {reason}\n")
         return 1
     sys.stdout.write(f"developer switch {word}\n")
     if left:
