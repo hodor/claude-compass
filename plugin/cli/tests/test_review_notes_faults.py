@@ -1,10 +1,12 @@
 """Two tabs of one document, and what one of them does to a note of the other after the
 service forgot what it knew of an open page: it was started again, or served more pages
-than it remembers. And what a review answers while one of its files is held.
+than it remembers. What a review answers while one of its files is held. And the words
+half typed in one note while the page writes in another.
 """
 import json
 import os
 import sys
+import time
 import unittest
 from unittest import mock
 
@@ -13,6 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import reviewlib  # noqa: E402
 import reviewserve  # noqa: E402
 from tests import test_review_page_ids as page_ids  # noqa: E402
+from tests import test_review_save_again as save_again  # noqa: E402
 from tests.test_review_notes import make_message, make_note  # noqa: E402
 from tests.test_review_serve import PAGE_INDEX, ServeProject, http_request  # noqa: E402
 from tests.test_review_web_edit_links import held_by_another  # noqa: E402
@@ -107,15 +110,27 @@ class TwoTabs(ServeProject):
     def test_a_decision_waits_for_a_request_file_that_is_held_for_a_moment(self):
         """Adversarial where: the request file that cannot be read stands for no
         review, and an answer is refused at once with `no such review`."""
-        def answer(note):
-            status, _, body = http_request(self.service.port, "POST", f"/r/{self.rid}/{self.token()}/verdict",
-                                           body={"document": 0, "verdict": "changes", "note": note})
-            return status, body.decode("utf-8")
-
-        self.assertEqual(answer("rework")[0], 200)
+        self.get_page(self.service)
+        time.sleep(0.5)  # the list of reviews takes in what the page load wrote
+        self.get_page(self.service)
         with held_by_another(self.request_path(self.rid), 0, 0.3):
-            status, told = answer("rework it all")
-        self.assertEqual(status, 200, told)
+            status, _, body = http_request(self.service.port, "POST", f"/r/{self.rid}/{self.token()}/verdict",
+                                           body={"document": 0, "verdict": "changes", "note": "rework"})
+        self.assertEqual(status, 200, body)
+
+
+@unittest.skipUnless(save_again.NODE, "node is needed to run the bar's script")
+class DraftsOfTwoNotes(unittest.TestCase):
+    def test_a_draft_that_was_not_stored_is_kept_when_another_note_is_typed_in(self):
+        """Adversarial where: a draft of any note stands for the one that failed, so the
+        page loads again and the words half typed in the first note are nowhere."""
+        def draft(note, text):
+            return {"post": {"type": "draft", "note": note, "text": text}}
+
+        steps = save_again.run_steps(save_again.refuse(draft("n1", "first"), draft=0), save_again.refuse(draft("n2", "second")),
+                                     save_again.CHANGED, save_again.WAIT)
+        stored = [(m["note"], m["text"]) for step in steps[1:] for m in step["posted"]]
+        self.assertEqual(sorted(stored), [("n1", "first"), ("n2", "second")])
 
 
 if __name__ == "__main__":
