@@ -132,6 +132,12 @@ impl Listing {
         Self(entries)
     }
 
+    /// The listing that holds the file `name` of `folder` alone.
+    fn of_file(folder: &Path, name: &str) -> Self {
+        let meta = Meta::look(&folder.join(to_os(name)));
+        Self(vec![Entry { fold: fold(name).into_owned(), meta, name: name.to_string() }])
+    }
+
     /// The names of the request files.
     pub fn requests(&self) -> impl DoubleEndedIterator<Item = &str> {
         self.0.iter().map(|entry| entry.name.as_str()).filter(|name| name.ends_with(REQUEST))
@@ -260,6 +266,15 @@ impl Request {
 
     pub fn is_page(&self, position: usize) -> bool {
         self.files[position].to_lowercase().ends_with(".html")
+    }
+
+    /// The position of the page that the part `text` of an address names.
+    pub fn read_position(&self, text: &str) -> Result<usize, NoPage> {
+        if !(1..=6).contains(&text.len()) || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(NoPage::NotANumber);
+        }
+        let position = text.parse().map_err(|_| NoPage::NotANumber)?;
+        if position < self.files.len() && self.is_page(position) { Ok(position) } else { Err(NoPage::NotListed) }
     }
 
     /// The positions answered together with `position`: its own, and those of
@@ -486,6 +501,12 @@ impl Project {
         Listing::read(&self.review)
     }
 
+    /// The request file of the review `id` as it is now, for a `read` that asks
+    /// for nothing else of the review folder.
+    pub fn list_request(&self, id: &str) -> Listing {
+        Listing::of_file(&self.review, &format!("{id}{REQUEST}"))
+    }
+
     /// A reading of the reviews in `listing`, which takes the folder as one
     /// state and reads a file of it once.
     pub fn read<'a>(&'a mut self, listing: &'a Listing) -> Reader<'a> {
@@ -677,8 +698,7 @@ impl Project {
     /// seconds since the epoch.
     pub fn list_open(&mut self) -> OpenReviews {
         let listing = self.list_folder();
-        let mut reader = self.read(&listing);
-        reader.any_case = cfg!(windows);
+        let mut reader = self.read(&listing).in_any_case();
         let mut found = Vec::new();
         let mut last_aged: Option<f64> = None;
         for Entry { name, .. } in &listing.0 {
@@ -700,19 +720,12 @@ impl Project {
     /// documents.
     pub fn open_page(&mut self, id: &str, position: &str) -> Result<Option<PathBuf>, NoPage> {
         let listing = self.list_folder();
-        let mut reader = self.read(&listing);
-        reader.any_case = cfg!(windows);
+        let mut reader = self.read(&listing).in_any_case();
         let (name, request) = reader.find(id).ok_or(NoPage::Unknown)?;
         if reader.has_ended(&name) {
             return Err(NoPage::Over);
         }
-        if !(1..=6).contains(&position.len()) || !position.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err(NoPage::NotANumber);
-        }
-        let position: usize = position.parse().map_err(|_| NoPage::NotANumber)?;
-        if position >= request.files.len() || !request.is_page(position) {
-            return Err(NoPage::NotListed);
-        }
+        let position = request.read_position(position)?;
         Ok(reader.locate(&request, position).and_then(|path| path.parent().map(Path::to_path_buf)))
     }
 
@@ -793,6 +806,12 @@ struct Later {
 }
 
 impl<'a> Reader<'a> {
+    /// This reading, with a later request's file found as `has_ended` finds it.
+    pub fn in_any_case(mut self) -> Self {
+        self.any_case = cfg!(windows);
+        self
+    }
+
     /// The files looked at since the last call of this.
     fn take_opened(&mut self) -> Files {
         self.opened.as_mut().map(std::mem::take).unwrap_or_default()

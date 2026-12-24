@@ -20,7 +20,7 @@ use crate::review::{match_start, page_fields};
 use crate::routes::{Access, Address, Body, Call, Ground, Lane, Route, Run, Served, Shape};
 use crate::server::{Answer, decode_query};
 use crate::session::{Page, is_true, tour_plan};
-use crate::waiting::{Reader, Request, beside, is_space, strip};
+use crate::waiting::{NoPage, Reader, Request, beside, is_space, strip};
 use crate::{fault, order};
 
 const fn get(shape: Shape, access: Access, run: Run) -> Route {
@@ -71,13 +71,10 @@ pub fn channel_key(secret: &str, id: &str, position: usize) -> String {
 /// names, of a review that may be over.
 fn find_page(reader: &mut Reader<'_>, address: &Address) -> Result<(String, Arc<Request>, usize), Answer> {
     let (name, request) = reader.find(&address.id).ok_or_else(|| Answer::refusal_with(404, "no such review"))?;
-    let digits = &address.position;
-    let is_number = (1..=6).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit());
-    let position = digits.parse().ok().filter(|_| is_number);
-    let position: usize = position.ok_or_else(|| Answer::refusal_with(400, "the document index is a number"))?;
-    if position >= request.files.len() || !request.is_page(position) {
-        return Err(Answer::refusal_with(404, "the review has no such page"));
-    }
+    let position = request.read_position(&address.position).map_err(|refused| match refused {
+        NoPage::NotANumber => Answer::refusal_with(400, "the document index is a number"),
+        _ => Answer::refusal_with(404, "the review has no such page"),
+    })?;
     Ok((name, request, position))
 }
 
@@ -115,7 +112,7 @@ fn send_page(call: &mut Call<'_>) -> Result<Served, Answer> {
     let notes = Notes::read(&review.join(beside(&name, &format!(".notes.{position}.json"))));
     // The wait for the notes is long enough for the other files to change.
     let listing = if notes.waited { files.list_folder() } else { listing };
-    let mut reader = files.read(&listing);
+    let mut reader = files.read(&listing).in_any_case();
     let has_ended = reader.has_ended(&name);
     let session = (!has_ended).then(|| {
         let mut page = Page::new(notes.text.as_deref(), notes.body.as_ref());
@@ -562,7 +559,7 @@ fn send_file(call: &mut Call<'_>) -> Result<Served, Answer> {
     let Call { ground: Ground { project, memory, .. }, address, request: http, .. } = call;
     let files = &mut memory.files;
     files.forget(memory.changed.iter().map(String::as_str));
-    let listing = files.list_folder();
+    let listing = files.list_request(&address.id);
     let mut reader = files.read(&listing);
     let (_, request, position) = find_page(&mut reader, address)?;
     // A script that sends the page to a place in it asks for its base address,
