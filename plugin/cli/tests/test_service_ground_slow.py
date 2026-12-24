@@ -52,7 +52,7 @@ NAVIGATION = [("Sec-Fetch-Mode", "navigate"), ("Sec-Fetch-Dest", "iframe")]
 PAGE_SECONDS = 10
 
 
-def place_assets(home):
+def copy_assets(home):
     """Puts the committed asset folder in the Compass home `home`."""
     record = (reviewmachine.SERVICE_ASSETS / "assets.json").read_bytes()
     folder = home / "service" / "assets" / json.loads(record)["digest"]
@@ -76,7 +76,7 @@ def test_a_page_waits_10_s_for_its_own_read_and_holds_up_nothing_else(world, sta
     project, other = world.project(), world.project()
     start_faulty(project)
     world.attach(other)
-    place_assets(world.home)
+    copy_assets(world.home)
     blocked = block(project.vault / "tmp" / "fault-page.html", b"<p>the page</p>")
     path = part_path(project, "fault-page.html")
     began = time.monotonic()
