@@ -75,6 +75,13 @@ impl Pending {
         Some(attach)
     }
 
+    /// Takes the attaches at work off their projects, which stay listed, and
+    /// returns them.
+    pub fn halt(&mut self) -> Vec<Token> {
+        self.retry_at = None;
+        self.projects.iter_mut().filter_map(|project| project.attach.take()).collect()
+    }
+
     /// Drops every project, and returns the attaches at work on them.
     pub fn clear(&mut self) -> Vec<Token> {
         self.retry_at = None;
@@ -136,6 +143,15 @@ mod tests {
         assert_eq!(pending.remove("b"), Some(Some(tokens[1])));
         assert_eq!(pending.clear(), [tokens[0], tokens[2], tokens[3]]);
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn a_halt_ends_the_attaches_and_keeps_every_project_listed() {
+        let mut pending = listed();
+        let tokens = start(&mut pending, 0);
+        assert_eq!(pending.halt(), tokens);
+        assert_eq!(pending.halt(), []);
+        assert_eq!(pending.listed().count(), 4);
     }
 
     #[test]
