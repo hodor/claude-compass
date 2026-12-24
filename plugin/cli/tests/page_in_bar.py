@@ -9,7 +9,9 @@ to), `toBar` (what the page posted), `sources`, `pageTimers`, `reloads` and
 `fromBar(message, source)`, a message put to the page. With `options.barLate` the
 relay starts at `startBar()`, and what the page posts before it is heard by no
 one. `alerts` holds the words of each notice as the page puts it up, and `box()` the
-words of the one it shows now, or null. `leave()` tells the bar the page is gone. The timers of the bar wait in `barTimers`,
+words of the one it shows now, or null. `leave()` tells the bar the page is gone.
+`barWindow` is the window of the bar and `frame` the frame of the page in it, and
+`input(type)` says whether the page takes an input of that type. The timers of the bar wait in `barTimers`,
 each `{fn, ms}`, until a test runs them, or run by the clock with
 `options.barClock`. `settle()` waits for the messages and replies in flight.
 """
@@ -17,7 +19,7 @@ each `{fn, ms}`, until a test runs them, or run by the clock with
 PAGE_IN_BAR = r"""
 const vm = require("vm");
 function pageInBar(options) {
-  const held = { delivered: [], toBar: [], sources: [], pageTimers: [], reloads: 0, layer: null, alerts: [], barTimers: [] };
+  const held = { delivered: [], toBar: [], sources: [], pageTimers: [], reloads: 0, layer: null, alerts: [], barTimers: [], inputs: {} };
   let shown = null;
   held.box = () => (shown ? shown.textContent : null);
   const barClock = options.barClock ? { setTimeout, clearTimeout } : {
@@ -47,14 +49,25 @@ function pageInBar(options) {
     this.close = () => { this.closed = true; };
     held.sources.push(this);
   }
+  held.barWindow = { addEventListener(t, f) { if (t === "message") barHandlers.push(f); } };
+  held.frame = frame;
   held.startBar = () => vm.runInNewContext(options.relay, {
-    window: { addEventListener(t, f) { if (t === "message") barHandlers.push(f); } },
+    window: held.barWindow,
     document: { querySelectorAll: (s) => (s === ".stage iframe" ? [frame] : []) },
     EventSource: options.EventSource || EventSource, fetch: options.fetch, ...barClock,
   });
   if (!options.barLate) held.startBar();
   const CompassNotes = { boot(host) { held.layer = host; host.listen((m) => held.delivered.push(m)); } };
-  const window = { CompassNotes, parent: bar, addEventListener(t, f) { if (t === "message") pageHandlers.push(f); } };
+  const window = { CompassNotes, parent: bar, addEventListener(t, f) {
+    if (t === "message") pageHandlers.push(f);
+    else (held.inputs[t] = held.inputs[t] || []).push(f);
+  } };
+  // Whether the page takes an input of this type now.
+  held.input = (type) => {
+    let taken = true;
+    for (const f of held.inputs[type] || []) f({ type, preventDefault() { taken = false; }, stopImmediatePropagation() {} });
+    return taken;
+  };
   vm.runInNewContext(options.host, {
     window, CompassNotes,
     location: { reload() { held.reloads += 1; } },
@@ -63,7 +76,8 @@ function pageInBar(options) {
       body: { appendChild(notice) { shown = notice; held.alerts.push(notice.textContent); } },
       getElementById: () => ({ textContent: JSON.stringify(state) }),
     },
-    setTimeout: (fn, ms) => { held.pageTimers.push({ fn, ms }); },
+    setTimeout(fn, ms) { const timer = { fn, ms }; held.pageTimers.push(timer); return timer; },
+    clearTimeout(timer) { held.pageTimers = held.pageTimers.filter((t) => t !== timer); },
   });
   return held;
 }

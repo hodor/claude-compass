@@ -170,7 +170,12 @@ function fetch(url, init) {
   return Promise.resolve({ status: 200, text: () => Promise.resolve(scenario.bar) });
 }
 const dropped = [];
+const asked = [];
 const window = { addEventListener(t, f) { if (t === "message") handlers.push(f); },
+  ...(scenario.leave ? { compassWritten: () => 7, compassLeave(frame, written, go, stay) {
+    asked.push([frames.indexOf(frame), written]);
+    (scenario.leave === "stays" && asked.length === 1 ? stay : go)();
+  } } : {}),
   compassDrop(frame) { dropped.push(created.indexOf(frame) >= 0 ? "new" : "old"); } };
 vm.runInNewContext(script, { document, fetch, window, navigator: { userAgent: "x" }, location: { pathname: "/r/old/token", reload() {}, href: "" },
   Promise, JSON, Number, String, Math, RegExp, Array, Object, clearTimeout() {}, setTimeout(fn, delay) { timers.push({ fn, delay }); } });
@@ -210,6 +215,15 @@ const tick = () => new Promise((r) => setImmediate(r));
       out.afterLoad = { kids: stage.kids.map((k) => k.attrs.src), style: created[0].attrs.style || null, oldGone: stage.kids.indexOf(frames[scenario.reload]) < 0,
         inserts: created[0].inserts };
       out.delivered = { old: got(asker), next: created[0].sent };
+      out.leave = { asked: asked.slice(), dropped: dropped.slice() };
+      if (scenario.askAgain) {
+        for (const h of handlers) h({ source: asker.contentWindow, data: { type: "compass-reload" } });
+        out.askedAgain = { frames: created.length };
+        created[1].ready = true;
+        created[1].listeners.load();
+        out.askedAgain.kids = stage.kids.length;
+        out.askedAgain.oldGone = stage.kids.indexOf(asker) < 0;
+      }
     } else if (created.length) {
       for (const t of timers.splice(0)) t.fn();
       out.afterTimeout = { kids: stage.kids.length, src: frames[scenario.reload].attrs.src, sent: got(asker).slice(),
@@ -293,6 +307,25 @@ class BarSwapsTheFrame(unittest.TestCase):
         removed, and the connection stays open for the life of the tab."""
         out = run_bar({"start": "closed", "reload": 0, "load": False})
         self.assertEqual(out["afterTimeout"]["dropped"], ["new"])
+
+    def test_a_page_on_which_something_was_written_stays_and_gets_a_later_copy(self):
+        """Adversarial where: the new copy takes the place of words that wait, or the page that
+        stayed is refused the copy it asks for next."""
+        out = run_bar({"start": "closed", "reload": 0, "leave": "stays", "askAgain": True})
+        self.assertEqual(out["leave"], {"asked": [[0, 7]], "dropped": ["new"]})
+        self.assertEqual((out["afterLoad"]["kids"], out["afterLoad"]["oldGone"]), (["/r/x/1/tok"], False))
+        self.assertEqual(out["askedAgain"], {"frames": 2, "kids": 1, "oldGone": True})
+
+    def test_a_step_that_waited_for_a_copy_that_was_dropped_reaches_the_page_that_stayed(self):
+        out = run_bar({**TWO_PAGES, "leave": "stays", "during": [TOUR_STEP]})
+        self.assertEqual(out["delivered"]["old"], [TOUR_AT])
+
+    def test_a_page_with_something_written_is_not_reloaded_when_its_new_copy_never_loads(self):
+        """Adversarial where: the wait for the copy ends, and the old page is loaded again over
+        words that are only on it."""
+        out = run_bar({**TWO_PAGES, "load": False, "leave": "stays", "during": [TOUR_STEP]})
+        self.assertEqual((out["afterTimeout"]["kids"], out["afterTimeout"]["dropped"]), (2, ["new"]))
+        self.assertEqual(out["afterTimeout"]["sent"], [TOUR_AT], "the page that stays is told at once")
 
     def test_a_window_that_is_not_a_page_frame_gets_no_swap(self):
         out = run_bar({"start": "closed", "reload": -1})

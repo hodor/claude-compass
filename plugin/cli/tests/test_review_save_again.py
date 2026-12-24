@@ -33,6 +33,7 @@ let refused = {};
 const posted = [];
 const page = pageInBar({ host: process.env.HOST_SCRIPT, relay: process.env.RELAY_SCRIPT, state: { page: "" },
   fetch: (url, init) => {
+    if (url === "/ping") return "ping" in refused ? Promise.reject(new TypeError("Failed to fetch")) : Promise.resolve({ ok: true });
     const message = JSON.parse(init.body);
     posted.push(message);
     const status = message.type in refused ? refused[message.type] : 200;
@@ -44,6 +45,9 @@ const page = pageInBar({ host: process.env.HOST_SCRIPT, relay: process.env.RELAY
 (async () => {
   await settle();
   const seen = [];
+  const went = [];
+  let written = 0;
+  let during = null;
   for (const step of JSON.parse(process.env.STEPS)) {
     const from = posted.length;
     if (step.refuse) refused = step.refuse;
@@ -52,9 +56,17 @@ const page = pageInBar({ host: process.env.HOST_SCRIPT, relay: process.env.RELAY
     if (step.drop) page.sources[0].onerror();
     if (step.back) page.sources[0].onopen();
     if (step.leave) page.leave();
+    if (step.asked) written = page.barWindow.compassWritten(page.frame);
+    if (step.swap) {
+      page.barWindow.compassLeave(page.frame, written, () => went.push("goes"), () => went.push("stays"));
+      if (step.late) page.layer.post(step.late);
+      await new Promise((r) => setImmediate(() => setImmediate(r)));
+      during = page.input("keydown");
+    }
     if (step.wait) for (const timer of page.barTimers.splice(0)) timer.fn();
+    if (step.drop_page) page.barWindow.compassDrop(page.frame);
     await settle();
-    seen.push({ posted: posted.slice(from), box: page.box(), waits: page.barTimers.map((t) => t.ms),
+    seen.push({ went: went.splice(0), during, input: page.input("keydown"), posted: posted.slice(from), box: page.box(), waits: page.barTimers.map((t) => t.ms),
       reloads: page.toBar.filter((m) => m.type === "compass-reload").length,
       saved: page.delivered.filter((m) => m.type === "saved").map((m) => m.rev) });
   }
@@ -92,6 +104,33 @@ WAIT = {"wait": True}
 
 def refuse(step, **statuses):
     return {**step, "refuse": statuses}
+
+
+@unittest.skipUnless(NODE, "node is needed to run the bar's script")
+class TakenAway(unittest.TestCase):
+    """The new copy of a changed page takes the old one's place only when nothing was written since."""
+
+    def test_a_page_on_which_nothing_was_written_goes(self):
+        *_, swap = run_steps(notes(1), {"asked": True}, {"swap": True})
+        self.assertEqual((swap["went"], swap["reloads"]), (["goes"], 0))
+        self.assertFalse(swap["during"], "it takes no input while the bar decides")
+
+    def test_a_page_with_something_written_stays_and_asks_again_once_that_is_saved(self):
+        """Adversarial where: only what waits counts, so words that were saved after the new
+        copy was made are in the file and not on the page."""
+        *_, saved, swap = run_steps({"asked": True}, notes(1), {"swap": True})
+        self.assertEqual((swap["went"], swap["reloads"], swap["input"]), (["stays"], 1, True))
+        *_, swap, again = run_steps({"asked": True}, refuse(notes(1), notes=503), {"swap": True}, refuse(WAIT))
+        self.assertEqual((swap["went"], swap["reloads"], again["reloads"], again["saved"]), (["stays"], 0, 1, [1]))
+
+    def test_words_that_are_on_their_way_to_the_bar_when_it_decides_are_seen(self):
+        *_, swap = run_steps({"asked": True}, {"swap": True, "late": notes(1)["post"]})
+        self.assertEqual((swap["went"], swap["input"], swap["saved"], swap["reloads"]), (["stays"], True, [1], 1))
+
+    def test_a_page_that_does_not_answer_is_judged_after_a_moment(self):
+        """Adversarial where: a page of an older version never says it is ready, so it never goes."""
+        *_, gone, swap = run_steps({"asked": True}, {"leave": True}, {"swap": True})
+        self.assertEqual(swap["went"], ["goes"])
 
 
 @unittest.skipUnless(NODE, "node is needed to run the bar's script")
@@ -154,6 +193,26 @@ class SaveAgain(unittest.TestCase):
         self.assertEqual(again["posted"], [], "the text was said, and is not half typed again")
         *_, again = run_steps(refuse(DRAFT, draft=503), refuse(notes(1)), WAIT)
         self.assertEqual([m["text"] for m in again["posted"]], ["half typed"])
+
+    def test_a_failed_send_leaves_no_box_and_holds_no_page_once_the_service_answers(self):
+        """Adversarial where: all is saved, and the box says for good that nothing is, the
+        changed page stays old, or it loads again from a service that is away."""
+        send = {"post": {"type": "send", "n": 1, "notes": []}}
+        failed, changed = run_steps(refuse(send, send=503), CHANGED)
+        self.assertEqual((failed["box"], changed["reloads"]), (None, 1))
+        steps = run_steps(refuse(send, send=0, ping=0), CHANGED, WAIT, WAIT, refuse(WAIT))
+        self.assertEqual([s["box"] for s in steps], [NO_SERVICE] * 4 + [None])
+        self.assertEqual([s["waits"] for s in steps], [[1000], [1000], [2000], [4000], []])
+        self.assertEqual([s["reloads"] for s in steps], [0, 0, 0, 0, 1])
+        steps = run_steps(refuse(notes(1), notes=503), refuse(send, send=503, notes=503), CHANGED, refuse(WAIT))
+        self.assertEqual([(s["box"], s["reloads"]) for s in steps], [(NO_SERVICE, 0)] * 3 + [(None, 1)])
+
+    def test_a_page_that_goes_while_the_service_is_asked_for_is_asked_for_no_more(self):
+        """Adversarial where: the question that is out asks again for a page that is gone, for
+        as long as the service is away."""
+        send = {"post": {"type": "send", "n": 1, "notes": []}}
+        *_, gone, later = run_steps(refuse(send, send=0, ping=0), {"wait": True, "drop_page": True}, WAIT)
+        self.assertEqual((gone["waits"], later["waits"]), ([], []))
 
     def test_a_send_is_not_pressed_again_by_itself_and_a_closed_review_is_not_asked_again(self):
         """Adversarial where: the send the page told as failed goes out later, beside

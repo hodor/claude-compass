@@ -564,6 +564,19 @@ HOST_SCRIPT = r"""
     window.parent.postMessage({ type: "compass-reload" }, "*");
     setTimeout(function () { if (!answered) location.reload(); }, 500);
   }
+  // While the bar decides whether this copy of the page goes, it takes no input, which would go with it.
+  var leaving = null;
+  function setLeaving(on) {
+    clearTimeout(leaving);
+    leaving = on ? setTimeout(function () { leaving = null; }, 1000) : null;
+  }
+  ["keydown", "beforeinput", "paste", "drop", "pointerdown", "mousedown", "click"].forEach(function (type) {
+    window.addEventListener(type, function (event) {
+      if (leaving === null) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }, true);
+  });
   window.addEventListener("message", function (event) {
     var data = event.data;
     if (event.source !== window.parent || !data || typeof data.type !== "string") return;
@@ -573,6 +586,10 @@ HOST_SCRIPT = r"""
     else if (data.type === "compass-hello") announce();
     else if (data.type === "compass-relay") relayBegan();
     else if (data.type === "compass-notice") showNotice(data.show === true, typeof data.words === "string" ? data.words : "");
+    else if (data.type === "compass-leave") {
+      setLeaving(true);
+      tellBar({ type: "compass-left", channel: channel });
+    } else if (data.type === "compass-stay") setLeaving(false);
     else if (data.type === "compass-reload-now") {
       deliver({ type: "page", state: "reloading" });
       reloadPage();

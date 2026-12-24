@@ -856,7 +856,7 @@ RELAY_SCRIPT = r"""
   function frames() { return Array.prototype.slice.call(document.querySelectorAll(".stage iframe")); }
   function linkOf(frame) {
     for (var k = 0; k < links.length; k++) if (links[k].frame === frame) return links[k];
-    var link = { frame: frame, turn: Promise.resolve(), away: false, source: null, instance: null, open: false };
+    var link = { frame: frame, turn: Promise.resolve(), away: false, written: 0, posting: 0, left: null, asking: null, source: null, instance: null, open: false };
     forget(link);
     links.push(link);
     return link;
@@ -887,10 +887,36 @@ RELAY_SCRIPT = r"""
   // that were not stored (`failed`), and whether its file changed since it loaded.
   function forget(link) {
     (link.failed || []).forEach(function (post) { clearTimeout(post.timer); });
+    stopAsking(link);
     link.newest = {};
     link.failed = [];
     link.changed = false;
   }
+  // How often the page in `frame` wrote something so far.
+  scope.compassWritten = function (frame) { return linkOf(frame).written; };
+  // Asks whether the page in `frame` can be taken away: `go()` when it wrote nothing since `written` and
+  // nothing it wrote waits, else `stay()`, and the page is told to load again once all is saved. The page
+  // takes no more input before it answers, so what it wrote until then has arrived. One that does not
+  // answer is judged after a moment.
+  scope.compassLeave = function (frame, written, go, stay) {
+    var link = linkOf(frame);
+    var timer = null;
+    function wrote() { return link.written !== written || link.posting > 0 || link.failed.length > 0; }
+    function end() {
+      if (link.left !== end) return;
+      link.left = null;
+      clearTimeout(timer);
+      if (!wrote()) return go();
+      tell(link, { type: "compass-stay" });
+      link.changed = true;
+      reloadWhenSaved(link);
+      stay();
+    }
+    link.left = end;
+    if (wrote() || !link.open) return end();
+    timer = setTimeout(end, 500);
+    tell(link, { type: "compass-leave" });
+  };
   scope.compassDrop = function (frame) {
     for (var k = links.length - 1; k >= 0; k--) {
       if (links[k].frame !== frame) continue;
@@ -910,13 +936,13 @@ RELAY_SCRIPT = r"""
     return held && held.id ? "answer " + held.id : "last";
   }
   function isNewest(link, message) { return link.newest[placeOf(message)] === message; }
-  // A changed page loads again once what it posted is saved. One with a failed post stays until that
-  // post is saved or something newer is written in its place.
+  // A changed page loads again once what it posted is saved and the service answers. One with a failed
+  // post stays until that post is saved or something newer is written in its place.
   function reloadWhenSaved(link) {
     var waited = link.turn;
     waited.then(function () {
       if (link.turn !== waited) reloadWhenSaved(link);
-      else if (link.changed && link.failed.length === 0) {
+      else if (link.changed && link.failed.length === 0 && !link.away) {
         link.changed = false;
         tell(link, { type: "compass-reload-now" });
       }
@@ -954,17 +980,40 @@ RELAY_SCRIPT = r"""
       } else if (message.type === "finished") close(link);
     };
   }
+  function stopAsking(link) {
+    clearTimeout(link.asking);
+    link.asking = null;
+  }
+  // Asks after `wait` whether the service is there again, when no post that is made again will tell.
+  function askLater(link, wait) {
+    var timer = link.asking = setTimeout(function () {
+      if (!link.away) return;
+      fetch("/ping", { cache: "no-store" }).then(function (response) { return response.ok; }, function () {
+        return false;
+      }).then(function (there) {
+        if (!link.away || link.asking !== timer) return;
+        if (!there) return askLater(link, Math.min(LONGEST_WAIT, wait * 2));
+        link.away = false;
+        notice(link);
+        if (link.changed) reloadWhenSaved(link);
+      });
+    }, wait);
+  }
   // Notes the outcome of a post. One that was not stored is made again after a wait that doubles, but
-  // for a send, which the page tells as failed and the person presses again, and for a review that is
-  // closed (410).
+  // for a send, which holds no words: the page tells it as failed and the person presses it again. A
+  // review that is closed (410) is not asked again.
   function settle(link, post, status) {
     var saved = status >= 200 && status < 300;
-    link.away = status === 0 || lost(status);
+    var isSend = post.message.type === "send";
+    stopAsking(link);
     link.failed = link.failed.filter(function (held) { return held !== post && isNewest(link, held.message); });
-    if (!saved && isNewest(link, post.message)) {
+    if (isSend && status >= 500) link.away = link.away && link.failed.length > 0;
+    else link.away = status === 0 || lost(status);
+    if (isSend && status === 0) askLater(link, FIRST_WAIT);
+    if (!saved && !isSend && isNewest(link, post.message)) {
       post.refused = status !== 0 && status !== 410 && post.tries > 0;
       link.failed.push(post);
-      if (post.message.type !== "send" && status !== 410) {
+      if (status !== 410) {
         post.timer = setTimeout(function () { again(link, post); }, Math.min(LONGEST_WAIT, FIRST_WAIT * Math.pow(2, post.tries)));
       }
     }
@@ -978,6 +1027,7 @@ RELAY_SCRIPT = r"""
     queue(link, post);
   }
   function post(link, message) {
+    link.written += 1;
     link.newest.last = link.newest[placeOf(message)] = message;
     queue(link, { message: message, tries: 0, refused: false, timer: null });
   }
@@ -989,6 +1039,7 @@ RELAY_SCRIPT = r"""
     function failed(error) {
       if (message.type === "send") tell(link, { type: "send-failed", n: message.n, error: error });
     }
+    link.posting += 1;
     link.turn = link.turn.then(function () {
       if (post.tries > 0 && !isNewest(link, message)) return null;
       return fetch(address, {
@@ -1014,7 +1065,7 @@ RELAY_SCRIPT = r"""
         settle(link, post, 0);
         failed("the review service did not answer");
       });
-    });
+    }).then(function () { link.posting -= 1; });
   }
   scope.addEventListener("message", function (event) {
     var data = event.data;
@@ -1036,6 +1087,7 @@ RELAY_SCRIPT = r"""
       var view = typeof data.view === "string" && /^[A-Za-z0-9]{8,40}$/.test(data.view) ? data.view : "";
       if (data.finished !== true) listen(link, served, view);
     } else if (data.type === "compass-bye") leave(link);
+    else if (data.type === "compass-left") { if (link.left) link.left(); }
     else if (data.type === "compass-post" && data.message && typeof data.message === "object" &&
              RELAYED.indexOf(data.message.type) >= 0) {
       link.open = true;
@@ -1226,12 +1278,26 @@ BAR_SCRIPT = r"""
   }
   // A page that is about to reload asks for it here: the new copy loads in a frame nobody sees and
   // takes the old one's place once it has loaded, so the stage never shows a blank frame. The new
-  // frame stays where it was added: a frame moved in the document loads its page again.
+  // frame stays where it was added: a frame moved in the document loads its page again. A page on which
+  // something was written meanwhile stays, and asks again once that is saved.
   function swapFrame(old, source) {
     source.postMessage({ type: "compass-reload-ack" }, "*");
     if (old.swapping) return;
     old.swapping = true;
     old.queued = old.queued || [];
+    var written = scope.compassWritten ? scope.compassWritten(old) : 0;
+    function takeAway(go) {
+      function stay() {
+        dropNext();
+        handOver(old, old);
+      }
+      if (scope.compassLeave) scope.compassLeave(old, written, go, stay);
+      else go();
+    }
+    function dropNext() {
+      if (scope.compassDrop) scope.compassDrop(next);
+      if (next.remove) next.remove();
+    }
     var next = document.createElement("iframe");
     next.setAttribute("title", old.getAttribute("title") || "");
     // The new copy is held as the old one is, from before it loads.
@@ -1244,24 +1310,27 @@ BAR_SCRIPT = r"""
     var timer = setTimeout(function () {
       if (settled) return;
       settled = true;
-      if (scope.compassDrop) scope.compassDrop(next);
-      if (next.remove) next.remove();
-      old.swapping = false;
-      old.onload = function () {
-        old.onload = null;
-        if (!old.swapping) handOver(old, old);
-      };
-      old.setAttribute("src", old.getAttribute("src"));
+      takeAway(function () {
+        dropNext();
+        old.swapping = false;
+        old.onload = function () {
+          old.onload = null;
+          if (!old.swapping) handOver(old, old);
+        };
+        old.setAttribute("src", old.getAttribute("src"));
+      });
     }, 15000);
     next.addEventListener("load", function () {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      next.removeAttribute("style");
-      if (scope.compassDrop) scope.compassDrop(old);
-      old.remove();
-      handOver(old, next);
-      renderDeck();
+      takeAway(function () {
+        next.removeAttribute("style");
+        if (scope.compassDrop) scope.compassDrop(old);
+        old.remove();
+        handOver(old, next);
+        renderDeck();
+      });
     });
     next.setAttribute("src", old.getAttribute("src"));
     old.parentNode.appendChild(next);
