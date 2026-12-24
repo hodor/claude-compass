@@ -12,6 +12,8 @@ TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".gif": "image/gif", ".webp"
          ".json": "application/json; charset=utf-8", ".css": "text/css; charset=utf-8", ".woff2": "font/woff2"}
 # The record in the folder of the review folder that names the Python service.
 SECRET_NAME = "serve-python.json"
+# The records that hold a service's secret, wherever they lie: a page reads none.
+_SECRET_NAMES = {"serve.json", SECRET_NAME, "review-service.json"}
 _RANGE = re.compile(r"bytes=([0-9]{0,18})-([0-9]{0,18})")
 # The rest of a start tag: a `>` inside a quoted attribute does not end it.
 _TAG_REST = r"""(?=[\s/>])(?:[^>"']|"[^"]*"|'[^']*')*>"""
@@ -64,26 +66,25 @@ def with_base(page_text, masked):
     return f"{page_text[:at]}<script>{BASE_SCRIPT}</script>{page_text[at:]}"
 
 
-def _holds_a_secret(target, private):
-    """Whether `target` is in the review folder `private` or is the record
-    `SECRET_NAME` beside it. Letter case is ignored, as some disks do."""
+def _is_private(target, private):
+    """Whether `target` is in the review folder `private` or has the name of a
+    record that holds a secret. Letter case is ignored, as some disks do."""
     parts, hidden = ([part.casefold() for part in path.parts] for path in (target, private))
-    return parts[:len(hidden)] == hidden or parts == [*hidden[:-1], SECRET_NAME]
+    return parts[:len(hidden)] == hidden or parts[-1] in _SECRET_NAMES
 
 
 def find(folder, private, relative):
     """The file the percent-encoded path segments `relative` name inside
     `folder`, or None: a segment that is empty, `.`, `..` or holds a separator,
-    a colon or a NUL; a file that resolves outside `folder`; one inside `private`,
-    or the record beside `private` that holds the service's secret; and a type
-    outside TYPES."""
+    a colon or a NUL; a file that resolves outside `folder`; one inside `private`
+    or named as a record that holds a secret; and a type outside TYPES."""
     parts = [unquote(part) for part in relative]
     if any(part in ("", ".", "..") or set(part) & set("/\\:\0") for part in parts):
         return None
     try:
         root = Path(folder).resolve()
         target = root.joinpath(*parts).resolve()
-        if root not in target.parents or _holds_a_secret(target, Path(private).resolve()) or not target.is_file():
+        if root not in target.parents or _is_private(target, Path(private).resolve()) or not target.is_file():
             return None
     except (OSError, ValueError, RuntimeError):
         return None
