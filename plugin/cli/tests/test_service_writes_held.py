@@ -7,6 +7,7 @@ record that loses its text or leaves a copy beside it, and a page's note stored
 twice by a service that starts anew.
 """
 
+import contextlib
 import hashlib
 import json
 import random
@@ -20,7 +21,7 @@ import reviewlib
 from tests.servicepair import open_side, rust_service  # noqa: F401
 from tests.test_review_notes import make_message, make_note
 from tests.test_review_page_writes import TORN_TEXT
-from tests.test_review_web_edit_links import held_by_another
+from tests import test_review_web_edit_links
 from tests.test_service_writes_parity import (
     FILES, PAGE, QUESTIONS, compare_both, files_of, leftovers, make_project, message, notes_of, record_of, words)
 
@@ -43,6 +44,26 @@ def open_answered(open_side, project, count=1, **options):
         ids.append(project.pair(number, QUESTIONS))
         project.put_notes(ids[-1], [make_note("n1", resolved=True)], answers=ANSWERS)
     return open_side(project.folder, **options), ids
+
+
+@contextlib.contextmanager
+def held_by_another(path, share, seconds):
+    """`test_review_web_edit_links.held_by_another`, tried again while a reader has
+    the file open."""
+    held, deadline = None, time.monotonic() + 5
+    while held is None:
+        held = test_review_web_edit_links.held_by_another(path, share, seconds)
+        try:
+            held.__enter__()
+        except AssertionError:
+            if time.monotonic() > deadline:
+                raise
+            held = None
+            time.sleep(0.02)
+    try:
+        yield
+    finally:
+        held.__exit__(None, None, None)
 
 
 def notes_file(side, rid):
