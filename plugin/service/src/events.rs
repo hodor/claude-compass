@@ -615,7 +615,10 @@ impl Stream {
         let document = self.document.as_mut().map(|document| document.compare(&mut kept.hashed));
         let (differs, is_unread) = document.unwrap_or_default();
         let mut is_held = review.is_held(&mut reader);
-        // A save that holds the session writes the notes, so the page looks again.
+        let body =
+            reader.object(&self.notes).filter(|body| body.get("notes").is_some_and(|notes| notes.as_list().is_some()));
+        // A save that holds the session writes the notes, so the page looks again. A
+        // save waits for the session, so no file is read while it is held here.
         let page = hold_within(&self.session, Duration::ZERO);
         if self.told.is_none() {
             self.told = page.as_deref().map(Told::new);
@@ -623,14 +626,6 @@ impl Stream {
         let Some(told) = &mut self.told else {
             return News { again: self.pause.next(true), ..News::default() };
         };
-        if differs && !review.compass_works(&mut reader) {
-            told.tell_answer(&mut out, review.answer(&mut reader));
-            say(&mut out, r#"{"type": "page-changed"}"#);
-            return end(out);
-        }
-        let mut moves = Vec::new();
-        let body =
-            reader.object(&self.notes).filter(|body| body.get("notes").is_some_and(|notes| notes.as_list().is_some()));
         // Notes that were written again as they were tell nothing.
         let news = body.map(|body| (kept.hash(&body), body)).filter(|(hash, body)| match &mut told.notes {
             Some((held, said)) if said == hash => {
@@ -639,10 +634,21 @@ impl Stream {
             }
             _ => true,
         });
-        match (news, page) {
+        let news = news.map(|(said, body)| (said, rename_notes(&self.view, &body), body));
+        let served = page.as_deref().zip(news.as_ref()).map(|(page, (_, renamed, body))| {
+            let list = renamed.as_ref().or(body.get("notes")).and_then(Value::as_list).unwrap_or_default();
+            (holds_more(list, &[&page.known, &told.sent]), page.text)
+        });
+        drop(page);
+        if differs && !review.compass_works(&mut reader) {
+            told.tell_answer(&mut out, review.answer(&mut reader));
+            say(&mut out, r#"{"type": "page-changed"}"#);
+            return end(out);
+        }
+        let mut moves = Vec::new();
+        match (news, served) {
             (Some(_), None) => is_held = true,
-            (Some((said, body)), Some(page)) => {
-                let renamed = rename_notes(&self.view, &body);
+            (Some((said, renamed, body)), Some((has_more, text))) => {
                 let notes = renamed.as_ref().or(body.get("notes"));
                 let list = notes.and_then(Value::as_list).unwrap_or_default();
                 let was_served = || {
@@ -650,9 +656,9 @@ impl Stream {
                     let path = reader.review.join(to_os(&self.notes));
                     fault::tick();
                     told.notes.is_none()
-                        && page.text.is_some_and(|text| fs::read_to_string(path).is_ok_and(|now| mark(&now) == text))
+                        && text.is_some_and(|text| fs::read_to_string(path).is_ok_and(|now| mark(&now) == text))
                 };
-                if holds_more(list, &[&page.known, &told.sent]) && !was_served() {
+                if has_more && !was_served() {
                     let replies = match renamed {
                         Some(_) => write_replies(notes).into(),
                         None => tell_replies(messages, said, notes),

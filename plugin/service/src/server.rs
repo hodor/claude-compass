@@ -1835,7 +1835,7 @@ impl Server {
             sessions: Sessions::default(),
             table: self.table.clone(),
         });
-        let project = Served {
+        let mut project = Served {
             key,
             shared: Arc::clone(&shared),
             review: None,
@@ -1845,6 +1845,7 @@ impl Server {
             clock: Clock::default(),
             worker: Worker::default(),
         };
+        project.worker.is_ending = self.handover.is_some();
         self.projects.insert(port, project);
         self.used = true;
         self.drop_pending(&from_os(shared.vault.as_os_str()));

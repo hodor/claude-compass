@@ -167,7 +167,7 @@ def test_a_hold_whose_request_was_refused_meanwhile_leaves(world, start_faulty, 
 CLOCK = r"""
 const timers = [];
 const setClock = (work, ms) => timers.push({ work, ms });
-const stopClock = (number) => { timers[number - 1].stopped = true; };
+const stopClock = (number) => { if (timers[number - 1]) timers[number - 1].stopped = true; };
 """
 STREAMS = CLOCK + PAGE_IN_BAR.replace(
     "EventSource, fetch: options.fetch, ...barClock,",
