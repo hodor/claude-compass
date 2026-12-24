@@ -1183,7 +1183,7 @@ class Handler:
         """Answer a bar or a page, which the service's own pages alone may
         frame. `policy` holds further Content-Security-Policy directives."""
         directives = "; ".join((*policy, "frame-ancestors 'self'"))
-        self.answer(200, html.encode("utf-8"), "text/html; charset=utf-8",
+        self.answer(200, html.encode("utf-8", "replace"), "text/html; charset=utf-8",
                     [("Content-Security-Policy", directives), ("X-Frame-Options", "SAMEORIGIN")])
 
     def answer_page(self, html):
