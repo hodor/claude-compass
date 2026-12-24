@@ -38,7 +38,6 @@ import json
 import os
 import re
 import socket
-import subprocess
 import sys
 import threading
 import time
@@ -54,6 +53,7 @@ from tests.servicevaults import Reviews  # noqa: E402
 from tests.test_review_machine_faults import BlockedFile  # noqa: E402
 from tests.test_review_serve_projects import (  # noqa: E402
     WINDOWS_ONLY,
+    refused_to_be_listed,
     remove_folder,
     renames_within,
     template,  # noqa: F401  (fixture)
@@ -732,24 +732,6 @@ def test_the_page_of_a_folder_made_again_is_told(open_side, tmp_path):
         assert list_types(stream.read_to("page-changed", 3)) == ["page-changed"]
 
 
-@contextlib.contextmanager
-def refused_to_be_listed(folder):
-    """Has `folder` refuse to be listed until the block ends; the files in it can
-    be opened by their names."""
-    def change(deny):
-        if sys.platform != "win32":
-            return folder.chmod(0o300 if deny else 0o700)
-        rule = ["/deny", "*S-1-1-0:(RD)"] if deny else ["/remove:d", "*S-1-1-0"]
-        subprocess.run(["icacls", str(folder), *rule], check=True, capture_output=True,
-                       creationflags=subprocess.CREATE_NO_WINDOW)
-
-    change(True)
-    try:
-        yield
-    finally:
-        change(False)
-
-
 def test_a_review_folder_that_cannot_be_listed_once_closes_no_page(open_side, tmp_path):
     """Adversarial where: a listing that failed is taken for an empty folder, so
     every review counts as withdrawn: the streams end, and the bars are told that
@@ -761,11 +743,6 @@ def test_a_review_folder_that_cannot_be_listed_once_closes_no_page(open_side, tm
         stream.read_to("answer-state")
         assert not bar.is_answered(0.1)
         with refused_to_be_listed(review.path.parent):
-            try:
-                os.listdir(review.path.parent)
-                pytest.skip("this user may list every folder")
-            except PermissionError:
-                pass
             review.path.with_name("other.json").write_bytes(b"{}")
             time.sleep(0.5)
         assert not stream.has_ended(0.2), "the stream of an open review ended"

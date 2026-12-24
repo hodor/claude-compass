@@ -1897,6 +1897,45 @@ def test_no_release_or_age_timer_starts_an_ended_watch_again(world):
     assert project.answers()
 
 
+@contextlib.contextmanager
+def refused_to_be_listed(folder):
+    """Has `folder` refuse to be listed until the block ends; the files in it can
+    be opened by their names."""
+    def change(deny):
+        if sys.platform != "win32":
+            return folder.chmod(0o300 if deny else 0o700)
+        rule = ["/deny", "*S-1-1-0:(RD)"] if deny else ["/remove:d", "*S-1-1-0"]
+        subprocess.run(["icacls", str(folder), *rule], check=True, capture_output=True,
+                       creationflags=subprocess.CREATE_NO_WINDOW)
+
+    change(True)
+    try:
+        try:
+            os.listdir(folder)
+        except PermissionError:
+            pass
+        else:
+            pytest.skip("this user may list every folder")
+        yield
+    finally:
+        change(False)
+
+
+def test_a_review_folder_that_cannot_be_listed_when_the_release_is_due_keeps_its_project(world):
+    """Adversarial where: a listing that failed is taken for a folder with no
+    review, so a project with an open review is released at that moment."""
+    world.start(world.project(), *times(2, 3))
+    project = world.attach(world.project())
+    port = project.port
+    connect_page(world, project).leave()
+    left = time.monotonic()
+    sleep_until(left + 2)
+    with refused_to_be_listed(reviewlib.review_dir(project.vault)):
+        sleep_until(left + 4)
+    assert not reviewlib.has_ended(project.request_file())
+    assert not wait_port_closed(port, 1), "a project with an open review was released"
+
+
 def test_a_stopped_projects_timers_do_not_act_on_its_next_attach(world):
     """Adversarial where: the release or watch timer armed before `/stop` is kept
     under the port, which the next attach takes again, so it releases the new
