@@ -32,8 +32,9 @@ the machine's service releases a project for a Python service that took it while
 it was being attached and that answers, and until it confirms the release
 `serve.json` names it. A service is the project's own when its `serve.json` names
 it and the port record does not give its port to another project that still
-exists (`reviewserve.is_kept_for_another`): a copied project folder brings the
-`serve.json` of its source, which is removed before the copy is attached.
+exists and holds the same secret (`reviewserve.is_kept_for_another`): a copied
+project folder brings the `serve.json` of its source, which is removed before
+the copy is attached.
 
 A Compass install holds `service/bin/` beside the folder of this module:
 `manifest.json`, which names the file and SHA-256 of each target's binary, and
@@ -635,7 +636,7 @@ def stop_listed(vault):
     answer = challenge and reviewserve.post_call(record, "attach", {"vault": folder}, challenge, ATTACH_SECONDS)
     # 409: another service has the project, the one its `serve.json` names.
     if answer and answer[0] in (200, 409):
-        info = reviewserve.read_info(vault)
+        info = reviewserve.read_own_info(vault)
         outcome = None if info is None else reviewserve.stop_service_of(info)
         if outcome is not None:
             return outcome

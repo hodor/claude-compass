@@ -573,13 +573,16 @@ def read_info(compass_vault, waits=False):
     return None
 
 
-def is_kept_for_another(compass_vault, port):
-    """Whether the port record names another project that still exists for
-    `port`, and not the project of `compass_vault`: the service on that port is
-    then the other project's. A folder that is gone is a project that was moved,
-    so its entry says nothing; one whose path is not local is not tested and
-    counts as existing. With no entry for `port`, or a record that cannot be
-    read, nothing says that the service is another project's."""
+def is_kept_for_another(compass_vault, info):
+    """Whether `info`, the `serve.json` of the project of `compass_vault`, came
+    with a copy of another project's folder: the port record names another
+    project that still exists for its port, and not this one, and the
+    `serve.json` of that project, when it can be read, holds the same secret. A
+    service that writes no record can have taken a port recorded for a project
+    with another secret. A folder that is gone is a project that was moved, so
+    its entry says nothing; one whose path is not local is not tested and counts
+    as existing. With no entry for the port, or a record that cannot be read,
+    nothing says that the service is another project's."""
     try:
         held = read_ports(ports_path())
     except (OSError, ValueError, RuntimeError):
@@ -587,7 +590,7 @@ def is_kept_for_another(compass_vault, port):
     mine = str(Path(compass_vault).resolve())
     is_kept = False
     for vault, kept in held.items():
-        if type(kept) is not int or kept != port:
+        if type(kept) is not int or kept != info["port"]:
             continue
         if vault == mine:
             return False
@@ -598,7 +601,8 @@ def is_kept_for_another(compass_vault, port):
             # One folder can be written in two ways, as on a disk that ignores letter case.
             if os.path.samefile(vault, mine):
                 return False
-            is_kept = True
+            theirs = read_info(Path(vault))
+            is_kept = is_kept or theirs is None or theirs["secret"] == info["secret"]
     return is_kept
 
 
@@ -606,7 +610,7 @@ def read_own_info(compass_vault, waits=False):
     """`read_info`, and None too for a `serve.json` that names the service of
     another project (`is_kept_for_another`)."""
     info = read_info(compass_vault, waits)
-    return None if info is None or is_kept_for_another(compass_vault, info["port"]) else info
+    return None if info is None or is_kept_for_another(compass_vault, info) else info
 
 
 def drop_copied_info(compass_vault):
@@ -614,12 +618,12 @@ def drop_copied_info(compass_vault):
     machine's service, which keeps the port and the secret it finds there, gives
     the project its own. OSError when it cannot be removed."""
     info = read_info(compass_vault, waits=True)
-    if info is None or not is_kept_for_another(compass_vault, info["port"]):
+    if info is None or not is_kept_for_another(compass_vault, info):
         return
     # Another client can have removed it meanwhile, and a service written its own.
     with hold_start_lock(compass_vault):
         info = read_info(compass_vault, waits=True)
-        if info is not None and is_kept_for_another(compass_vault, info["port"]):
+        if info is not None and is_kept_for_another(compass_vault, info):
             retry_while_open(lambda: info_path(compass_vault).unlink(missing_ok=True))
 
 
@@ -3511,8 +3515,8 @@ def find_running(compass_vault, takes_fixed=False):
     """`serve.json` of the project's own service when it answers, else None. A
     service whose process has ended is not asked: a connection to its port is
     refused only after about two seconds on Windows. `takes_fixed` is as
-    `ping_service` takes it: a caller that only names the service or its
-    addresses asks for it."""
+    `ping_service` takes it: a caller that tells of the service and hands it no
+    work asks for it."""
     info = read_own_info(compass_vault)
     if info is None or not reviewpost.is_alive(info["pid"]):
         return None

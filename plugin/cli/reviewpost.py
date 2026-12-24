@@ -17,7 +17,7 @@ a holder of the secret can report a write, and only for this call.
 
 import os
 import sys
-from _json import encode_basestring_ascii
+from _json import encode_basestring, encode_basestring_ascii
 from _socket import AF_INET, SOCK_STREAM, socket
 
 try:
@@ -119,19 +119,24 @@ def read_service():
 
 
 def is_kept_for_others(vault, port):
-    """Whether the machine's port record gives `port` to projects and none of
-    them is `vault`, as for a copied project folder, whose `serve.json` names the
-    service of its source. A project that was moved counts too: its commands then
-    do their work themselves. The record holds one entry on each line."""
+    """Whether the machine's port record may give `port` to other projects and
+    not to `vault`, as for a copied project folder, whose `serve.json` names the
+    service of its source. A record that is there and cannot be read counts, and
+    so does the entry of a project that was moved: the commands then do their
+    work themselves. The record holds one entry on each line."""
     home = os.environ.get("COMPASS_HOME", "").strip() or os.path.join(os.path.expanduser("~"), ".compass")
     try:
         with open(os.path.join(home, "review-ports.json"), "rb") as handle:
             lines = handle.read().decode("utf-8", "replace").split("\n")
-    except OSError:
+    except FileNotFoundError:
         return False
+    except OSError:
+        return True
     kept = [line.strip() for line in lines if line.rstrip("\r,").endswith(f'": {port}')]
-    mine = encode_basestring_ascii(os.path.realpath(vault))
-    return bool(kept) and not any(line.startswith(mine + ":") for line in kept)
+    folder = os.path.realpath(vault)
+    # Python's writers escape a letter outside ASCII, and the machine's service writes it as it is.
+    mine = (encode_basestring_ascii(folder) + ":", encode_basestring(folder) + ":")
+    return bool(kept) and not any(line.startswith(mine) for line in kept)
 
 
 def exchange(connection, request):

@@ -4,7 +4,7 @@ older release, which proves its secret with one fixed value.
 
 The rule: a service that `serve.json` names is the project's own unless the
 machine's port record gives its port to another project that still exists and
-not to this one.
+not to this one, and that project does not hold another secret.
 
 Adversarial themes: a send, an address, a stop or a reply of a copy that
 reaches the service of its source; one secret for two projects; a moved project
@@ -43,6 +43,7 @@ from tests.test_reviewmachine_older_service import (  # noqa: E402,F401
     start_older,
 )
 from tests.test_reviewmachine_replace import SECRET, is_served  # noqa: E402
+from tests.test_reviewmachine_replace_post import write_machine  # noqa: E402
 
 BOTH_PROOFS = pytest.mark.parametrize("takes_nonce", [True, False], ids=["current proof", "fixed proof"])
 
@@ -55,9 +56,9 @@ def link_folder(link, folder):
         os.symlink(folder, link, target_is_directory=True)
 
 
-def record_ports(world, entries):  # noqa: F811
-    (world.home / reviewserve.PORTS_NAME).write_text(
-        json.dumps({str(vault): port for vault, port in entries.items()}, indent=2), encoding="utf-8")
+def record_ports(world, entries, escapes=True):  # noqa: F811
+    text = json.dumps({str(vault): port for vault, port in entries.items()}, indent=2, ensure_ascii=escapes)
+    (world.home / reviewserve.PORTS_NAME).write_text(text, encoding="utf-8")
 
 
 def copy_project(world, source, name):  # noqa: F811
@@ -83,22 +84,28 @@ def test_a_port_is_another_projects_only_by_an_entry_of_one_that_still_exists(wo
     of this very project, takes its service away; or the entry of the source is
     not seen."""
     port, other = 20000, 20001
+    info = {"port": port, "pid": os.getpid(), "secret": SECRET}
     mine, source = world.project("mine").resolve(), world.project("source").resolve()
     gone = world.base / "gone" / ".compass"
     gone_with_its_folder = world.base / "gone" / "deeper" / "project" / ".compass"
     link_folder(world.base / "link", mine.parent)
     linked = world.base / "link" / ".compass"
-    kept = {"no record": reviewserve.is_kept_for_another(mine, port)}
+    same, differs = world.project("same").resolve(), world.project("differs").resolve()
+    reviewserve.write_info(same, info)
+    reviewserve.write_info(differs, {**info, "secret": "d" * 43})
+    kept = {"no record": reviewserve.is_kept_for_another(mine, info)}
     for name, entries in {"no entry": {}, "another port": {source: other}, "another project": {source: port},
                           "a moved project": {gone: port}, "moved with the folder above": {gone_with_its_folder: port},
                           "both": {source: port, mine: port}, "this folder by another path": {linked: port},
-                          "moved, and another project": {gone: port, source: port}}.items():
+                          "moved, and another project": {gone: port, source: port}, "same secret": {same: port},
+                          "another secret": {differs: port}, "both secrets": {same: port, differs: port}}.items():
         record_ports(world, entries)
-        kept[name] = reviewserve.is_kept_for_another(mine, port)
+        kept[name] = reviewserve.is_kept_for_another(mine, info)
     (world.home / reviewserve.PORTS_NAME).write_text("{ cut", encoding="utf-8")
-    kept["no JSON"] = reviewserve.is_kept_for_another(mine, port)
+    kept["no JSON"] = reviewserve.is_kept_for_another(mine, info)
 
-    assert [name for name, is_kept in kept.items() if is_kept] == ["another project", "moved, and another project"]
+    assert [name for name, is_kept in kept.items() if is_kept] == [
+        "another project", "moved, and another project", "same secret", "both secrets"]
 
 
 def test_a_project_on_a_network_disk_counts_as_existing_and_is_not_tested(world):  # noqa: F811
@@ -107,7 +114,7 @@ def test_a_project_on_a_network_disk_counts_as_existing_and_is_not_tested(world)
     away = "//nowhere.invalid/share/source/.compass"
     record_ports(world, {away: 20000})
     with mock.patch.object(os.path, "samefile", side_effect=AssertionError("tested on disk")):
-        assert reviewserve.is_kept_for_another(world.project("mine"), 20000)
+        assert reviewserve.is_kept_for_another(world.project("mine"), {"port": 20000, "secret": SECRET})
 
 
 # -- a send --------------------------------------------------------------------
@@ -127,15 +134,19 @@ def test_a_send_of_a_copy_leaves_the_service_of_its_source(world, programs, take
 
 
 @BOTH_PROOFS
-@pytest.mark.parametrize("held", ["a folder that is gone", "nothing"])
-def test_a_project_keeps_its_service_when_the_record_gives_the_port_to(
-        world, programs, takes_nonce, held):  # noqa: F811
+@pytest.mark.parametrize("held", ["a folder that is gone", "nothing", "a project with another secret"])
+def test_a_project_that_is_no_copy_keeps_its_service(world, programs, takes_nonce, held):  # noqa: F811
     """Adversarial where: a moved project, or one whose service wrote no record,
-    is taken for a copy and gets a second service."""
+    is taken for a copy and gets a second service. `held` is what the record
+    gives the port to."""
     program = programs(takes_nonce=takes_nonce)
     vault = world.project("moved")
     reviewserve.write_info(vault, program.info)
-    record_ports(world, {} if held == "nothing" else {world.base / "before" / ".compass": program.info["port"]})
+    owner = world.base / "before" / ".compass"
+    if held == "a project with another secret":
+        owner = world.project("before").resolve()
+        reviewserve.write_info(owner, {**program.info, "pid": finished_pid(), "secret": "d" * 43})
+    record_ports(world, {} if held == "nothing" else {owner: program.info["port"]})
 
     assert world.start(vault) == program.info
     assert reviewserve.read_info(vault) == program.info
@@ -215,7 +226,37 @@ def test_no_command_of_a_copy_reaches_the_service_of_its_source(world, programs,
     assert program.posts == []
 
 
-def test_a_reply_reaches_the_service_of_a_project_recorded_beside_another(world, monkeypatch):  # noqa: F811
+def test_the_stop_of_a_copy_that_waits_for_the_service_leaves_the_one_of_its_source(
+        world, programs, monkeypatch, capsys):  # noqa: F811
+    """Adversarial where: the machine's service refuses the copy for the service
+    of its source, and the stop then takes that one for the copy's."""
+    program = programs(takes_nonce=True)
+    _, vault = make_copy(world, program.info)
+    write_machine(world, os.getpid(), 40000, handover=[[str(vault.resolve()), 20001]])
+    monkeypatch.setattr(reviewmachine, "_ask_recorded_service", lambda: ({"port": 40000, "secret": SECRET}, "c" * 32))
+    called = []
+    monkeypatch.setattr(reviewserve, "post_call", lambda info, name, *args: called.append(name) or (409, b""))
+
+    code = reviewserve.stop_running(vault)
+
+    said = capsys.readouterr().err
+    assert (code, called) == (1, ["attach"]) and "still waits for the review service" in said, said
+
+
+def test_a_reply_does_not_use_a_service_while_the_port_record_cannot_be_read(world, monkeypatch):  # noqa: F811
+    """Adversarial where: a record that is being replaced counts as none, and the
+    reply of a copy is written into a review of its source."""
+    _, vault = make_copy(world, {"port": 20000, "pid": os.getpid(), "secret": SECRET})
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(vault.parent))
+    monkeypatch.setenv("COMPASS_HOME", str(world.base / "unreadable"))
+    # A folder is refused as a file that another program holds is.
+    (world.base / "unreadable" / reviewserve.PORTS_NAME).mkdir(parents=True)
+
+    assert reviewpost.read_service() is None
+
+
+@pytest.mark.parametrize("escapes", [True, False], ids=["written by Python", "written by the machine's service"])
+def test_a_reply_reaches_the_service_of_a_project_recorded_beside_another(world, monkeypatch, escapes):  # noqa: F811
     """Adversarial where: an entry of the project itself, among others or last
     in the record, is not seen, so no reply uses the running service."""
     vault, port = world.project("caf\u00e9 one"), 20000
@@ -224,7 +265,7 @@ def test_a_reply_reaches_the_service_of_a_project_recorded_beside_another(world,
     other = world.project("other").resolve()
     found = []
     for entries in ({}, {other: 120000}, {other: port, vault.resolve(): port}, {vault.resolve(): port, other: 20001}):
-        record_ports(world, entries)
+        record_ports(world, entries, escapes)
         found.append(reviewpost.read_service())
 
     assert found == [(port, SECRET)] * 4
