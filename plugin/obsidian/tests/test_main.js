@@ -12009,6 +12009,51 @@ describe("page: a write of the page that fails", () => {
     assert.equal(closed.app.store.has(PG_NOTES), false);
     assert.equal(closed.held.size, 0);
   });
+
+  // Adversarial where: another writer of the notes stored a newer text of the note while the write waited,
+  // and the older one is written over it.
+  test("is not made again over a text that another page stored meanwhile", async (t) => {
+    const r = await open(t);
+    r.disk.full = true;
+    await r.type("older", 1);
+    r.disk.full = false;
+    r.app.store.set(PG_NOTES, JSON.stringify({ ...pgRead(r.app), draft: "newer", draft_note: "n1", drafts: { n1: "newer" } }));
+    await r.wait();
+    assert.equal(pgRead(r.app).drafts.n1, "newer");
+  });
+
+  // Adversarial where: the accepted move waits, the person draws the note on a third card, and the note
+  // gets the card of the older move with the place of the newer one.
+  test("puts no note back on the card of an accepted move after the note was moved on", async (t) => {
+    const r = await open(t);
+    const card = () => pgRead(r.app).notes.find((n) => n.id === "n1").anchor.card_id;
+    const on = (card_id) => [pgNote("n1", { anchor: { ...pgNote("n1").anchor, card_id } })];
+    await pgFromFrame(r.frame, pgNotesMsg(1, on("c1")));
+    r.disk.full = true;
+    await pgFromFrame(r.frame, { type: "move-accepted", note: "n1", card_id: "c2" });
+    await pgFromFrame(r.frame, pgNotesMsg(2, on("c2")));
+    r.disk.full = false;
+    await pgFromFrame(r.frame, pgNotesMsg(3, on("c3")));
+    assert.equal(card(), "c3");
+    await r.wait();
+    assert.equal(card(), "c3");
+  });
+
+  // Adversarial where: Obsidian moves the panel and draws the frame again while the write waits, the
+  // person types and empties the field on the new page, and the text of the old page comes back.
+  test("brings no text of an earlier page back into a field that was emptied since", async (t) => {
+    const r = await open(t);
+    r.disk.full = true;
+    await r.type("older", 1);
+    await pgLoad(r.frame);
+    await pgQuiet();
+    r.disk.full = false;
+    await pgLoad(r.frame);
+    await r.type("newer", 1);
+    await r.type("", 2);
+    await r.wait();
+    assert.deepEqual(pgRead(r.app).drafts || {}, {});
+  });
 });
 
 describe("the status of a review no one reports on", () => {
