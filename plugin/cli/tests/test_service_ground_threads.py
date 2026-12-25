@@ -27,7 +27,7 @@ from tests.test_review_serve_projects import (  # noqa: E402
     wait_until,
     world,  # noqa: F401  (fixture)
 )
-from tests.test_service_ground import MB, open_part, write_tmp  # noqa: E402
+from tests.test_service_ground import MB, PART, open_part, part_path, send, write_tmp  # noqa: E402
 from tests.test_service_ground_slow_post import ask_stuck  # noqa: E402
 from tests.test_service_watch_post import count_resources  # noqa: E402
 
@@ -38,9 +38,9 @@ SHARE = 16 + 4
 
 
 @WINDOWS_ONLY
-def test_files_past_the_bound_on_threads_wait_and_arrive_whole(world, start_faulty):  # noqa: F811
+def test_files_past_the_bound_on_threads_wait_and_then_go_on(world, start_faulty):  # noqa: F811
     """Adversarial where: each stuck file of a page with many takes a thread; a
-    file that waits for one is ended after 10 s though its own read never began;
+    file that waits for one is ended at once, or does not go on when one is free;
     or another project has to wait too."""
     project, other = world.project(), world.project()
     process = start_faulty(project)
@@ -59,9 +59,7 @@ def test_files_past_the_bound_on_threads_wait_and_arrive_whole(world, start_faul
         beside, whole = open_part(other, "fault-file.bin")
         assert whole.read() == data, "a file of another project waited"
         beside.close()
-        time.sleep(11)
-        ended = len(select.select([sock for _, sock in pairs], [], [], 0)[0])
-        assert ended <= SHARE, f"{ended} files were ended, those that waited too"
+        assert not select.select([sock for _, sock in pairs], [], [], 3)[0], "a file was ended before its time"
         for stuck, _ in pairs:
             stuck.release()
         assert reply.read() == data, "the file that waited did not arrive whole"
@@ -97,3 +95,30 @@ def test_a_stop_ends_the_files_that_wait_for_a_thread(world, start_faulty):  # n
     for stuck, _ in pairs:
         stuck.release()
     assert open_events(world, other, seconds=10) == 200
+
+
+@WINDOWS_ONLY
+def test_the_files_of_clients_that_left_are_let_go_while_others_are_stuck(world, start_faulty):  # noqa: F811
+    """Adversarial where: a client that closed its page while its file waited for
+    a thread is not seen to have left, so its connection and its file stay open
+    for as long as the disk hangs."""
+    project = world.project()
+    process = start_faulty(project)
+    write_tmp(project, "fault-file.bin", os.urandom(MB))
+    pairs = ask_stuck(project, 16)
+    time.sleep(0.5)
+    handles = count_resources(process.pid)[0]
+    socks = [send(project.port, "GET", part_path(project, "fault-file.bin")) for _ in range(50)]
+    try:
+        for sock in socks:
+            taken = 0
+            while taken < PART:
+                taken += len(sock.recv(65536))
+        assert count_resources(process.pid)[0] >= handles + 50, "the files do not wait"
+        for sock in socks:
+            sock.close()
+        assert wait_until(lambda: count_resources(process.pid)[0] <= handles + 5, 4), "files of clients that left stay"
+    finally:
+        for stuck, sock in pairs:
+            stuck.release()
+            sock.close()

@@ -263,26 +263,36 @@ GIVEN_UP = STREAMS[:STREAMS.rindex("(async")] + r"""
 (async () => {
   const status = Number(process.env.STATUS);
   const page = pageInBar({ host: process.env.HOST_SCRIPT, relay: process.env.RELAY_SCRIPT, state: { finished: false },
-    fetch: async () => ({ ok: false, status, json: async () => ({}) }) });
+    fetch: async (url, asked) => {
+      const answered = asked.method === "POST" ? 503 : status;
+      return { ok: false, status: answered, json: async () => ({}) };
+    } });
+  await settle();
+  if (process.env.WRITES) page.layer.post({ type: "notes", rev: 1, notes: [] });
   await settle();
   const [source] = page.sources;
   source.readyState = 2;
   source.onerror({ type: "error" });
   await settle();
-  timers.forEach((timer) => { if (!timer.stopped) timer.work(); });
+  timers.slice().forEach((timer) => { if (!timer.stopped) timer.work(); });
   await settle();
-  console.log(page.sources.length);
+  console.log(page.sources.length, page.box() !== null);
 })();
 """
 
 
 @pytest.mark.skipif(NODE is None, reason="node is needed to run the relay script")
+@pytest.mark.parametrize("writes", ["", "yes"], ids=["read", "written on"])
 @pytest.mark.parametrize("status, opened", [(403, 1), (404, 1), (410, 1), (503, 2), (500, 2)])
-def test_a_stream_is_asked_for_again_only_where_it_can_still_open(status, opened):
+def test_a_stream_is_asked_for_again_only_where_it_can_still_open(status, opened, writes):
     """Adversarial where: a tab left open on a review that is over, or on an
-    address that opens nothing, asks for its stream for as long as it is open; or
-    a folder that is slow is taken for one of these."""
-    env = dict(os.environ, HOST_SCRIPT=reviewserve.HOST_SCRIPT, RELAY_SCRIPT=web.RELAY_SCRIPT, STATUS=str(status))
+    address that opens nothing, asks for its stream for as long as it is open, or
+    says that what the person wrote is not saved when nothing was written; a
+    folder that is slow is taken for one of these; or the words on notes that were
+    not stored go away with the stream."""
+    env = dict(os.environ, HOST_SCRIPT=reviewserve.HOST_SCRIPT, RELAY_SCRIPT=web.RELAY_SCRIPT, STATUS=str(status),
+               WRITES=writes)
+    box = "true" if writes or opened > 1 else "false"
     done = subprocess.run([NODE, "-e", GIVEN_UP], capture_output=True, text=True, encoding="utf-8", timeout=60, env=env,
                           creationflags=NO_WINDOW)
-    assert (done.returncode, done.stdout.strip()) == (0, str(opened)), done.stderr[-1500:]
+    assert (done.returncode, done.stdout.strip()) == (0, f"{opened} {box}"), done.stderr[-1500:]
