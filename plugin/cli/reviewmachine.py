@@ -27,11 +27,12 @@ A send waits for the machine's service while its process runs and is on its way:
 that runs and does not answer, `ATTACH_SECONDS` for an attach and the first
 answer of the project's port, `BUSY_SECONDS` for one that refuses for now. After
 `TELL_SECONDS` one line says that the command waits. The Python service is for a
-program that is missing, does not run, has ended or stays silent past its limit,
-and the log and one line on stderr say which. A send of a project whose Python
-service does not answer within `SILENT_SECONDS` stays with that one. A start that fails is written to `review-service.failure`,
-so the sends that waited for it on the lock, and would start the same binary,
-start nothing themselves. A project held by a live Python service stays with it:
+program that is missing, does not run, has ended, refuses the project or stays
+silent past its limit, and the log and one line on stderr say which. A send of a
+project whose Python service does not answer within `SILENT_SECONDS` stays with
+that one. A start that fails is written to `review-service.failure`, so the sends
+that waited for it on the lock, and would start the same binary, start nothing
+themselves. A project held by a live Python service stays with it:
 the machine's service releases a project for a Python service that took it while
 it was being attached and that answers, and until it confirms the release
 `serve.json` names it. A service is the project's own when its `serve.json` names
@@ -100,23 +101,23 @@ FAILURE_NAME = "review-service.failure"
 SILENT_SECONDS = 10
 # The same for the machine's service, which a loaded machine can keep from answering.
 MACHINE_SECONDS = 30
-# The longest a client waits for the starts before its own: longer than one start and the wait for a
-# service that runs.
+# The longest a client waits for the starts before its own: longer than one takeover, which asks the
+# service that runs, tries the new binary, ends the service and starts the next.
 LOCK_SECONDS = 120
 # The longest a service takes to answer an attach, which can wait on the port record, and then to
 # answer on the project's port.
 ATTACH_SECONDS = 30
 # The longest a service takes to give the list of every project's reviews.
 LIST_SECONDS = 30
-# How long an attach answered 503, as by a service that is ending, is sent again,
-# and likewise one that met a service being replaced.
+# How long an attach answered 503, as by a service that is ending, is sent again to one service, and
+# likewise one that a service that runs dropped or that met a service being replaced.
 BUSY_SECONDS = 20
 # How long a command waits before it says so.
 TELL_SECONDS = 2
 # How long a service has to end after it answered a handover, before it is stopped.
 HANDOVER_SECONDS = 5
-# How long a folder that is not on a disk of this machine has to say whether its project is served.
-SHARE_SECONDS = 3
+# How long the recorded project folders have to say whether a service serves them.
+LOOK_SECONDS = 8
 # How long a binary that failed is not tried again in place of a service that runs.
 HOLD_BACK_SECONDS = 3600
 # The pause before a process image that could not be told is looked at again.
@@ -380,7 +381,7 @@ def start(vault, on_silent=None):
             info = _find_own_service(vault, on_silent, takes_fixed=True)
             if info is None:
                 log(f"{vault}: {why}; starting the project's Python service")
-                sys.stderr.write(f"compass review: {why}; the project gets a service of its own\n")
+                sys.stderr.write(f"compass review: {why}; starting a service of the project's own\n")
                 info = reviewserve.start_detached(vault, reviewserve.default_port())
                 if info is None:
                     log(f"{vault}: the project's Python service did not start")
@@ -688,14 +689,16 @@ def _serves(service, vault):
             or reviewserve.is_kept_for_another(vault, info)):
         return None
     answered, challenge = reviewserve.ping_service(info)
-    return None if answered and challenge is None else info["port"]
+    # A look at a free port of another thread takes the port for a moment.
+    is_served = challenge is not None or not answered and _is_taken(info["port"])
+    return info["port"] if is_served else None
 
 
 def _list_served(service):
     """`[vault, port]` of each project of the port record that the live service
-    `service` serves (`_serves`). The folders that are not on a disk of this
-    machine are read side by side, and one that does not answer within
-    `SHARE_SECONDS` is left out: the caller holds the start lock."""
+    `service` serves (`_serves`). The caller holds the start lock, so the folders
+    are read side by side, and one that does not answer within `LOOK_SECONDS`, as
+    on a share that is away, is left out."""
     import reviewserve
 
     try:
@@ -708,20 +711,16 @@ def _list_served(service):
         with contextlib.suppress(OSError, ValueError, RuntimeError):
             ports[vault] = _serves(service, Path(vault))
 
-    far = [vault for vault in recorded if not reviewserve.is_local_path(vault)]
-    looks = [threading.Thread(target=look, args=(vault,), daemon=True) for vault in far]
+    looks = [threading.Thread(target=look, args=(vault,), daemon=True) for vault in recorded]
+    deadline = time.monotonic() + LOOK_SECONDS
     for one in looks:
         one.start()
-    deadline = time.monotonic() + SHARE_SECONDS
-    for vault in recorded:
-        if vault not in far:
-            look(vault)
     for one in looks:
         one.join(max(0, deadline - time.monotonic()))
     found = dict(ports)
     for vault in recorded:
         if vault not in found:
-            log(f"{vault}: not handed to the next review service: its folder did not answer")
+            log(f"{vault}: not handed to the next review service: its folder did not answer or cannot be read")
     return [[vault, found[vault]] for vault in recorded if found.get(vault) is not None]
 
 
@@ -775,6 +774,7 @@ def _check_copy():
     return None if done.returncode == 0 else f"{binary} --version ended with exit code {done.returncode}"
 
 
+@_tell_wait()
 def stop_listed(vault):
     """`--serve --stop` of a project that no service answers for and the machine
     record hands on: a service that runs is given the project and told to stop
@@ -830,6 +830,7 @@ def _write_record(held):
         draft.unlink(missing_ok=True)
 
 
+@_tell_wait()
 def restart():
     """Replace the machine's service with one of this install's copy, or start
     one when none runs: None, or why it cannot be done."""
@@ -838,7 +839,7 @@ def restart():
     # The binary is tried before the lock, which other sends wait for.
     why = _check_copy()
     try:
-        with _tell_wait(), reviewserve.hold_file_lock(find_compass_home() / LOCK_NAME, LOCK_SECONDS):
+        with reviewserve.hold_file_lock(find_compass_home() / LOCK_NAME, LOCK_SECONDS):
             service, challenge = _ask_recorded_service()
             if challenge is not None:
                 if why:
@@ -852,6 +853,7 @@ def restart():
     return None
 
 
+@_tell_wait()
 def stop_all():
     """End the machine's service with every project it serves; the next start
     serves them again. `(was running, None)`, or `(True, reason)` when it cannot
@@ -961,17 +963,17 @@ def read_home_list():
 
     why = None
     # A service that was replaced meanwhile leaves its request to the next one.
-    for _ in range(2):
-        try:
-            with _tell_wait():
+    with _tell_wait():
+        for _ in range(2):
+            try:
                 service, _ = _reach_service()
-        except (_NoService, OSError, RuntimeError) as error:
-            why = str(error)
-            break
-        try:
-            return _ask_home_list(service), None
-        except (OSError, ValueError, http.client.HTTPException) as error:
-            why = f"the review service on port {service['port']} gives no list: {error or type(error).__name__}"
+            except (_NoService, OSError, RuntimeError) as error:
+                why = str(error)
+                break
+            try:
+                return _ask_home_list(service), None
+            except (OSError, ValueError, http.client.HTTPException) as error:
+                why = f"the review service on port {service['port']} gives no list: {error or type(error).__name__}"
     log(f"list: {why}")
     return None, why
 
@@ -1063,14 +1065,16 @@ def _was_replaced(service):
 def _attach(vault, on_silent):
     """Attach the project of `vault` to the machine's service and return its
     `serve.json`; `_NoService` when it is not attached."""
-    busy = give_up = None
+    # No row of services that each take their time holds the command for longer.
+    last = time.monotonic() + LOCK_SECONDS
+    asked = give_up = None
     while True:
         try:
             return _attach_once(vault, on_silent)
         except _Again as why:
             # Each service has its own time: the next one may have taken long to start.
-            if why.pid != busy:
-                busy, give_up = why.pid, time.monotonic() + BUSY_SECONDS
+            if why.pid != asked:
+                asked, give_up = why.pid, min(last, time.monotonic() + BUSY_SECONDS)
             if time.monotonic() > give_up:
                 raise _NoService(f"{why} for {BUSY_SECONDS} s") from why
             time.sleep(0.2)

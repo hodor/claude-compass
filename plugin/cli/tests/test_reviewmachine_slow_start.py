@@ -172,9 +172,10 @@ def test_a_serve_json_held_after_the_attach_is_read_when_it_is_free(
     written, the client reads none, and the project counts as not attached."""
     world.start(world.project("alpha"))
     vault = world.project("beta")
-    post, holders = reviewserve.post_call, []
+    post, holders, attaches = reviewserve.post_call, [], []
 
     def scanned(info, name, *args):
+        attaches.append(name)
         answer = post(info, name, *args)
         if name == "attach" and not holders:
             held = threading.Event()
@@ -195,7 +196,7 @@ def test_a_serve_json_held_after_the_attach_is_read_when_it_is_free(
         holder.join(10)
 
     check_alone(world, vault, info, python_starts)
-    assert "no service proves" not in world.month_log()
+    assert attaches == ["attach"], "the file was not waited for, and the attach was sent again"
 
 
 def test_a_fallback_from_a_silent_attach_says_that_nothing_was_answered(world, monkeypatch, capsys):  # noqa: F811
@@ -239,4 +240,6 @@ def test_a_quick_start_says_nothing(world, capsys):  # noqa: F811
 def test_the_sends_behind_a_start_wait_longer_than_the_start_may_take():
     """Adversarial where: a send queued behind a slow first start gives up before
     that start does, and starts a Python service beside it."""
-    assert reviewmachine.LOCK_SECONDS >= reviewserve.DETACH_SECONDS + reviewmachine.SILENT_SECONDS
+    takeover = (reviewmachine.MACHINE_SECONDS + reviewserve.DETACH_SECONDS + reviewmachine.LOOK_SECONDS
+                + 2 * reviewmachine.HANDOVER_SECONDS + reviewserve.DETACH_SECONDS)
+    assert reviewmachine.LOCK_SECONDS >= takeover
