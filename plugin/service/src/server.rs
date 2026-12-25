@@ -822,8 +822,9 @@ impl Server {
     fn read_part(&mut self, token: Token, port: u16, mut part: FilePart) {
         let vault = self.projects.get(&port).map(|project| project.shared.vault.clone());
         let is_started = vault.is_some_and(|vault| {
+            let path = Some(part.path().to_path_buf());
             let read = Box::new(move || Done::Part(part.read_next().is_ok().then_some(part)));
-            let whom = For { port, token, limit: PAGE_LIMIT };
+            let whom = For { path, port, token, limit: PAGE_LIMIT };
             self.apart.start(whom, Context::Project(vault), read, &self.reply_sender, &self.waker)
         });
         if !is_started {
@@ -1030,7 +1031,13 @@ impl Server {
 
     /// A request of the routes of `home`.
     fn take_main_page(&mut self, token: Token, request: &Request, is_local: bool) -> Option<Answer> {
-        let taken = self.main_page.take(token, request, is_local, &self.secret, self.projects.is_empty());
+        let is_idle = self.projects.is_empty();
+        let taken =
+            fault::guard(Context::Service, || self.main_page.take(token, request, is_local, &self.secret, is_idle));
+        let Some(taken) = taken else {
+            self.renew_main_page();
+            return Some(Answer { headers: home::HEADERS.into(), ..Answer::refusal(500) });
+        };
         let connection = self.connections.get_mut(&token)?;
         match taken {
             Take::Answer(answer) => {
@@ -1047,12 +1054,30 @@ impl Server {
         None
     }
 
+    /// Puts a new state in the place of the one that a panic of the routes of
+    /// `home` left half changed. The connections it had are closed.
+    fn renew_main_page(&mut self) {
+        let held = self.main_page.connections();
+        self.main_page = Home::new(&self.home, self.times, Arc::clone(&self.waker));
+        self.main_page.stay_for_page();
+        for token in held {
+            self.close(token);
+        }
+    }
+
     /// Does what the routes of `home` have due.
     fn run_main_page(&mut self, now: Instant) {
         let connections = &self.connections;
         let is_behind =
             |token| connections.get(&token).is_some_and(|held: &Connection| held.output.len() - held.sent > BEHIND);
-        for act in self.main_page.run(now, is_behind) {
+        let mut acts = Vec::new();
+        let is_done = fault::guard(Context::Service, || self.main_page.run(now, is_behind, &mut acts)).is_some();
+        if !is_done {
+            self.renew_main_page();
+            // The connections of its clicks are closed.
+            acts.retain(|act| !matches!(act, Act::Attach(..)));
+        }
+        for act in acts {
             match act {
                 Act::Answer(tokens, answer) => {
                     for token in tokens {
@@ -1142,6 +1167,9 @@ impl Server {
                 {
                     self.close(token);
                 }
+                for token in self.apart.start_waiting(&self.reply_sender, &self.waker) {
+                    self.close(token);
+                }
             } else {
                 let project = self.projects.get_mut(&port);
                 let Some((project, ended)) = project.and_then(|project| {
@@ -1149,10 +1177,8 @@ impl Server {
                     Some((project, ended))
                 }) else {
                     // The project was released while the job ran.
-                    match done {
-                        Some(Done::Checked(checks)) => self.stop_checks(checks),
-                        Some(Done::Hold { mut hold, .. }) => drop(hold.check.stop()),
-                        _ => {}
+                    if let Some(Done::Checked(checks)) = done {
+                        self.stop_checks(checks);
                     }
                     continue;
                 };
@@ -1195,7 +1221,7 @@ impl Server {
         }
     }
 
-    /// How many pages of the project of the connection `token` were refused since
+    /// How often pages of the project of the connection `token` were refused since
     /// the last one that came.
     fn count_refused(&self, token: Token) -> u32 {
         let port = self.connections.get(&token).map(|connection| connection.port);
@@ -1229,9 +1255,9 @@ impl Server {
             }
             Some(Done::Taken) => self.release(port),
             Some(Done::Hold { hold, review }) => {
-                match ended.token.filter(|token| self.connections.contains_key(token)) {
+                match ended.token {
                     Some(token) => self.hold_page(token, port, review, hold),
-                    // Its client left, or was told that the folder does not answer.
+                    // Its client was told that the folder does not answer.
                     None => self.push_job(port, Job::Leave(hold.check)),
                 }
             }
@@ -1259,16 +1285,28 @@ impl Server {
     }
 
     /// Answers the connection of `token` for the project on `port`, whose files
-    /// do not answer. A person who waits for a page gets one that loads again.
+    /// do not answer.
     fn refuse_unreachable(&mut self, token: Token, port: u16) {
-        let navigates = self.connections.get(&token).is_some_and(|connection| connection.navigates);
-        let Some(project) = self.projects.get_mut(&port).filter(|_| navigates) else {
-            return self.reply(token, Answer::unreachable());
-        };
-        project.worker.refused = project.worker.refused.saturating_add(1);
-        let (assets, refused) = (Arc::clone(&project.shared.assets), project.worker.refused);
+        let navigates = self.navigates(token);
+        match self.projects.get_mut(&port).filter(|_| navigates) {
+            Some(project) => {
+                let (assets, refused) = (Arc::clone(&project.shared.assets), project.worker.count_refusal());
+                self.send_reload(token, port, assets, refused);
+            }
+            None => self.reply(token, Answer::unreachable()),
+        }
+    }
+
+    /// Whether a person waits for a page on the connection of `token`.
+    fn navigates(&self, token: Token) -> bool {
+        self.connections.get(&token).is_some_and(|connection| connection.navigates)
+    }
+
+    /// Answers the connection of `token` with the page that loads again, in the
+    /// words of `assets`.
+    fn send_reload(&mut self, token: Token, port: u16, assets: Arc<Assets>, refused: u32) {
         let read = Box::new(move || Done::Answer(reload::build(&assets, "unreachable", reload::wait_after(refused))));
-        let whom = For { port, token, limit: READ_LIMIT };
+        let whom = For { path: None, port, token, limit: READ_LIMIT };
         if !self.apart.start(whom, Context::Service, read, &self.reply_sender, &self.waker) {
             self.reply(token, reload::build_bare(refused));
         }
@@ -1758,7 +1796,12 @@ impl Server {
         waiting.append(&mut self.posts.take_waiting(port));
         waiting.append(&mut self.apart.release(port));
         for token in waiting {
-            self.reply(token, Answer::refusal_with(503, RELEASED));
+            if self.navigates(token) {
+                let (assets, refused) = (Arc::clone(&project.shared.assets), project.worker.count_refusal());
+                self.send_reload(token, port, assets, refused);
+            } else {
+                self.reply(token, Answer::refusal_with(503, RELEASED));
+            }
         }
         // With the project gone, the end of a page starts no timer.
         let pages: Vec<Token> = self
@@ -1999,6 +2042,7 @@ impl Server {
                 && self.projects.is_empty()
                 && !self.attaches.is_waiting()
                 && !self.posts.is_busy()
+                && self.apart.time_left().is_none()
                 && self.pending.is_empty()
                 && !self.main_page.holds()
             {

@@ -134,8 +134,6 @@ fn write_escaped(out: &mut String, text: &str, ascii: bool) {
     out.push('"');
 }
 
-/// Appends `value` as Python's `repr` writes a float, in the shortest digits
-/// that read back as it, and as its `json` module names the three others.
 /// The most digits after the first that the exact value of a float has.
 const MOST_DIGITS: usize = 766;
 
@@ -182,6 +180,8 @@ fn spell_plain(spelled: &str, power: i32) -> String {
     format!("{sign}{}.{}", &digits[..before], &digits[before..])
 }
 
+/// Appends `value` as Python's `repr` writes a float, in the shortest digits
+/// that read back as it, and as its `json` module names the three others.
 fn write_float(out: &mut String, value: f64) {
     if value.is_nan() {
         return out.push_str("NaN");

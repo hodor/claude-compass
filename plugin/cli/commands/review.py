@@ -310,6 +310,7 @@ that is not revisable prints its answer again.
 import contextlib
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -326,6 +327,12 @@ AGE_MARGIN_SECONDS = 0.2
 # its owner's turns and files still being written.
 QUIET_SUFFIXES = (".lock", ".tmp", ".owner", ".turn", ".woke", ".settled")
 ACK_SECONDS = 60
+# What a terminal takes as a command: ESC [ ... letter, ESC ] ... BEL or ESC \,
+# and ESC with one letter. One letter from \x90 to \x9f stands for ESC and the next.
+ESCAPE_SEQUENCES = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
+                              r"|(?:\x1b[]PX^_]|[\x90\x98\x9d-\x9f])[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)"
+                              r"|\x1b[ -/]*[0-~]")
+CONTROL_LETTERS = re.compile("[\x00-\x1f\x7f-\x9f]")
 NOT_SHOWN = "a page to read opens in the browser (compass review --editor web)"
 
 USAGE = ("usage: compass review <file>... [--why <path>=<line>]... [--title T] [--timeout S] [--no-wait]\n"
@@ -508,7 +515,7 @@ def get_address(vault, review_id):
     when no review service of `vault` answers."""
     import reviewserve
 
-    info = reviewserve.find_running(vault)
+    info = reviewserve.find_running(vault, takes_fixed=True)
     return "" if info is None else _format_address(info, review_id)
 
 
@@ -526,7 +533,7 @@ def _list_reviews(vault):
 
     rows = [("pending", request) for request in reviewlib.pending(vault)]
     rows += [("reading", request) for request in reviewlib.list_pages_to_read(vault)]
-    info = reviewserve.find_running(vault) if rows else None
+    info = reviewserve.find_running(vault, takes_fixed=True) if rows else None
     for word, request in rows:
         extra = len(reviewlib.request_files(request)) - 1
         more = f" (+{extra} more)" if extra > 0 else ""
@@ -545,7 +552,7 @@ def _live_parts(state, vault, review_id):
     import reviewserve
 
     live, why = dict(state["live"]), {}
-    info = reviewserve.find_running(vault)
+    info = reviewserve.find_running(vault, takes_fixed=True)
     if info is None:
         return live, {part: "no service" for part in live}, {"running": False}
     held = reviewserve.request_state(info, review_id)
@@ -629,7 +636,8 @@ def _status_all(as_json):
 
 
 def _list_lines(listed, now):
-    """The text of `--status --all`."""
+    """The text of `--status --all`, without the control letters of a name, a
+    title or a task."""
     lines = []
     for project in listed["projects"]:
         state = "" if project["state"] == "present" else f" ({project['state']})"
@@ -640,7 +648,12 @@ def _list_lines(listed, now):
         lines += [f"  done {row['date']} {row['text']}" for row in project["tasks"]]
         if project["answered"]:
             lines.append(f"  answered and not over: {project['answered']}")
-    return lines or ["no project is listed"]
+    return [_strip_controls(line) for line in lines] or ["no project is listed"]
+
+
+def _strip_controls(text):
+    """`text` on one line, without its escape sequences and control letters."""
+    return CONTROL_LETTERS.sub(" ", ESCAPE_SEQUENCES.sub("", text))
 
 
 def _age(seconds):

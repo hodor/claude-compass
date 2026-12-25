@@ -14,14 +14,15 @@
 //!
 //! The list is made in rounds: a round looks at each project once. One starts
 //! when a request waits for it, and every `LOOK` while a main page is connected;
-//! with neither, no project is looked at. The threads of a round end with it. A
+//! with neither, no project is looked at. A changed `projects.json` is read by a
+//! thread beside the looks, and until it is read the projects are those it named
+//! before. The threads of a round end with it. A
 //! project that is slow to read has another thread take the rest. After
 //! `READ_LIMIT` the pages are sent the list without waiting for it, with its rows
 //! as they were known, and after `ASK_LIMIT` a request is answered with it as not
 //! reachable. One whose single read is over `READ_LIMIT` is listed as not
 //! reachable at once. The rounds pass over a project that is still being read.
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::ffi::OsString;
@@ -68,6 +69,10 @@ fn refuse(status: u16) -> Answer {
     Answer { headers: HEADERS.to_string(), ..Answer::refusal(status) }
 }
 
+fn unreachable() -> Answer {
+    Answer { headers: HEADERS.to_string(), ..Answer::unreachable() }
+}
+
 /// What becomes of a request.
 pub enum Take {
     Answer(Answer),
@@ -87,9 +92,9 @@ struct Route {
 }
 
 const ROUTES: &[Route] = &[
-    Route { parts: &[Some("home"), None, Some("list")], take: Home::take_list },
-    Route { parts: &[Some("home"), None, Some("events")], take: Home::take_events },
-    Route { parts: &[Some("go"), None, None, None], take: Home::take_go },
+    Route { parts: &[Some("home"), None, Some("list")], take: Home::ask_list },
+    Route { parts: &[Some("home"), None, Some("events")], take: Home::open_events },
+    Route { parts: &[Some("go"), None, None, None], take: Home::open_click },
 ];
 
 impl Route {
@@ -142,13 +147,33 @@ enum Opened {
 
 /// Work for a thread.
 enum Task {
-    Look { entry: Arc<Entry>, kept: Option<Box<Kept>>, parsed: bool },
-    Open { token: Token, folder: PathBuf, id: String },
+    /// Reads the list of the projects.
+    List(List),
+    Look {
+        entry: Arc<Entry>,
+        kept: Option<Box<Kept>>,
+        parsed: bool,
+        thorough: bool,
+    },
+    Open {
+        token: Token,
+        project: Clicked,
+        id: String,
+    },
+}
+
+/// The project of a click.
+enum Clicked {
+    /// The project folder.
+    Folder(PathBuf),
+    /// The key in the list, which is to be read first.
+    Key(List, String),
 }
 
 /// Whom a task is for.
 #[derive(Clone, PartialEq)]
 enum Of {
+    List,
     /// The project of this key.
     Project(String),
     Click(Token),
@@ -156,6 +181,7 @@ enum Of {
 
 /// What a task found, None when it panicked.
 enum Found {
+    List(Option<List>),
     Look(Option<Look>),
     Open(Option<Opened>),
 }
@@ -163,7 +189,8 @@ enum Found {
 /// A task at work.
 struct Work {
     of: Of,
-    vault: PathBuf,
+    /// The `.compass` folder it reads, or `projects.json`.
+    place: PathBuf,
     progress: Arc<Progress>,
     since: Instant,
     /// Another thread does what this one would have done next.
@@ -187,7 +214,8 @@ fn lock(desk: &Mutex<Desk>) -> MutexGuard<'_, Desk> {
     desk.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Does the tasks until none is left, and wakes the loop when none waits.
+/// Does the tasks until none is left, and wakes the loop after a read of the list
+/// and when no task waits.
 fn work_tasks(desk: &Mutex<Desk>, waker: &Waker) {
     loop {
         let (task, progress) = {
@@ -196,27 +224,51 @@ fn work_tasks(desk: &Mutex<Desk>, waker: &Waker) {
                 desk.threads -= 1;
                 return;
             };
-            let (of, folder) = match &task {
-                Task::Look { entry, .. } => (Of::Project(entry.key.clone()), &entry.folder),
-                Task::Open { token, folder, .. } => (Of::Click(*token), folder),
+            let vault_of = |folder: &Path| folder.join(".compass");
+            let (of, place) = match &task {
+                Task::List(_) => (Of::List, PathBuf::from("projects.json")),
+                Task::Look { entry, .. } => (Of::Project(entry.key.clone()), vault_of(&entry.folder)),
+                Task::Open { token, project: Clicked::Folder(folder), .. } => (Of::Click(*token), vault_of(folder)),
+                Task::Open { token, .. } => (Of::Click(*token), PathBuf::from("projects.json")),
             };
-            let (vault, progress) = (folder.join(".compass"), Arc::new(Progress::default()));
+            let progress = Arc::new(Progress::default());
             let since = Instant::now();
-            desk.work.push(Work { of, vault, progress: Arc::clone(&progress), since, slow: false, late: false });
+            desk.work.push(Work { of, place, progress: Arc::clone(&progress), since, slow: false, late: false });
             (task, progress)
         };
         fault::follow(Arc::clone(&progress));
         fault::tick();
         let found = match task {
-            Task::Look { entry, kept, parsed } => {
+            Task::List(list) => Found::List(fault::guard(Context::Service, || list.read())),
+            Task::Look { entry, kept, parsed, thorough } => {
                 let context = Context::Project(entry.folder.join(".compass"));
-                Found::Look(fault::guard(context, || projects::look(&entry, kept.map(|kept| *kept), parsed)))
+                let look = || projects::look(&entry, kept.map(|kept| *kept), parsed, thorough);
+                Found::Look(fault::guard(context, look))
             }
-            Task::Open { folder, id, .. } => {
-                let context = Context::Project(folder.join(".compass"));
-                Found::Open(fault::guard(context, || open_review(&folder, id, &progress)))
+            Task::Open { project, id, .. } => {
+                let folder = match project {
+                    Clicked::Folder(folder) => Ok(folder),
+                    Clicked::Key(list, key) => {
+                        fault::guard(Context::Service, || find_folder(list, &key)).unwrap_or(Err(500))
+                    }
+                };
+                Found::Open(match folder {
+                    Ok(folder) => {
+                        let vault = folder.join(".compass");
+                        let mut desk = lock(desk);
+                        if let Some(work) = desk.work.iter_mut().find(|work| Arc::ptr_eq(&work.progress, &progress)) {
+                            work.place = vault.clone();
+                        }
+                        drop(desk);
+                        let context = Context::Project(vault);
+                        fault::guard(context, || open_review(&folder, id, &progress))
+                    }
+                    Err(status) => Some(Opened::Status(status, String::new())),
+                })
             }
         };
+        // The looks at the projects it adds wait for the list.
+        let is_list = matches!(found, Found::List(_));
         let is_done = {
             let mut desk = lock(desk);
             if let Some(at) = desk.work.iter().position(|work| Arc::ptr_eq(&work.progress, &progress)) {
@@ -225,7 +277,7 @@ fn work_tasks(desk: &Mutex<Desk>, waker: &Waker) {
             }
             desk.tasks.is_empty()
         };
-        if is_done {
+        if is_done || is_list {
             let _ = waker.wake();
         }
     }
@@ -234,10 +286,9 @@ fn work_tasks(desk: &Mutex<Desk>, waker: &Waker) {
 /// A listed project as the rounds know it.
 #[derive(Default)]
 struct Known {
-    /// The project as JSON, empty when it is not to be listed; None until it was
-    /// read.
-    text: Option<String>,
-    /// The project as it was read, which `text` is of.
+    /// The project for the list; None until it was read.
+    found: Option<projects::Found>,
+    /// The project as it was read, which `found` is of.
     kept: Option<Box<Kept>>,
     /// Whether a look at it is waiting or at work.
     busy: bool,
@@ -249,6 +300,10 @@ struct Known {
 
 /// A round under way.
 struct Round {
+    /// How many reads of the list it waits for, one after the other.
+    lists: usize,
+    /// The projects it has begun with.
+    begun: HashSet<String>,
     /// The projects it waits for.
     awaited: HashSet<String>,
     /// Those of them whose look began before the round, and which it looks at
@@ -272,6 +327,11 @@ pub struct Home {
     waker: Arc<Waker>,
     times: Times,
     list: List,
+    /// Whether a read of the list waits for a thread or is at work.
+    listing: bool,
+    /// Whether that read is over its limit. The list stays as it was read before,
+    /// and nobody waits for it.
+    list_late: bool,
     known: HashMap<String, Known>,
     pages: HashMap<Token, Page>,
     /// The requests for the list, each with the first round that answers it.
@@ -283,8 +343,11 @@ pub struct Home {
     current: Option<Round>,
     /// When the next round of the connected pages is due.
     look_at: Option<Instant>,
-    /// Counts the changes of the list, from 1.
+    /// The event with the list as the pages were last sent it.
+    event: String,
+    /// Counts the changes of `event`.
     version: u64,
+    /// Whether something changed since `event` was made.
     changed: bool,
     /// Until when the process stays for the main page with no project served.
     stays: Option<Instant>,
@@ -297,6 +360,8 @@ impl Home {
             waker,
             times,
             list: List::new(home),
+            listing: false,
+            list_late: false,
             known: HashMap::new(),
             pages: HashMap::new(),
             asked: Vec::new(),
@@ -304,8 +369,9 @@ impl Home {
             round: 0,
             current: None,
             look_at: None,
-            version: 1,
-            changed: false,
+            event: String::new(),
+            version: 0,
+            changed: true,
             stays: None,
         }
     }
@@ -337,27 +403,33 @@ impl Home {
         }
     }
 
-    fn take_list(&mut self, token: Token, _: &[&str], _: Instant) -> Take {
+    fn ask_list(&mut self, token: Token, _: &[&str], _: Instant) -> Take {
         self.asked.push((token, self.round + 1));
         Take::Wait
     }
 
-    fn take_events(&mut self, token: Token, _: &[&str], now: Instant) -> Take {
+    fn open_events(&mut self, token: Token, _: &[&str], now: Instant) -> Take {
         self.pages.insert(token, Page { round: self.round + 1, sent: 0 });
         self.look_at = Some(now);
         Take::Hold
     }
 
-    fn take_go(&mut self, token: Token, parts: &[&str], _: Instant) -> Take {
-        self.changed |= self.list.refresh();
-        let (Some(id), Some(entry)) = (read_review_id(parts[3]), self.list.find(parts[2])) else {
+    fn open_click(&mut self, token: Token, parts: &[&str], _: Instant) -> Take {
+        let Some(id) = read_review_id(parts[3]) else {
             return Take::Answer(refuse(404));
         };
-        let vault = entry.folder.join(".compass");
-        if lock(&self.desk).work.iter().any(|work| work.late && work.vault == vault) {
-            return Take::Answer(Answer { headers: HEADERS.into(), ..Answer::unreachable() });
+        let folder = self.list.find(parts[2]).map(|entry| entry.folder.clone());
+        let vault = folder.as_ref().map(|folder| folder.join(".compass"));
+        if lock(&self.desk).work.iter().any(|work| work.late && Some(&work.place) == vault.as_ref()) {
+            return Take::Answer(unreachable());
         }
-        let task = Task::Open { token, folder: entry.folder.clone(), id };
+        let project = match folder {
+            _ if self.list_late => return Take::Answer(unreachable()),
+            _ if !self.list.is_current() => Clicked::Key(self.list.clone(), parts[2].to_string()),
+            Some(folder) => Clicked::Folder(folder),
+            None => return Take::Answer(refuse(404)),
+        };
+        let task = Task::Open { token, project, id };
         self.clicks.insert(token, None);
         lock(&self.desk).tasks.push_front(task);
         self.staff(THREADS);
@@ -370,14 +442,24 @@ impl Home {
         self.clicks.remove(&token);
         if self.pages.remove(&token).is_some() && self.pages.is_empty() {
             self.look_at = None;
-            // The time a page takes to load again.
-            self.stays = self.stays.max(Some(Instant::now() + self.times.watch));
+            self.stay_for_page();
             for known in self.known.values_mut() {
                 if let Some(kept) = &mut known.kept {
                     kept.forget_parsed();
                 }
             }
         }
+    }
+
+    /// Has the process stay for the time that a page takes to load again.
+    pub fn stay_for_page(&mut self) {
+        self.stays = self.stays.max(Some(Instant::now() + self.times.watch));
+    }
+
+    /// The connections that wait for an answer or are held open for a page.
+    pub fn connections(&self) -> Vec<Token> {
+        let asked = self.asked.iter().map(|&(token, _)| token);
+        asked.chain(self.pages.keys().copied()).chain(self.clicks.keys().copied()).collect()
     }
 
     /// The click of `token` whose project is being attached.
@@ -392,34 +474,34 @@ impl Home {
     }
 
     /// Does what is due. `is_behind` tells a page that has yet to take what it
-    /// was sent, which is sent no more until it has.
-    pub fn run(&mut self, now: Instant, is_behind: impl Fn(Token) -> bool) -> Vec<Act> {
+    /// was sent, which is sent no more until it has. What the server is to do goes
+    /// to `acts`, which holds what was found before a panic too.
+    pub fn run(&mut self, now: Instant, is_behind: impl Fn(Token) -> bool, acts: &mut Vec<Act>) {
         if self.stays.is_some_and(|until| until <= now) {
             self.stays = None;
         }
-        let mut acts = Vec::new();
-        self.take_found(now, &mut acts);
-        self.take_late(now, &mut acts);
+        self.take_found(now, acts);
+        self.take_late(now, acts);
         loop {
             if let Some(current) = &mut self.current {
                 let waited = now.saturating_duration_since(current.since);
-                let is_read = current.awaited.is_empty();
+                let is_read = current.awaited.is_empty() && current.lists == 0;
                 if !is_read && waited < READ_LIMIT {
-                    return acts;
+                    return;
                 }
                 let is_asked = self.asked.iter().any(|&(_, first)| first <= self.round);
                 if !is_read && is_asked && waited < ASK_LIMIT {
                     if !mem::replace(&mut current.told, true) {
-                        self.tell_pages(&is_behind, &mut acts);
+                        self.tell_pages(&is_behind, acts);
                     }
-                    return acts;
+                    return;
                 }
                 self.current = None;
-                self.tell_pages(&is_behind, &mut acts);
-                self.answer_asked(&mut acts);
+                self.tell_pages(&is_behind, acts);
+                self.answer_asked(acts);
             }
             if self.asked.is_empty() && self.look_at.is_none_or(|at| at > now) {
-                return acts;
+                return;
             }
             self.start_round(now);
         }
@@ -455,6 +537,7 @@ impl Home {
                     // No thread is there to do the tasks, so each has failed.
                     for task in mem::take(&mut desk.tasks) {
                         desk.found.push(match task {
+                            Task::List(_) => (Of::List, Found::List(None), false),
                             Task::Look { entry, .. } => (Of::Project(entry.key.clone()), Found::Look(None), false),
                             Task::Open { token, .. } => (Of::Click(token), Found::Open(None), false),
                         });
@@ -472,6 +555,7 @@ impl Home {
         let found = mem::take(&mut lock(&self.desk).found);
         for (of, found, late) in found {
             match (of, found) {
+                (Of::List, Found::List(list)) => self.take_list(list, now),
                 (Of::Project(key), Found::Look(look)) => self.take_look(key, look, late, now),
                 (Of::Click(token), Found::Open(opened)) if !late && self.clicks.contains_key(&token) => {
                     let (status, body) = match opened {
@@ -505,14 +589,14 @@ impl Home {
             // It was listed as not reachable, and the next look reads it anew.
             return;
         }
-        let text = match look {
+        let found = match look {
             Some(look) => {
                 known.kept = look.kept.map(Box::new);
-                look.text
+                look.found
             }
             None => {
                 known.rests = Some(now + REST);
-                self.list.find(&key).map(|entry| projects::format_unreachable(entry))
+                Some(projects::Found::unreachable())
             }
         };
         if self.pages.is_empty()
@@ -520,8 +604,8 @@ impl Home {
         {
             kept.forget_parsed();
         }
-        if text.is_some() && text != known.text {
-            known.text = text;
+        if found.is_some() {
+            known.found = found;
             self.changed = true;
         }
         if again
@@ -530,7 +614,7 @@ impl Home {
         {
             known.busy = true;
             let (entry, kept, parsed) = (Arc::clone(entry), known.kept.take(), !self.pages.is_empty());
-            lock(&self.desk).tasks.push_back(Task::Look { entry, kept, parsed });
+            lock(&self.desk).tasks.push_back(Task::Look { entry, kept, parsed, thorough: true });
             current.awaited.insert(key);
             self.staff(THREADS);
         }
@@ -549,21 +633,24 @@ impl Home {
             if work.slow && work.progress.time_left().is_zero() {
                 work.late = true;
                 work.progress.abandoned.store(true, Ordering::Release);
-                late.push((work.of.clone(), work.vault.clone()));
+                late.push((work.of.clone(), work.place.clone()));
             }
         }
-        if is_slow {
+        if is_slow || !late.is_empty() {
             self.staff(THREADS);
         }
-        for (of, vault) in late {
-            fault::report(&format!("{}: not reachable for the main page", vault.display()));
+        for (of, place) in late {
+            fault::report(&format!("{}: not reachable for the main page", place.display()));
             match of {
                 Of::Click(token) => {
                     if self.clicks.remove(&token).is_some() {
-                        acts.push(Act::Answer(
-                            vec![token],
-                            Answer { headers: HEADERS.into(), ..Answer::unreachable() },
-                        ));
+                        acts.push(Act::Answer(vec![token], unreachable()));
+                    }
+                }
+                Of::List => {
+                    self.list_late = true;
+                    if let Some(current) = &mut self.current {
+                        current.lists = 0;
                     }
                 }
                 Of::Project(key) => {
@@ -571,9 +658,9 @@ impl Home {
                         current.awaited.remove(&key);
                         current.again.remove(&key);
                     }
-                    if let (Some(known), Some(entry)) = (self.known.get_mut(&key), self.list.find(&key)) {
+                    if let Some(known) = self.known.get_mut(&key) {
                         known.late = true;
-                        known.text = Some(projects::format_unreachable(entry));
+                        known.found = Some(projects::Found::unreachable());
                         self.changed = true;
                     }
                 }
@@ -584,18 +671,72 @@ impl Home {
     fn start_round(&mut self, now: Instant) {
         self.round += 1;
         self.look_at = (!self.pages.is_empty()).then(|| now + LOOK);
-        self.changed |= self.list.refresh();
+        let lists = if self.list_late {
+            0
+        } else if self.listing {
+            // A request is for the list as it is after the request.
+            1 + usize::from(!self.asked.is_empty())
+        } else {
+            usize::from(!self.list.is_current())
+        };
+        self.current = Some(Round {
+            lists,
+            begun: HashSet::new(),
+            awaited: HashSet::new(),
+            again: HashSet::new(),
+            since: now,
+            told: false,
+        });
+        if lists > 0 && !self.listing {
+            self.read_list();
+        }
+        self.begin_looks(now);
+    }
+
+    /// Has a thread read the list.
+    fn read_list(&mut self) {
+        self.listing = true;
+        lock(&self.desk).tasks.push_front(Task::List(self.list.clone()));
+        self.staff(THREADS);
+    }
+
+    /// Takes the list as a thread read it, None when that panicked.
+    fn take_list(&mut self, list: Option<List>, now: Instant) {
+        self.listing = false;
+        self.list_late = false;
+        if let Some(list) = list {
+            self.changed |= list.entries != self.list.entries;
+            self.list = list;
+        }
+        let Some(current) = &mut self.current else {
+            return;
+        };
+        current.awaited.retain(|key| self.list.find(key).is_some());
+        current.lists = current.lists.saturating_sub(1);
+        if current.lists > 0 {
+            self.read_list();
+        }
+        self.begin_looks(now);
+    }
+
+    /// Begins the looks of the round at the listed projects it has not begun with.
+    fn begin_looks(&mut self, now: Instant) {
+        let Some(Round { begun, awaited, again, .. }) = &mut self.current else {
+            return;
+        };
         let list = &self.list;
         self.known.retain(|key, known| known.busy || list.find(key).is_some());
-        let mut awaited = HashSet::new();
-        let mut again = HashSet::new();
         let mut unread = 0;
-        let parsed = !self.pages.is_empty();
+        let (parsed, thorough) = (!self.pages.is_empty(), !self.asked.is_empty());
         {
             let mut desk = lock(&self.desk);
             for entry in &self.list.entries {
+                fault::inject::at_main_page(&entry.folder);
+                if !begun.insert(entry.key.clone()) {
+                    continue;
+                }
                 let known = self.known.entry(entry.key.clone()).or_default();
-                if known.busy && !known.late && !self.asked.is_empty() {
+                if known.busy && !known.late && thorough {
                     // A request is for the project as it is after the request.
                     awaited.insert(entry.key.clone());
                     again.insert(entry.key.clone());
@@ -606,19 +747,25 @@ impl Home {
                 known.busy = true;
                 let kept = known.kept.take();
                 unread += usize::from(kept.is_none());
-                desk.tasks.push_back(Task::Look { entry: Arc::clone(entry), kept, parsed });
+                desk.tasks.push_back(Task::Look { entry: Arc::clone(entry), kept, parsed, thorough });
                 awaited.insert(entry.key.clone());
             }
         }
-        self.current = Some(Round { awaited, again, since: now, told: false });
         // Projects read before take one thread a moment.
         self.staff(if unread > 1 { THREADS } else { 1 });
     }
 
     /// Sends the list to the pages that have not had it as it is.
     fn tell_pages(&mut self, is_behind: &impl Fn(Token) -> bool, acts: &mut Vec<Act>) {
+        if self.pages.is_empty() || !self.list.is_read {
+            return;
+        }
         if mem::take(&mut self.changed) {
-            self.version += 1;
+            let event = format!("data: {}\n\n", self.format_list(false));
+            if event != self.event {
+                self.event = event;
+                self.version += 1;
+            }
         }
         let (round, version) = (self.round, self.version);
         let mut told = Vec::new();
@@ -629,7 +776,7 @@ impl Home {
             }
         }
         if !told.is_empty() {
-            acts.push(Act::Event(told, format!("data: {}\n\n", self.format_list(false))));
+            acts.push(Act::Event(told, self.event.clone()));
         }
     }
 
@@ -645,36 +792,42 @@ impl Home {
             !is_answered
         });
         if !asking.is_empty() {
-            acts.push(Act::Answer(asking, Answer { headers: HEADERS.into(), ..Answer::json(self.format_list(true)) }));
+            let answer = if self.list.is_read {
+                Answer { headers: HEADERS.into(), ..Answer::json(self.format_list(true)) }
+            } else {
+                unreachable()
+            };
+            acts.push(Act::Answer(asking, answer));
         }
     }
 
     /// The list as JSON. A project that is still being read is in it as it was
     /// known, or with `is_new` as not reachable, as is one never read.
     fn format_list(&self, is_new: bool) -> String {
-        let mut out = String::from("{\"projects\":[");
-        for entry in &self.list.entries {
-            let known = self.known.get(&entry.key);
-            let text = known.filter(|known| !(is_new && known.busy)).and_then(|known| known.text.as_deref());
-            let text = text.map_or_else(|| Cow::Owned(projects::format_unreachable(entry)), Cow::Borrowed);
-            if text.is_empty() {
-                continue;
-            }
-            if !out.ends_with('[') {
-                out.push(',');
-            }
-            out.push_str(&text);
-        }
-        out.push_str("]}");
-        out
+        let unreachable = projects::Found::unreachable();
+        let find = |entry: &Entry| {
+            let known = self.known.get(&entry.key).filter(|known| !(is_new && known.busy));
+            known.and_then(|known| known.found.as_ref()).unwrap_or(&unreachable)
+        };
+        let found: Vec<_> = self.list.entries.iter().map(|entry| (&**entry, find(entry))).collect();
+        projects::format_projects(&found)
     }
+}
+
+/// The folder of the project `key` by the list as it is now, or the status to
+/// answer.
+fn find_folder(list: List, key: &str) -> Result<PathBuf, u16> {
+    let list = list.read();
+    let missing = if list.is_read && !list.is_held { 404 } else { 503 };
+    list.find(key).map(|entry| entry.folder.clone()).ok_or(missing)
 }
 
 /// Finds the review `id` of the project at `folder`, and opens it when it is
 /// one of an editor.
 fn open_review(folder: &Path, id: String, progress: &Progress) -> Opened {
-    let Some(review) = projects::find_review(folder, &id) else {
-        return Opened::Status(404, String::new());
+    let review = match projects::find_review(folder, &id) {
+        Ok(Some(review)) => review,
+        found => return Opened::Status(if found.is_ok() { 404 } else { 503 }, String::new()),
     };
     let launch = match review.surface.as_str() {
         "obsidian" => find_obsidian_link(&review).map(Launch::Link),

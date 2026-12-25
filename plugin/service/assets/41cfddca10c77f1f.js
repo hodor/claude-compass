@@ -4501,14 +4501,20 @@
     });
   }
   // A browser connects a dropped stream again by itself, and ends one that is refused for good. A
-  // refused one is opened again here, later each time, until its page leaves.
+  // refused one is opened again here, later each time, until its page leaves. The browser does not say
+  // how it was refused, so the address is asked: one that opens nothing any more is given up.
   function listenAgain(link, served, view) {
-    var wait = Math.min(1000 * Math.pow(2, link.refused), 30000);
+    var source = link.source;
+    var wait = Math.min(LONGEST_WAIT, FIRST_WAIT * Math.pow(2, link.refused));
     link.refused += 1;
     link.retry = setTimeout(function () {
       link.retry = 0;
       listen(link, served, view);
     }, wait);
+    fetch(link.frame.getAttribute("src") + "/events", { cache: "no-store" }).then(function (response) {
+      if (response.body) response.body.cancel();
+      if ([403, 404, 410].indexOf(response.status) >= 0 && link.source === source) close(link);
+    }, function () {});
   }
   function listen(link, served, view) {
     var dropped = false;

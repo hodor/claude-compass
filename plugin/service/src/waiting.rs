@@ -14,12 +14,12 @@
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fs, io};
 
@@ -50,7 +50,7 @@ pub const REQUEST: &str = ".request.json";
 /// where two clocks differ.
 const CLOCK_SLACK: f64 = 60.0;
 
-fn now_seconds() -> f64 {
+pub fn now_seconds() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |since| since.as_secs_f64())
 }
 
@@ -59,6 +59,15 @@ fn now_seconds() -> f64 {
 pub struct Meta {
     mtime_ns: i128,
     size: u64,
+}
+
+/// Whether `error` says that nothing is there to read. A share that does not
+/// answer, whose errors Rust gives the same kind, is no such case.
+pub fn is_absence(error: &io::Error) -> bool {
+    /// `ERROR_BAD_NETPATH` and `ERROR_BAD_NET_NAME`.
+    const SILENT: [i32; 2] = [53, 67];
+    matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
+        && !(cfg!(windows) && error.raw_os_error().is_some_and(|code| SILENT.contains(&code)))
 }
 
 impl Meta {
@@ -72,8 +81,59 @@ impl Meta {
 
     /// Of what `path` names, None when nothing opens there.
     pub fn look(path: &Path) -> Option<Self> {
+        Self::find(path).ok().flatten()
+    }
+
+    /// Of what `path` names, None when nothing is there. The error is of a path
+    /// that cannot be looked at now.
+    pub fn find(path: &Path) -> io::Result<Option<Self>> {
         fault::tick();
-        fs::metadata(path).ok().map(|metadata| Self::of(&metadata))
+        #[cfg(windows)]
+        if let Some(found) = Self::query(path) {
+            return Ok(found);
+        }
+        match fs::metadata(path) {
+            Err(error) if is_absence(&error) => Ok(None),
+            found => found.map(|metadata| Some(Self::of(&metadata))),
+        }
+    }
+
+    /// `find` by the one call that opens no handle, a fraction of the cost. It
+    /// reads the record of the file itself, which is up to date where an entry of
+    /// a folder listing is not: after a write through another hard link, or by a
+    /// program that still has the file open. None where it does not tell: for a
+    /// link, a long path, and an error.
+    #[cfg(windows)]
+    fn query(path: &Path) -> Option<Option<Self>> {
+        use std::os::windows::ffi::OsStrExt;
+
+        use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, GetLastError};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, GetFileAttributesExW, GetFileExInfoStandard, WIN32_FILE_ATTRIBUTE_DATA,
+        };
+
+        /// From 1601, where Windows counts from, to 1970, in steps of 100 ns.
+        const EPOCH: i128 = 116_444_736_000_000_000;
+        /// The path length that every call of Windows takes.
+        const SHORT: usize = 240;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        if wide.len() > SHORT || wide[..wide.len() - 1].contains(&0) || !path.is_absolute() {
+            return None;
+        }
+        let mut data = WIN32_FILE_ATTRIBUTE_DATA::default();
+        // SAFETY: `wide` ends in NUL, and `data` is the structure that `GetFileExInfoStandard` fills.
+        if unsafe { GetFileAttributesExW(wide.as_ptr(), GetFileExInfoStandard, (&raw mut data).cast()) } == 0 {
+            // SAFETY: takes no pointer.
+            let error = unsafe { GetLastError() };
+            return matches!(error, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND).then_some(None);
+        }
+        if data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return None;
+        }
+        let join = |high: u32, low: u32| (u64::from(high) << 32) | u64::from(low);
+        let written = join(data.ftLastWriteTime.dwHighDateTime, data.ftLastWriteTime.dwLowDateTime);
+        let mtime_ns = (i128::from(written) - EPOCH) * 100;
+        Some(Some(Self { mtime_ns, size: join(data.nFileSizeHigh, data.nFileSizeLow) }))
     }
 
     /// The time, in seconds since the epoch.
@@ -89,6 +149,43 @@ impl Meta {
     /// Whether the file is no older than `other`.
     pub fn follows(self, other: Self) -> bool {
         self.mtime_ns >= other.mtime_ns
+    }
+}
+
+/// A file or folder as it was when it was read.
+#[derive(Clone)]
+pub struct Seen {
+    pub path: PathBuf,
+    /// None for one that was not there.
+    pub meta: Option<Meta>,
+    /// Whether every later change shows in the time or the size.
+    pub settled: bool,
+}
+
+impl Seen {
+    pub fn new(path: PathBuf, meta: Option<Meta>) -> Self {
+        let settled = meta.is_none_or(Meta::is_settled);
+        Self { path, meta, settled }
+    }
+
+    pub fn look(path: PathBuf) -> Self {
+        let meta = Meta::look(&path);
+        Self::new(path, meta)
+    }
+
+    /// One that has yet to be read.
+    pub fn unread(path: PathBuf) -> Self {
+        Self { path, meta: None, settled: false }
+    }
+
+    /// Whether it has the time and size it had.
+    pub fn is_unchanged(&self) -> bool {
+        Meta::find(&self.path).is_ok_and(|meta| meta == self.meta)
+    }
+
+    /// Whether it is certain to be as it was read.
+    pub fn is_same(&self) -> bool {
+        self.settled && self.is_unchanged()
     }
 }
 
@@ -154,7 +251,7 @@ impl Listing {
     fn read(folder: &Path) -> io::Result<Self> {
         fault::tick();
         let found = match fs::read_dir(folder) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) if is_absence(&error) => return Ok(Self::default()),
             found => found?,
         };
         let mut entries = Vec::new();
@@ -166,7 +263,7 @@ impl Listing {
             let linked = entry.file_type().is_ok_and(|kind| kind.is_symlink());
             let metadata = if linked { fs::metadata(entry.path()) } else { entry.metadata() };
             let meta = match metadata {
-                Err(error) if !linked && error.kind() != io::ErrorKind::NotFound => return Err(error),
+                Err(error) if !linked && !is_absence(&error) => return Err(error),
                 metadata => metadata.ok().map(|metadata| Meta::of(&metadata)),
             };
             entries.push(Entry { fold: fold(&name).into_owned(), meta, name });
@@ -381,7 +478,7 @@ pub fn read_object(path: &Path) -> io::Result<Option<Value>> {
     fault::tick();
     fault::inject::at_read(path);
     let bytes = match fs::read(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if is_absence(&error) => return Ok(None),
         read => read?,
     };
     let text = std::str::from_utf8(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes));
@@ -399,16 +496,89 @@ pub fn holds_notes(body: &Value) -> bool {
     body.get("notes").and_then(Value::as_list).is_some()
 }
 
+/// What was read of one file.
+struct Held<T> {
+    /// The file from before it was read, None where nobody looked.
+    meta: Option<Meta>,
+    /// The one reading it counts for while a later change may not show in `meta`,
+    /// `SETTLED` for every reading, 0 for none.
+    reading: u64,
+    value: Arc<T>,
+}
+
+const SETTLED: u64 = u64::MAX;
+
+/// What was read of files of one kind, by what names them.
+struct Shelf<K, T> {
+    held: Mutex<HashMap<K, Held<T>>>,
+    /// Whether something was replaced or taken off since it was last asked.
+    is_replaced: AtomicBool,
+}
+
+impl<K, T> Default for Shelf<K, T> {
+    fn default() -> Self {
+        Self { held: Mutex::default(), is_replaced: AtomicBool::new(false) }
+    }
+}
+
+impl<K: Eq + Hash, T> Shelf<K, T> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<K, Held<T>>> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn len(&self) -> usize {
+        self.lock().len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn retain(&self, is_kept: impl Fn(&K) -> bool) {
+        let mut held = self.lock();
+        let before = held.len();
+        held.retain(|key, _| is_kept(key));
+        self.is_replaced.fetch_or(held.len() < before, Relaxed);
+    }
+
+    #[cfg(test)]
+    fn keys(&self) -> impl Iterator<Item = K>
+    where
+        K: Clone,
+    {
+        self.lock().keys().cloned().collect::<Vec<K>>().into_iter()
+    }
+}
+
+/// What was read of the files of one vault, for every `Project` of it.
 #[derive(Default)]
 struct Cache {
     /// By the folded names of their files, as `objects`.
-    requests: HashMap<String, (Meta, Arc<Request>)>,
-    objects: HashMap<String, (Meta, Arc<Value>)>,
-    pages: HashMap<PathBuf, (Meta, Arc<Vec<String>>)>,
+    requests: Shelf<String, Request>,
+    objects: Shelf<String, Value>,
+    /// The questions of each page.
+    pages: Shelf<PathBuf, Vec<String>>,
     /// The last record of a turn read of each session.
-    turns: HashMap<String, Arc<Value>>,
-    /// Whether a request was replaced since `pages` was held against them.
-    is_replaced: bool,
+    turns: Shelf<String, Value>,
+    /// Counts the readings.
+    readings: AtomicU64,
+    /// Counts the calls of `Project::forget`.
+    forgets: AtomicU64,
+}
+
+impl Cache {
+    /// The cache of `vault`, which every `Project` open for it shares.
+    fn of(vault: &Path) -> Arc<Self> {
+        static OPEN: Mutex<Vec<(PathBuf, Weak<Cache>)>> = Mutex::new(Vec::new());
+        let mut open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
+        open.retain(|(_, cache)| cache.strong_count() > 0);
+        if let Some(cache) = open.iter().find(|(held, _)| held == vault).and_then(|(_, cache)| cache.upgrade()) {
+            return cache;
+        }
+        let cache = Arc::<Self>::default();
+        open.push((vault.to_path_buf(), Arc::downgrade(&cache)));
+        cache
+    }
 }
 
 /// The reviews that are not over, as `(id, ends)`, and the latest end of a
@@ -465,12 +635,17 @@ pub struct Judged {
     pub waiting: Option<Waiting>,
     /// The pages whose questions were looked for.
     pub pages: Files,
-    /// When time alone takes the review off the list, in seconds since the epoch.
+    /// When the review is to be judged again with no file changed, in seconds since
+    /// the epoch: when time alone takes it off the list, or a change of a file that
+    /// was just written would show.
     pub ends: Option<f64>,
 }
 
 /// One review as the main page lists it.
+#[derive(Clone)]
 pub struct Row {
+    /// The name of its request file, without `.request.json`.
+    stem: String,
     pub id: String,
     /// Its title, or the name of its first document.
     pub title: String,
@@ -534,9 +709,8 @@ fn newest_first(a: &Row, b: &Row) -> Ordering {
     b.at.total_cmp(&a.at).then_with(ids).then_with(|| codes(&b.title).cmp(codes(&a.title)))
 }
 
-/// Files, each with its time and size from before it was read, None for one
-/// that was not there.
-pub type Files = Vec<(PathBuf, Option<Meta>)>;
+/// Files, each looked at before it was read.
+pub type Files = Vec<Seen>;
 
 /// What the main page shows of the reviews of one vault.
 pub struct Rows {
@@ -552,20 +726,66 @@ pub struct Rows {
     pub files: Files,
     /// When time alone changes these rows, in seconds since the epoch.
     pub until: f64,
+    /// Whether every file asked for could be read. One that could not counts as
+    /// it was read before.
+    pub is_whole: bool,
+    /// The stems of the reviews that `answered` counts.
+    open: HashSet<String>,
+    /// The stems of the reviews that are over with no `.closed`.
+    over: HashSet<String>,
+    /// The stems of the reviews that hang on a file that could not be read and
+    /// was not read before.
+    unknown: HashSet<String>,
+    /// The stems of the reviews judged with a later request lacking for that reason,
+    /// which can only end them.
+    may_be_over: HashSet<String>,
 }
 
 impl Default for Rows {
     fn default() -> Self {
-        Self { waiting: Vec::new(), ended: Vec::new(), answered: 0, files: Files::new(), until: f64::INFINITY }
+        Self {
+            waiting: Vec::new(),
+            ended: Vec::new(),
+            answered: 0,
+            files: Files::new(),
+            until: f64::INFINITY,
+            is_whole: true,
+            open: HashSet::new(),
+            over: HashSet::new(),
+            unknown: HashSet::new(),
+            may_be_over: HashSet::new(),
+        }
     }
 }
 
-/// One project: its vault and what has been parsed from it.
+impl Rows {
+    /// Has the reviews that hang on a file that could not be read stand as they
+    /// do in `last`, where they stand in it.
+    pub fn keep_unknown(&mut self, last: &Self) {
+        let is_listed = |stem: &String| last.waiting.iter().chain(&last.ended).any(|row| row.stem == *stem);
+        let mut kept = std::mem::take(&mut self.unknown);
+        kept.retain(|stem| last.open.contains(stem) || last.over.contains(stem) || is_listed(stem));
+        kept.extend(std::mem::take(&mut self.may_be_over).into_iter().filter(|stem| last.over.contains(stem)));
+        for (rows, last) in [(&mut self.waiting, &last.waiting), (&mut self.ended, &last.ended)] {
+            rows.retain(|row| !kept.contains(&row.stem));
+            rows.extend(last.iter().filter(|row| kept.contains(&row.stem)).cloned());
+            order::sort_by(rows, newest_first);
+        }
+        for (stems, last) in [(&mut self.open, &last.open), (&mut self.over, &last.over)] {
+            stems.retain(|stem| !kept.contains(stem));
+            stems.extend(last.intersection(&kept).cloned());
+        }
+        self.answered = self.open.len();
+    }
+}
+
+/// One project: its vault and what has been read of it, which the projects open
+/// for one vault share.
 pub struct Project {
     root: PathBuf,
     vault: PathBuf,
     review: PathBuf,
-    cache: Cache,
+    cache: Arc<Cache>,
     /// The time that stands for the clock, where one is set.
     time: Option<f64>,
 }
@@ -577,7 +797,8 @@ impl Project {
         let vault = fs::canonicalize(vault).map(plain).unwrap_or_else(|_| vault.to_path_buf());
         let root = vault.parent().map(Path::to_path_buf).unwrap_or_else(|| vault.clone());
         let review = vault.join("tmp").join("review");
-        Self { root, vault, review, cache: Cache::default(), time: None }
+        let cache = Cache::of(&vault);
+        Self { root, vault, review, cache, time: None }
     }
 
     /// The project, for whose rules it is always `time`, in seconds since the
@@ -610,7 +831,7 @@ impl Project {
             root: &self.root,
             vault: &self.vault,
             review: &self.review,
-            cache: &mut self.cache,
+            cache: &self.cache,
             listing,
             obsidian: OnceCell::new(),
             resolver: Resolver::default(),
@@ -619,8 +840,12 @@ impl Project {
             later: None,
             opened: None,
             turns: Turns::default(),
+            number: self.cache.readings.fetch_add(1, Relaxed) + 1,
             is_whole: true,
-            is_read: true,
+            is_unknown: false,
+            is_recent: false,
+            is_later_unknown: false,
+            is_later_asked: false,
             is_deciding: false,
             unread: None,
             waited: None,
@@ -630,13 +855,14 @@ impl Project {
     /// Has the files `names` of the review folder read again even where their
     /// time and size stay the same.
     pub fn forget<'n>(&mut self, names: impl Iterator<Item = &'n str>) {
+        self.cache.forgets.fetch_add(1, Relaxed);
         for name in names {
             let name = &*fold(name);
-            if let Some((meta, _)) = self.cache.objects.get_mut(name) {
-                meta.size = u64::MAX;
+            if let Some(held) = self.cache.objects.lock().get_mut(name) {
+                held.reading = 0;
             }
-            if let Some((meta, _)) = self.cache.requests.get_mut(name) {
-                meta.size = u64::MAX;
+            if let Some(held) = self.cache.requests.lock().get_mut(name) {
+                held.reading = 0;
             }
         }
     }
@@ -676,36 +902,45 @@ impl Project {
                 continue;
             };
             if !listing.lists_or_has(&beside(name, ".closed")) {
-                let Some(request) = reader.request(name) else {
-                    // One that is still being written.
-                    rows.files.push((reader.review.join(to_os(name)), Some(*meta)));
+                let request = reader.request(name).filter(|request| !request.read_only);
+                let id = request.as_ref().and_then(|request| request.id.as_ref()?.as_str());
+                let (Some(request), Some(id)) = (&request, id) else {
+                    // One that is still being written, is held, or is no review to answer.
+                    rows.files.extend(reader.take_opened());
+                    reader.note_unknown(stem, &mut rows);
                     continue;
                 };
-                let Some(id) = request.id.as_ref().and_then(Value::as_str) else {
-                    continue;
-                };
-                if request.read_only {
-                    continue;
-                }
-                let waits = reader.is_waiting(name, &request);
+                let waits = reader.is_waiting(name, request);
                 if waits || matches!(reader.standing(name, stem), Standing::Open(_)) {
                     if waits {
-                        waiting.push(Waiting { sent: meta.mtime_ns, id: id.into(), title: read_title(&request, id) });
+                        let title = read_title(request, id);
+                        waiting.push((Waiting { sent: meta.mtime_ns, id: id.into(), title }, stem));
                     } else {
-                        rows.answered += 1;
+                        rows.open.insert(stem.to_string());
                     }
-                    rows.until = reader.find_end(name, &request).map_or(rows.until, |end| end.min(rows.until));
+                    rows.until = reader.find_end(name, request).map_or(rows.until, |end| end.min(rows.until));
                     rows.files.extend(reader.take_opened());
+                    reader.note_unknown(stem, &mut rows);
                     continue;
                 }
+                // A later request that is not known cannot open it again.
+                reader.is_later_asked = false;
+                reader.note_unknown(stem, &mut rows);
+                rows.over.insert(stem.to_string());
             }
             if let Some(written) = reader.last_answer_file(name).filter(|at| at + CLOCK_SLACK >= now - window) {
                 over.push((written, name));
             }
             reader.take_opened();
         }
-        sort_waiting(&mut waiting);
-        let row = |held: Waiting| Row { id: held.id.to_string(), title: held.title, at: held.sent as f64 / 1e9 };
+        rows.answered = rows.open.len();
+        order::sort_by(&mut waiting, |(a, _), (b, _)| compare_waiting(a, b));
+        let row = |(held, stem): (Waiting, &str)| Row {
+            stem: stem.to_string(),
+            id: held.id.to_string(),
+            title: held.title,
+            at: held.sent as f64 / 1e9,
+        };
         rows.waiting = waiting.into_iter().map(row).collect();
         order::sort_by(&mut over, |a, b| b.0.total_cmp(&a.0));
         let mut ended: Vec<(Row, Files)> = Vec::new();
@@ -713,7 +948,10 @@ impl Project {
             if ended.len() >= most && ended.last().is_some_and(|(last, _)| last.at > written + CLOCK_SLACK) {
                 break;
             }
-            let Some(request) = reader.request(name).filter(|request| !request.read_only) else {
+            let request = reader.request(name).filter(|request| !request.read_only);
+            let stem = stem_of(name);
+            reader.note_unknown(stem, &mut rows);
+            let Some(request) = request else {
                 continue;
             };
             let Some(id) = request.id.as_ref().and_then(Value::as_str) else {
@@ -722,13 +960,14 @@ impl Project {
             let answers = reader.read_answers(name, &request);
             let at = reader.find_last_written(&answers.files);
             let opened = reader.take_opened();
+            reader.note_unknown(stem, &mut rows);
             if at.is_none() {
                 // An answer that is still being written.
                 rows.files.extend(opened);
                 continue;
             }
             if let Some(at) = at.filter(|at| now - at <= window) {
-                let row = Row { id: id.to_string(), title: read_title(&request, id), at };
+                let row = Row { stem: stem.to_string(), id: id.to_string(), title: read_title(&request, id), at };
                 let place = ended.partition_point(|(held, _)| newest_first(held, &row).is_lt());
                 ended.insert(place, (row, opened));
                 ended.truncate(most);
@@ -739,22 +978,19 @@ impl Project {
             rows.files.extend(opened);
             rows.ended.push(row);
         }
-        if !reader.is_whole {
-            // The folder is there, so these rows are read again at the next look.
-            rows.files.push((reader.review.to_path_buf(), None));
-        }
+        rows.is_whole = reader.is_whole;
         reader.forget_removed();
         Ok(rows)
     }
 
     /// The request file of the review `id`, a name of letters, digits, `_` and
     /// `-`, and the surface it names, empty when it names none; None when no
-    /// request file is of that review.
-    pub fn find_request(&self, id: &str) -> Option<(PathBuf, String)> {
+    /// request file is of that review. The error is of a file that cannot be read
+    /// now.
+    pub fn find_request(&self, id: &str) -> io::Result<Option<(PathBuf, String)>> {
         let path = self.review.join(format!("{id}{REQUEST}"));
-        let body = read_object(&path).ok()??;
-        let surface = body.get("surface").and_then(Value::as_str).unwrap_or_default().to_string();
-        (body.get("id").and_then(Value::as_str) == Some(id)).then_some((path, surface))
+        let body = read_object(&path)?.filter(|body| body.get("id").and_then(Value::as_str) == Some(id));
+        Ok(body.map(|body| (path, body.get("surface").and_then(Value::as_str).unwrap_or_default().to_string())))
     }
 
     /// The waiting list as JSON: `[{"id", "title"}]`.
@@ -866,7 +1102,7 @@ pub struct Reader<'a> {
     root: &'a Path,
     vault: &'a Path,
     pub review: &'a Path,
-    cache: &'a mut Cache,
+    cache: &'a Cache,
     pub listing: &'a Listing,
     pub now: f64,
     obsidian: OnceCell<Option<PathBuf>>,
@@ -883,10 +1119,20 @@ pub struct Reader<'a> {
     opened: Option<Files>,
     /// The sessions that own the reviews, with their last turns.
     pub turns: Turns,
-    /// Whether every file asked for could be read.
+    /// The number of this reading among those of the cache.
+    number: u64,
+    /// Whether every file asked for could be read. One that could not counts as it
+    /// was read before.
     pub is_whole: bool,
-    /// Whether every one of them that is no request could be.
-    pub is_read: bool,
+    /// Whether one that could not be was not read before either.
+    pub is_unknown: bool,
+    /// Whether a file's time is so new that a later change may not show in it.
+    is_recent: bool,
+    /// Whether `later` lacks a request for that reason.
+    is_later_unknown: bool,
+    /// Whether the later requests were asked for with one of them lacking, since
+    /// the last `note_unknown`.
+    is_later_asked: bool,
     /// Whether what is read is for a decision: a file that is held, or a notes
     /// file that is not whole, is then read again for a second.
     is_deciding: bool,
@@ -920,39 +1166,75 @@ impl<'a> Reader<'a> {
         self
     }
 
-    /// The files looked at since the last call of this.
-    fn take_opened(&mut self) -> Files {
-        self.opened.as_mut().map(std::mem::take).unwrap_or_default()
+    /// What `read` makes of the file at `path`, which `shelf` holds as `key`, None
+    /// for a file that is not there or not whole. It is read when `meta` is not the
+    /// one it was read with, or is None. While another program keeps the file from
+    /// being read, it is what the file held when it was read before, and `unread`
+    /// refuses the decision that it was read for.
+    fn keep<K: Eq + Hash, T>(
+        &mut self,
+        shelf: &Shelf<K, T>,
+        key: K,
+        path: &Path,
+        meta: Option<Meta>,
+        read: impl Fn(&Path) -> io::Result<Option<T>>,
+    ) -> Option<Arc<T>> {
+        let held = shelf.lock().get(&key).map(|held| (held.meta, held.reading, Arc::clone(&held.value)));
+        if let Some((_, reading, value)) = held.as_ref().filter(|(held, reading, _)| {
+            meta.is_some() && *held == meta && (*reading == SETTLED || *reading == self.number)
+        }) {
+            self.is_recent |= *reading != SETTLED;
+            return Some(Arc::clone(value));
+        }
+        let is_settled = meta.is_some_and(Meta::is_settled);
+        self.is_recent |= meta.is_some() && !is_settled;
+        let forgets = self.cache.forgets.load(Relaxed);
+        let mut value = None;
+        let done = self.settle(path, &mut || {
+            value = read(path)?;
+            Ok(value.is_some())
+        });
+        if done.is_err() {
+            self.is_whole = false;
+            self.is_unknown |= held.is_none();
+            return held.map(|(_, _, value)| value);
+        }
+        let value = value.map(Arc::new);
+        let former = if let Some(value) = &value {
+            let mut held = shelf.lock();
+            let is_settled = is_settled && forgets == self.cache.forgets.load(Relaxed);
+            let reading = if is_settled { SETTLED } else { self.number };
+            held.insert(key, Held { meta, reading, value: Arc::clone(value) })
+        } else {
+            shelf.lock().remove(&key)
+        };
+        shelf.is_replaced.fetch_or(former.is_some(), Relaxed);
+        value
     }
 
-    /// What `read` finds in the file `name`, None for one that is not there or not
-    /// whole. For a decision it is asked again for a second while it gives an error
-    /// or, with `is_needed`, while it finds nothing; `unread` then says so.
-    pub fn read_settled<T>(
-        &mut self,
-        name: &str,
-        is_needed: bool,
-        read: &dyn Fn() -> io::Result<Option<T>>,
-    ) -> io::Result<Option<T>> {
+    /// Runs `read`, which reads the file at `path` and says whether it found
+    /// anything. For a decision it runs again for a second while it gives an error
+    /// or finds nothing in a notes file; `unread` then says so.
+    pub fn settle(&mut self, path: &Path, read: &mut dyn FnMut() -> io::Result<bool>) -> io::Result<()> {
         // One such file is enough to decide nothing.
         let mut left = if self.is_deciding && self.unread.is_none() { TRIES } else { 1 };
         loop {
             let found = read();
+            if !self.is_deciding {
+                return found.map(drop);
+            }
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
             let why = match &found {
-                Err(_) | Ok(None) if is_needed => "is absent or not yet whole",
+                Err(_) | Ok(false) if is_notes_file(&name) => "is absent or not yet whole",
                 Err(error) if is_held(error) => "is held open by another process",
                 Err(_) => "is there and gives an error",
-                _ => return found,
+                Ok(_) => return Ok(()),
             };
-            if self.is_deciding {
-                self.waited.get_or_insert_with(|| format!("{name} {why}"));
-            }
+            self.waited.get_or_insert_with(|| format!("{name} {why}"));
             left -= 1;
             if left == 0 {
-                if self.is_deciding {
-                    self.unread.get_or_insert_with(|| format!("{name} {why}"));
-                }
-                return found;
+                self.unread.get_or_insert_with(|| format!("{name} {why}"));
+                return found.map(drop);
             }
             fault::rest(REST);
         }
@@ -968,71 +1250,67 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// The request in the file `name`, None for one that is not there or is not a
-    /// whole JSON object. While another process keeps the file from being read,
-    /// it is the request as it was read before.
-    pub fn request(&mut self, name: &str) -> Option<Arc<Request>> {
-        let meta = self.listing.get(name)?;
-        let fold = fold(name);
-        let held = self.cache.requests.get(&*fold);
-        if let Some((_, request)) = held.filter(|(held, _)| *held == meta) {
-            return Some(Arc::clone(request));
+    /// Notes in `rows` whether the review of the request file `stem` was judged
+    /// without a file that is there, since the last call of this.
+    fn note_unknown(&mut self, stem: &str, rows: &mut Rows) {
+        let is_later_asked = std::mem::take(&mut self.is_later_asked);
+        if std::mem::take(&mut self.is_unknown) {
+            rows.unknown.insert(stem.to_string());
+        } else if is_later_asked {
+            rows.may_be_over.insert(stem.to_string());
         }
-        let path = self.review.join(to_os(name));
-        let Ok(body) = self.read_settled(name, false, &|| read_object(&path)) else {
-            self.is_whole = false;
-            return self.cache.requests.get(&*fold).map(|(_, request)| Arc::clone(request));
+    }
+
+    /// The files looked at since the last call of this.
+    fn take_opened(&mut self) -> Files {
+        self.opened.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// The time and size of the file `name` at `path`, None for one that is not
+    /// listed. Where the files looked at are asked for, it is that of the file
+    /// itself, whose entry in the listing can be older.
+    fn look_at(&mut self, name: &str, path: &Path) -> Option<Meta> {
+        let meta = self.listing.get(name)?;
+        let Some(opened) = &mut self.opened else {
+            return Some(meta);
         };
-        let request = Arc::new(Request::parse(body?));
-        let former = self.cache.requests.insert(fold.into_owned(), (meta, Arc::clone(&request)));
-        self.cache.is_replaced |= former.is_some();
-        Some(request)
+        if let Some(held) = opened.iter().find(|held| held.path == path) {
+            return Some(held.meta.unwrap_or(meta));
+        }
+        let meta = Meta::look(path).unwrap_or(meta);
+        opened.push(Seen::new(path.to_path_buf(), Some(meta)));
+        Some(meta)
+    }
+
+    /// The request in the file `name`, None for one that is not there or is not a
+    /// whole JSON object.
+    pub fn request(&mut self, name: &str) -> Option<Arc<Request>> {
+        let path = self.review.join(to_os(name));
+        let meta = self.look_at(name, &path)?;
+        let read = |path: &Path| read_object(path).map(|body| body.map(Request::parse));
+        self.keep(&self.cache.requests, fold(name).into_owned(), &path, Some(meta), read)
     }
 
     /// The JSON object in the file `name`, None for one that is not there or is
-    /// not whole. A file that is kept from being read counts as it was read before.
+    /// not whole.
     pub fn object(&mut self, name: &str) -> Option<Arc<Value>> {
-        let meta = self.listing.get(name)?;
-        if let Some(opened) = &mut self.opened {
-            let path = self.review.join(to_os(name));
-            if opened.iter().all(|(held, _)| *held != path) {
-                opened.push((path, Some(meta)));
-            }
-        }
-        let fold = fold(name);
-        let is_notes = self.is_deciding && is_notes_file(&fold);
-        let held = self.cache.objects.get(&*fold);
-        if let Some((_, value)) = held.filter(|(held, value)| *held == meta && (!is_notes || holds_notes(value))) {
-            return Some(Arc::clone(value));
-        }
         let path = self.review.join(to_os(name));
-        let read = || read_object(&path).map(|body| body.filter(|body| !is_notes || holds_notes(body)));
-        let Ok(value) = self.read_settled(name, is_notes, &read) else {
-            (self.is_whole, self.is_read) = (false, false);
-            return self.cache.objects.get(&*fold).map(|(_, value)| Arc::clone(value));
-        };
-        let value = Arc::new(value?);
-        self.cache.objects.insert(fold.into_owned(), (meta, Arc::clone(&value)));
-        Some(value)
+        let meta = self.look_at(name, &path)?;
+        let key = fold(name).into_owned();
+        let is_notes = self.is_deciding && is_notes_file(name);
+        // A notes file that was not whole is read again whatever its time says.
+        let is_torn = is_notes && self.cache.objects.lock().get(&key).is_some_and(|held| !holds_notes(&held.value));
+        let read = |path: &Path| Ok(read_object(path)?.filter(|body| !is_notes || holds_notes(body)));
+        self.keep(&self.cache.objects, key, &path, Some(meta).filter(|_| !is_torn), read)
     }
 
     /// The record of the last turn of `session` in the file at `path`, None for one
-    /// that is not there or is not whole. One that is kept from being read counts
-    /// as it was read before.
+    /// that is not there or is not whole.
     pub fn turn_record(&mut self, session: &str, path: &Path) -> Option<Arc<Value>> {
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let Ok(record) = self.read_settled(&name, false, &|| read_object(path)) else {
-            self.is_whole = false;
-            return self.cache.turns.get(session).cloned();
-        };
-        let record = record.map(Arc::new);
-        if self.cache.turns.len() >= TURNS_HELD {
-            self.cache.turns.clear();
+        let record = self.keep(&self.cache.turns, session.to_string(), path, None, read_object);
+        if self.cache.turns.len() > TURNS_HELD {
+            self.cache.turns.retain(|held| held == session);
         }
-        match &record {
-            Some(record) => self.cache.turns.insert(session.to_string(), Arc::clone(record)),
-            None => self.cache.turns.remove(session),
-        };
         record
     }
 
@@ -1064,20 +1342,20 @@ impl<'a> Reader<'a> {
     /// Drops what was read from the files that are gone, and from the pages that no
     /// request names.
     pub fn forget_removed(&mut self) {
-        let listing = self.listing;
-        let held = self.cache.requests.len();
-        self.cache.requests.retain(|name, _| listing.has(name));
-        self.cache.objects.retain(|name, _| listing.has(name));
-        let is_replaced = std::mem::take(&mut self.cache.is_replaced) || self.cache.requests.len() < held;
-        if is_replaced && !self.cache.pages.is_empty() {
-            let mut named: Vec<PathBuf> = Vec::new();
-            for (_, request) in self.cache.requests.values() {
-                let pages = (0..request.files.len()).filter(|&at| request.is_page(at));
-                named.extend(pages.filter_map(|at| self.resolve(request.surface, &request.files[at])));
-            }
-            order::sort(&mut named);
-            self.cache.pages.retain(|path, _| named.binary_search(path).is_ok());
+        let (listing, cache) = (self.listing, self.cache);
+        cache.objects.retain(|name| listing.has(name));
+        cache.requests.retain(|name| listing.has(name));
+        if !cache.requests.is_replaced.swap(false, Relaxed) || cache.pages.is_empty() {
+            return;
         }
+        let requests: Vec<Arc<Request>> = cache.requests.lock().values().map(|held| Arc::clone(&held.value)).collect();
+        let mut named: Vec<PathBuf> = Vec::new();
+        for request in requests {
+            let pages = (0..request.files.len()).filter(|&at| request.is_page(at));
+            named.extend(pages.filter_map(|at| self.resolve(request.surface, &request.files[at])));
+        }
+        order::sort(&mut named);
+        cache.pages.retain(|path| named.binary_search(path).is_ok());
     }
 
     // Where a listed document is.
@@ -1361,6 +1639,8 @@ impl<'a> Reader<'a> {
             let mut index: HashMap<OsString, Later> = asked.map(|key| (key, Later::default())).collect();
             let listing = self.listing;
             let (any_case, folded) = (self.any_case, fold(REQUEST));
+            // The requests of other reviews are no files of the one judged.
+            let opened = self.opened.take();
             let requests = listing
                 .0
                 .iter()
@@ -1370,7 +1650,10 @@ impl<'a> Reader<'a> {
                 if own <= floor {
                     continue;
                 }
-                let Some(request) = self.request(name) else {
+                let was_unknown = std::mem::replace(&mut self.is_unknown, false);
+                let request = self.request(name);
+                self.is_later_unknown |= std::mem::replace(&mut self.is_unknown, was_unknown);
+                let Some(request) = request else {
                     continue;
                 };
                 for key in self.keys(&request).iter().flatten() {
@@ -1386,6 +1669,7 @@ impl<'a> Reader<'a> {
                     }
                 }
             }
+            self.opened = opened;
             self.later = Some((floor, index));
         }
         &self.later.get_or_insert_default().1
@@ -1396,6 +1680,8 @@ impl<'a> Reader<'a> {
     pub fn listed_later(&mut self, name: &str, request: &Request, positions: &[usize]) -> bool {
         let keys = self.keys(request);
         let stamp = stamp_of(name);
+        self.later_index(&stamp, &keys);
+        self.is_later_asked |= self.is_later_unknown;
         let later = self.later_index(&stamp, &keys);
         positions.iter().filter_map(|&i| keys[i].as_ref()).filter_map(|key| later.get(key)).any(|held| {
             let newest = if request.read_only { Some(&held.any) } else { held.asking.as_ref() };
@@ -1468,13 +1754,18 @@ impl<'a> Reader<'a> {
             return judged;
         };
         self.opened = Some(Files::new());
+        self.is_recent = false;
         let waits = self.is_waiting(name, &request);
         let opened = self.opened.take().unwrap_or_default();
-        judged.pages.extend(opened.into_iter().filter(|(path, _)| path.parent() != Some(self.review)));
+        judged.pages.extend(opened.into_iter().filter(|seen| seen.path.parent() != Some(self.review)));
         if waits {
             judged.ends = self.find_end(name, &request);
             let title = read_title(&request, id);
             judged.waiting = Some(Waiting { sent: meta.mtime_ns, id: id.into(), title });
+        }
+        if self.is_recent || !meta.is_settled() {
+            let settled = self.now + STEP;
+            judged.ends = Some(judged.ends.map_or(settled, |end| end.min(settled)));
         }
         judged
     }
@@ -1506,37 +1797,30 @@ impl<'a> Reader<'a> {
         self.is_located(request) && kept.any(|at| !self.find_open_answers(name, request, at).is_empty())
     }
 
-    /// The ids of the answers of the page at `path`, in page order. A page that is
-    /// kept from being read counts as it was read before.
+    /// The ids of the answers of the page at `path`, in page order.
     pub fn page_questions(&mut self, path: PathBuf) -> Option<Arc<Vec<String>>> {
-        let meta = Meta::look(&path);
+        let found = Meta::find(&path);
         if let Some(opened) = &mut self.opened {
-            opened.push((path.clone(), meta));
+            let path = path.clone();
+            opened.push(
+                found.as_ref().map_or_else(|_| Seen::unread(path.clone()), |meta| Seen::new(path.clone(), *meta)),
+            );
         }
-        let meta = meta?;
-        let held = self.cache.pages.get(&path);
-        if let Some((_, ids)) = held.filter(|(held, _)| *held == meta) {
-            return Some(Arc::clone(ids));
-        }
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let read = || {
+        let meta = match found {
+            Ok(None) => return None,
+            found => found.ok().flatten(),
+        };
+        let read = |path: &Path| {
             fault::tick();
-            match fs::read(&path) {
+            let bytes = match fs::read(path) {
                 // A folder of that name is no page, now or later.
-                Err(_) if path.is_dir() => Ok(None),
-                read => read.map(Some),
-            }
+                Err(error) if is_absence(&error) || path.is_dir() => return Ok(None),
+                read => read?,
+            };
+            let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n").replace('\r', "\n");
+            Ok(Some(list_answer_ids(&text)))
         };
-        let found = self.read_settled(&name, false, &read);
-        self.is_read &= found.is_ok();
-        self.is_whole &= self.is_read;
-        let Ok(Some(bytes)) = found else {
-            return self.cache.pages.get(&path).map(|(_, ids)| Arc::clone(ids));
-        };
-        let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n").replace('\r', "\n");
-        let ids = Arc::new(list_answer_ids(&text));
-        self.cache.pages.insert(path, (meta, Arc::clone(&ids)));
-        Some(ids)
+        self.keep(&self.cache.pages, path.clone(), &path, meta, read)
     }
 }
 
@@ -1793,6 +2077,35 @@ pub mod tests {
         assert_eq!(read("a.html"), ["a.html"]);
         assert_eq!(read("b.html"), ["b.html"]);
         assert!(read("longer-name.md").is_empty());
+        fs::remove_dir_all(vault.parent().unwrap()).unwrap();
+    }
+
+    /// What one project read of a vault, another one of the vault holds too. A
+    /// file is read once in a reading, and again in the next one while its time is
+    /// so new that a change may not show.
+    #[test]
+    fn the_projects_of_one_vault_hold_a_file_once() {
+        let vault = make_vault("shared");
+        let name = format!("{ID}{REQUEST}");
+        let path = vault.join("tmp/review").join(&name);
+        write(&vault, &format!("tmp/review/{name}"), &request("Seeds"));
+        let read = |project: &mut Project| {
+            let listing = project.list_folder().unwrap();
+            let mut reader = project.read(&listing);
+            let found = reader.request(&name).unwrap();
+            assert!(Arc::ptr_eq(&found, &reader.request(&name).unwrap()));
+            found
+        };
+        let (mut one, mut other) = (Project::open(&vault), Project::open(&vault));
+        assert!(!Arc::ptr_eq(&read(&mut one), &read(&mut other)), "a file written a moment ago");
+        let old = SystemTime::now() - std::time::Duration::from_secs(60);
+        fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(old).unwrap();
+        let held = read(&mut one);
+        assert!(Arc::ptr_eq(&held, &read(&mut other)));
+        one.forget([name.as_str()].into_iter());
+        assert!(!Arc::ptr_eq(&held, &read(&mut other)), "a file that is to be read again");
+        drop((one, other));
+        assert!(Project::open(&vault).cache.requests.is_empty());
         fs::remove_dir_all(vault.parent().unwrap()).unwrap();
     }
 

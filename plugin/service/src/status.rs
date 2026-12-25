@@ -17,8 +17,8 @@ use crate::pyvalue::{self, Form, Members, Value, dumps, to_os, write_string};
 use crate::review::Next;
 use crate::session::{is_true, mark};
 use crate::waiting::{
-    Meta, Project, Reader, Request, Verdict, beside, format_list, join_words, read_title, stamp_of, stem_of, strip,
-    to_position,
+    Meta, Project, Reader, Request, Verdict, beside, format_list, is_absence, join_words, read_title, stamp_of,
+    stem_of, strip, to_position,
 };
 use crate::{fault, print};
 
@@ -396,16 +396,17 @@ impl Reader<'_> {
         let file = beside(name, ".owner");
         let path = self.review.join(to_os(&file));
         let text = self.listing.get(&file).and_then(|_| {
-            let read = || {
+            let mut text = Vec::new();
+            let done = self.settle(&path, &mut || {
                 fault::tick();
-                match fs::read(&path) {
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-                    read => read.map(Some),
-                }
-            };
-            let read = self.read_settled(&file, false, &read);
-            self.is_whole &= read.is_ok();
-            String::from_utf8(read.ok()??).ok()
+                text = match fs::read(&path) {
+                    Err(error) if is_absence(&error) => return Ok(false),
+                    read => read?,
+                };
+                Ok(true)
+            });
+            self.is_whole &= done.is_ok();
+            String::from_utf8(text).ok()
         });
         let named = text.map(pyvalue::hold);
         let named = named.as_deref().map(strip).filter(|owner| !owner.is_empty());

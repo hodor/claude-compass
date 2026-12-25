@@ -9,8 +9,8 @@ use crate::server::Answer;
 /// The most seconds after which the page loads again.
 const LATEST: u64 = 30;
 
-/// The seconds to the next load, when `refused` pages of the project were
-/// refused since the last one that came.
+/// The seconds to the next load, when pages of the project were refused
+/// `refused` times since the last one that came.
 pub fn wait_after(refused: u32) -> u64 {
     (1 << refused.clamp(1, 5)).min(LATEST)
 }

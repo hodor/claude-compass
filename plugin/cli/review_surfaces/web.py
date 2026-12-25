@@ -1008,14 +1008,20 @@ RELAY_SCRIPT = r"""
     });
   }
   // A browser connects a dropped stream again by itself, and ends one that is refused for good. A
-  // refused one is opened again here, later each time, until its page leaves.
+  // refused one is opened again here, later each time, until its page leaves. The browser does not say
+  // how it was refused, so the address is asked: one that opens nothing any more is given up.
   function listenAgain(link, served, view) {
-    var wait = Math.min(1000 * Math.pow(2, link.refused), 30000);
+    var source = link.source;
+    var wait = Math.min(LONGEST_WAIT, FIRST_WAIT * Math.pow(2, link.refused));
     link.refused += 1;
     link.retry = setTimeout(function () {
       link.retry = 0;
       listen(link, served, view);
     }, wait);
+    fetch(link.frame.getAttribute("src") + "/events", { cache: "no-store" }).then(function (response) {
+      if (response.body) response.body.cancel();
+      if ([403, 404, 410].indexOf(response.status) >= 0 && link.source === source) close(link);
+    }, function () {});
   }
   function listen(link, served, view) {
     var dropped = false;
@@ -2357,11 +2363,11 @@ def doctor(compass_vault):
     and the row is a WARN when no Markdown editor can."""
     import reviewserve
 
-    info = reviewserve.read_info(compass_vault)
+    info = reviewserve.read_own_info(compass_vault)
     if info is None:
         return _without_browser(compass_vault, "starts with the first review")
     address = reviewserve.service_address(info)
-    if reviewserve.probe_service(info):
+    if reviewserve.find_running(compass_vault, takes_fixed=True) is not None:
         return _without_browser(compass_vault, f"the review service answers at {address}")
     return ("WARN", f"serve.json names a service at {address} that does not answer or does not hold this "
             "project's secret", "run `compass review --serve`")
