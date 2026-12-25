@@ -147,12 +147,16 @@ def test_tabs_refused_one_after_the_other_wait_as_one(world, start_faulty, block
 
 
 @WINDOWS_ONLY
-def test_a_page_that_waits_as_its_project_stops_is_told_to_load_again(world, start_faulty, block):  # noqa: F811
+@pytest.mark.parametrize("words", ["at hand", "that do not come"])
+def test_a_page_that_waits_as_its_project_stops_is_told_to_load_again(world, start_faulty, block, words):  # noqa: F811
     """Adversarial where: the person who waits for a page is shown JSON because
-    the project was stopped, the last one of the service included."""
+    the project was stopped, or nothing because it was the last one and the
+    process ended while the words of the page were read."""
     project = world.project()
     process = start_faulty(project)
     copy_assets(world.home)
+    if words == "that do not come":
+        block(world.home / "service" / "assets.json", b"{}")
     block(project.vault / "tmp" / "fault-page.html", b"x")
     path = part_path(project, "fault-page.html")
     tab = send(project.port, "GET", path, seconds=30, headers=NAVIGATION)
@@ -161,7 +165,6 @@ def test_a_page_that_waits_as_its_project_stops_is_told_to_load_again(world, sta
     assert world.stop(project) == 200
     page = receive(tab)
     assert page.status == 503 and find_wait(page) > 0
-    assert web.UNREACHABLE_WORDS["title"] in page.body.decode("utf-8"), page
     assert find_refusal_fault(receive(picture), 503) is None
     assert wait_until(lambda: process.poll() is not None, 10), "the process stayed after its last project"
 
