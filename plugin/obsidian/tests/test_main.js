@@ -9876,6 +9876,104 @@ describe("page adversarial: closing a panel", () => {
     assert.equal(reads.length, 0, `its notes file is not read again, ${reads.length} reads`);
   });
 
+  // Adversarial where: the id a draft, a move or a send names is read before the first save of the
+  // page's notes ran, or that save failed, so it lands on the note another page wrote under that id.
+  test("page adversarial: what follows a page's first save reaches the page's own note, though the save waits or failed", async (t) => {
+    const theirs = pgNote("n1", { anchor: { card_id: "c-finding", quote: "theirs" }, messages: [pgMsg("human", 0, "their words")] });
+    const mine = pgNote("n1", { anchor: { card_id: "c-idea", quote: "mine" }, messages: [pgMsg("human", 1, "my words")] });
+    const follow = {
+      draft: { message: { type: "draft", note: "n1", text: "half typed" }, check: (body) => assert.deepEqual(body.drafts, { n2: "half typed" }) },
+      move: { message: { type: "move-accepted", note: "n1", card_id: "c-new" }, check: (body) => assert.deepEqual(body.notes.map((n) => n.anchor.card_id), ["c-finding", "c-new"]) },
+    };
+    const openBeside = async () => {
+      const page = await pgOpen();
+      page.app.store.set(PG_NOTES, JSON.stringify(pgBody([theirs])));
+      return page;
+    };
+    // The page's save is refused by the disk until the function this returns is called.
+    const refuseSave = async ({ app, frame }) => {
+      const ad = app.vault.adapter;
+      const real = ad.rename;
+      ad.rename = async (from, to) => { if (to === PG_NOTES) throw new Error("disk full"); return real.call(ad, from, to); };
+      await pgFromFrame(frame, pgNotesMsg(1, [mine]));
+      await pgUntil(() => notices.some((n) => /saving notes failed - disk full/.test(n)), "the failed save", 8000);
+      return () => { ad.rename = real; };
+    };
+    for (const failed of [false, true]) {
+      for (const [name, { message, check }] of Object.entries(follow)) {
+        await t.test(`${name}, the save ${failed ? "failed" : "waits"}`, async () => {
+          const page = await openBeside();
+          if (failed) (await refuseSave(page))();
+          else await pgDeliver(page.frame, pgNotesMsg(1, [mine]));
+          await pgFromFrame(page.frame, message);
+          await pgUntil(() => pgRead(page.app).notes.length === 2, "the page's note in the file");
+          await pgQuiet();
+          const body = pgRead(page.app);
+          assert.deepEqual(body.notes.map((n) => [n.id, n.messages.map((m) => m.text)]), [["n1", ["their words"]], ["n2", ["my words"]]]);
+          check(body);
+        });
+      }
+    }
+    await t.test("a send, the save failed", async () => {
+      const page = await openBeside();
+      (await refuseSave(page))();
+      await pgFromFrame(page.frame, { type: "send", n: 1, at: pgAt(5), notes: ["n1"] });
+      assert.deepEqual([...page.app.store.keys()].filter((k) => /\.send\./.test(k)), [], "another page's note is not sent in its place");
+    });
+    await t.test("a send, the save of the words failed after the mark was stored", async () => {
+      const page = await openBeside();
+      await pgFromFrame(page.frame, pgNotesMsg(1, [{ ...mine, messages: [] }]));
+      assert.equal(pgRead(page.app).notes.length, 2, "the mark is stored");
+      (await refuseSave(page))();
+      const send = { type: "send", n: 1, at: pgAt(5), notes: ["n1"] };
+      const sends = () => [...page.app.store.keys()].filter((k) => /\.send\./.test(k)).length;
+      await pgFromFrame(page.frame, send);
+      assert.equal(sends(), 0, "its words are in no file");
+      await pgFromFrame(page.frame, pgNotesMsg(2, [mine]));
+      await pgFromFrame(page.frame, send);
+      assert.equal(sends(), 1);
+    });
+    await t.test("a mark moved before it has words stays one note with its draft", async () => {
+      const page = await pgOpen();
+      const mark = (quote) => pgNote("n1", { anchor: { card_id: "c-idea", quote }, messages: [] });
+      await pgFromFrame(page.frame, pgNotesMsg(1, [mark("here")]));
+      await pgFromFrame(page.frame, { type: "draft", note: "n1", text: "half typed" });
+      await pgFromFrame(page.frame, pgNotesMsg(2, [mark("there")]));
+      const body = pgRead(page.app);
+      assert.deepEqual([body.notes.map((n) => [n.id, n.anchor.quote]), body.drafts], [[["n1", "there"]], { n1: "half typed" }]);
+    });
+    await t.test("a save that waits while Obsidian draws the frame again", async () => {
+      const page = await openBeside();
+      const ad = page.app.vault.adapter;
+      const real = ad.rename;
+      let letGo;
+      const held = new Promise((r) => { letGo = r; });
+      ad.rename = async (from, to) => { if (to === PG_NOTES) await held; return real.call(ad, from, to); };
+      await pgDeliver(page.frame, { type: "tour", seen: true, round: 1 });
+      await pgDeliver(page.frame, pgNotesMsg(1, [mine]));
+      await pgLoad(page.frame);
+      await pgQuiet();
+      await pgLoad(page.frame);
+      letGo();
+      await pgUntil(() => pgRead(page.app).notes.length === 2, "the page's note in the file");
+      await pgQuiet();
+      const more = { ...theirs, messages: [...theirs.messages, pgMsg("human", 3, "one more")] };
+      await pgFromFrame(page.frame, pgNotesMsg(1, [more]));
+      assert.deepEqual(pgRead(page.app).notes.map((n) => [n.id, n.messages.map((m) => m.text)]),
+        [["n1", ["their words", "one more"]], ["n2", ["my words"]]]);
+    });
+    await t.test("an id another page took after the save failed", async () => {
+      const page = await openBeside();
+      const letGo = await refuseSave(page);
+      letGo();
+      const later = pgNote("n2", { anchor: { card_id: "c-overview", quote: "later" }, messages: [pgMsg("human", 2, "later words")] });
+      page.app.store.set(PG_NOTES, JSON.stringify(pgBody([theirs, later])));
+      await pgFromFrame(page.frame, pgNotesMsg(2, [mine]));
+      await pgUntil(() => pgRead(page.app).notes.length === 3, "the page's note in the file");
+      assert.deepEqual(pgRead(page.app).notes.map((n) => n.messages.map((m) => m.text)), [["their words"], ["later words"], ["my words"]]);
+    });
+  });
+
   // Adversarial where: a message from the frame of a review that was answered (or
   // whose frame was taken away) is still written, so a late save recreates a
   // notes file for a review the human closed.
@@ -10449,6 +10547,7 @@ describe("notes merge: the shared cases", () => {
         for (const c of CASES.merge_cases) {
           await t.test(`${zone}: ${c.name}`, () => {
             const frame = { idMap: new Map(Object.entries(c.id_map)), base: new Map(Object.entries(clone(c.frame_base))) };
+            if (c.loaded) frame.loaded = new Set(c.loaded);
             const file = clone(c.file_before);
             const claim = CompassReview.claimNoteIds(frame, clone(c.page_notes), file);
             const after = CompassReview.mergeNotes(file, claim.claimed, claim.bases);
@@ -11576,6 +11675,174 @@ test("page: a page rewritten again while it loads is read after that load, once"
   await pgLoad(frame);
   await pgQuiet();
   assert.equal(docs.length, 2, "the load of the newest text is the last");
+});
+
+// Adversarial where: the page says or deletes its half typed words, and newer text that was typed
+// in the same note on another page is cleared with them.
+test("page: an emptied draft clears its own texts and the one the page was loaded with, no other", async () => {
+  const typed = (text) => (body) => ({ ...body, draft: text, draft_note: "n1", drafts: { n1: text }, drafts_by: { n1: "0123456789abcdef" } });
+  const { app, frame } = await pgOpen(pgSeed(typed("LOADED")(pgBody([pgNote("n1")]))));
+  const store = (text) => app.store.set(PG_NOTES, JSON.stringify(typed(text)(pgRead(app)), null, 2));
+  const empty = async () => {
+    await pgFromFrame(frame, { type: "draft", note: "n1", text: "" });
+    const { drafts, draft } = pgRead(app);
+    return [drafts, draft];
+  };
+  assert.deepEqual(await empty(), [{}, ""], "the text it was loaded with");
+  await pgFromFrame(frame, { type: "draft", note: "n1", text: "own" });
+  assert.deepEqual(await empty(), [{}, ""], "its own text");
+  store("from another page");
+  const before = app.store.get(PG_NOTES);
+  assert.deepEqual(await empty(), [{ n1: "from another page" }, "from another page"]);
+  assert.equal(app.store.get(PG_NOTES), before, "the file is left alone");
+  await pgFromFrame(frame, { type: "draft", note: "n1", text: "typed over it" });
+  assert.deepEqual(await empty(), [{}, ""]);
+});
+
+// Adversarial where: the page is told its text is stored before it is, or is not told at all and says Saving for ever.
+test("page: the panel tells the page which half typed text is stored, once it is", async () => {
+  const { app, frame } = await pgOpen(pgSeed(pgBody([pgNote("n1")])));
+  const told = () => pgPosted(frame, "draft-saved").map((p) => [p.message.note, p.message.rev]);
+  await pgFromFrame(frame, { type: "draft", note: "n1", text: "wa", rev: 1 });
+  assert.deepEqual(told(), [["n1", 1]]);
+  assert.equal(JSON.parse(pgPosted(frame, "draft-saved")[0].store.get(PG_NOTES)).drafts.n1, "wa");
+  const write = app.vault.adapter.write;
+  app.vault.adapter.write = async (p, ...rest) => { if (!p.endsWith(".lock")) throw new Error("the disk is full"); return write.call(app.vault.adapter, p, ...rest); };
+  await pgFromFrame(frame, { type: "draft", note: "n1", text: "water", rev: 2 });
+  app.vault.adapter.write = write;
+  assert.deepEqual(told(), [["n1", 1]]);
+  app.store.set(PG_NOTES, JSON.stringify({ ...pgRead(app), drafts: { n1: "from another page" }, draft: "from another page" }));
+  await pgFromFrame(frame, { type: "draft", note: "n1", text: "", rev: 3 });
+  assert.deepEqual(told(), [["n1", 1], ["n1", 3]], "an emptied field has nothing left to store");
+});
+
+describe("page: a file that changes while a person types on its page", () => {
+  const FIELD = { note: { id: "n1", anchor: {}, words: [] }, text: "half typed", start: 2, end: 4 };
+  // The page with the focus of the window, its text rewritten by `rewrite(mark)`; `docs` holds each
+  // text its frame was given since it opened.
+  async function open(focused = true) {
+    const ctx = await pgOpen(pgSeed(pgBody([pgNote("n1")])));
+    const docs = [];
+    const setAttribute = ctx.frame.setAttribute.bind(ctx.frame);
+    ctx.frame.setAttribute = (k, v) => { if (k === "srcdoc") docs.push(v); setAttribute(k, v); };
+    document.activeElement = focused ? ctx.frame : null;
+    const rewrite = async (mark) => {
+      ctx.app.store.set(PG_PAGE, PG_DECK.replace("</body>", `<p>${mark}</p></body>`));
+      ctx.app.store.set(`${PG_DIR}/1.request.json`, req("1", PG_REC, { files: [{ file: PG_REC, why: "" }, { file: PG_PAGE, why: mark }] }));
+      await ctx.plugin.handler({ request: `${PG_DIR}/1.request.json` });
+      await pgQuiet();
+    };
+    const asked = () => pgPosted(ctx.frame, "field-ask").length;
+    return { ...ctx, docs, rewrite, asked };
+  }
+
+  // Adversarial where: the frame is loaded again between two letters, or the new text never comes.
+  test("the page stays until the typing stops, says that it is old, and then loads the newest text once", async () => {
+    const r = await open(false);
+    await pgFromFrame(r.frame, { type: "typing", on: true });
+    await r.rewrite("SECOND-TEXT");
+    await r.rewrite("THIRD-TEXT");
+    assert.equal(r.docs.length, 0, "the page is not loaded again");
+    assert.ok(pgPosted(r.frame, "page").some((p) => p.message.state === "stale"));
+    await pgFromFrame(r.frame, { type: "typing", on: false });
+    assert.equal(r.docs.length, 1);
+    assert.ok(r.docs[0].includes("THIRD-TEXT"));
+    await pgLoad(r.frame);
+    await r.rewrite("FOURTH-TEXT");
+    assert.equal(r.docs.length, 2, "nobody types on the new page");
+  });
+
+  // Adversarial where: the field keeps the focus inside its frame, so the page never says it was left.
+  test("the page loads at once when another part of the window takes the focus", async () => {
+    const r = await open();
+    await pgFromFrame(r.frame, { type: "typing", on: true });
+    await r.rewrite("SECOND-TEXT");
+    assert.equal(r.docs.length, 0);
+    document.activeElement = null;
+    for (const fn of pageState.listeners.focusin || []) fn({ target: panelEl(r.app) });
+    await pgQuiet();
+    assert.equal(r.docs.length, 1);
+  });
+
+  // Adversarial where: the new page has the words and no cursor, or takes the focus from a field of the window.
+  test("the new page is given the field, the focus and the cursor the old one had", async () => {
+    const r = await open();
+    await r.rewrite("SECOND-TEXT");
+    assert.deepEqual([r.asked(), r.docs.length], [1, 0], "the old page is asked before it goes");
+    await pgFromFrame(r.frame, { type: "field", field: FIELD });
+    assert.equal(r.docs.length, 1);
+    document.activeElement = null;
+    await pgLoad(r.frame);
+    assert.deepEqual(pgPosted(r.frame, "field-go").map((p) => p.message), [{ type: "field-go", field: FIELD, focus: true }]);
+    assert.equal(document.activeElement, r.frame, "a sandboxed frame takes the focus only from its parent");
+    document.activeElement = null;
+    await r.rewrite("THIRD-TEXT");
+    await pgLoad(r.frame);
+    assert.equal(r.asked(), 1, "a page without the focus has no cursor to keep");
+    assert.equal(pgPosted(r.frame, "field-go").length, 1);
+    assert.equal(document.activeElement, null);
+  });
+
+  // Adversarial where: a page of an older version never answers, so its new text never comes.
+  test("a page that does not say its field loads all the same, and one on which typing begins stays", async () => {
+    const r = await open();
+    await r.rewrite("SECOND-TEXT");
+    await pgUntil(() => r.docs.length === 1, "the load");
+    await pgLoad(r.frame);
+    await r.rewrite("THIRD-TEXT");
+    await pgDeliver(r.frame, { type: "typing", on: true });
+    await pgFromFrame(r.frame, { type: "field", field: FIELD });
+    assert.equal(r.docs.length, 1);
+  });
+
+  // Adversarial where: the last letters are on their way to the notes file when the new page is built from it.
+  test("the new page is built after the words of the old one are stored", async () => {
+    const r = await open(false);
+    await pgFromFrame(r.frame, { type: "typing", on: true });
+    await r.rewrite("SECOND-TEXT");
+    const write = r.app.vault.adapter.write;
+    r.app.vault.adapter.write = async (...args) => { await pgSleep(20); return write.apply(r.app.vault.adapter, args); };
+    await pgDeliver(r.frame, { type: "draft", note: "n1", text: "LAST-LETTERS" });
+    await pgDeliver(r.frame, { type: "typing", on: false });
+    await pgUntil(() => r.docs.length === 1, "the load");
+    assert.ok(r.docs[0].includes("LAST-LETTERS"));
+  });
+
+  // Adversarial where: the script in the frame never watches the typing, or lets a key in that would go with the page.
+  test("the script of the frame tells the typing and the field, and takes no key once it told the field", async () => {
+    const { frame } = await pgOpen(pgSeed(pgBody([pgNote("n1")])));
+    const posted = [];
+    const listeners = {};
+    let tell = null;
+    let ended = 0;
+    const parent = { postMessage: (m) => posted.push(m) };
+    const hosts = [];
+    const api = {
+      boot: (host) => { hosts.push(host); host.listen(() => {}); return { heldField: () => FIELD }; },
+      watchTyping: (doc, told) => { tell = told; return () => { ended += 1; }; },
+    };
+    const win = { CompassNotes: api, addEventListener: (type, fn) => { (listeners[type] = listeners[type] || []).push(fn); } };
+    const scripts = [...pgDoc(frame).matchAll(/<script>([\s\S]*?)<\/script>/g)];
+    new Function("window", "document", "parent", "CompassNotes", scripts.at(-1)[1])(win, {}, parent, api);
+    const key = () => {
+      let taken = true;
+      for (const fn of listeners.keydown || []) fn({ type: "keydown", preventDefault() { taken = false; }, stopImmediatePropagation() {} });
+      return taken;
+    };
+    tell(true);
+    assert.deepEqual(posted.splice(0), [{ type: "typing", on: true }]);
+    hosts[0].post({ type: "draft", note: "n1", text: "t" });
+    assert.equal(ended, 0);
+    hosts[0].post({ type: "send", n: 1, notes: [] });
+    assert.equal(ended, 1, "Send ends the typing");
+    posted.length = 0;
+    assert.equal(key(), true);
+    for (const fn of listeners.message) fn({ source: parent, data: { type: "field-ask" } });
+    assert.deepEqual(posted, [{ type: "field", field: FIELD }]);
+    assert.equal(key(), false);
+    await pgSleep(1100);
+    assert.equal(key(), true, "a page that stays takes keys again");
+  });
 });
 
 describe("the status of a review no one reports on", () => {

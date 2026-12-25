@@ -127,12 +127,16 @@
 // "Got it: 6 marked Good. Chosen: <label>." It keeps off the toolbar, the open notes, the notes list,
 // the tour bar and the elements `options.avoid()` lists.
 //
+// The label of a note says Saved once the last save of the notes and the last draft of the note are stored.
+//
 // Messages to the host: questions { total, open, ids, first } (sent when the open questions change),
 // notes { rev, notes }, send { n, at, notes }, draft
-// { note, text }, widget { record, rev }, tour { seen, round },
+// { note, text, rev }, widget { record, rev }, tour { seen, round },
 // tour-hand { position, order } (the next step of the tour is on another document),
 // move-accepted { note, card_id }.
-// Messages from the host: question-go { id } (bring that question into view), saved { rev }, replies { notes },
+// Messages from the host: question-go { id } (bring that question into view), field-go { field, focus }
+// (open the note or answer of `field`, which `heldField()` of another copy of the page gave, with the
+// cursor where it was), saved { rev }, draft-saved { note, rev } (that draft is stored), replies { notes },
 // status { status }, send-saved { n } (the host
 // wrote send n), connection { state: "reconnecting" | "connected" } and page { state: "stale" |
 // "reloading" } (the web host's stream and page file)
@@ -1093,6 +1097,13 @@
       place: null,
       view: null,
       suppressClick: false,
+      // Whether the page was loaded with the note, and whether a save that held it is known to be stored.
+      loaded: false,
+      stored: false,
+      // The number of the last text typed in the note and not said, until the host stored it.
+      draftUnsaved: null,
+      // The half typed words the page was loaded with, until something is typed in the note here.
+      takenDraft: null,
     };
     adoptConfidenceWords(note);
     const stamp = parseStamp(note.confidenceAt);
@@ -1111,7 +1122,10 @@
 
     const notes = [];
     let rev = 0;
-    let savedRev = 0;
+    // The rev of the last save of notes, and that of the newest one known to be stored.
+    let notesRev = 0;
+    let storedRev = 0;
+    let draftRev = 0;
     let slide = nonEmptyString(options.slide) ? options.slide : null;
     let marksHidden = false;
     let mode = null;
@@ -1672,22 +1686,49 @@
       return out;
     }
 
+    const humanKeys = (list) => list.filter((m) => m && m.author === "human").map(messageKey);
+    // The saves of notes the host did not confirm yet: rev -> the ids of the notes it held.
+    const unheard = new Map();
+
+    function confirmSave(saved) {
+      const held = unheard.get(saved);
+      if (!held) return;
+      storedRev = Math.max(storedRev, saved);
+      for (const n of notes) if (held.has(n.id)) n.stored = true;
+      for (const earlier of [...unheard.keys()]) if (earlier <= saved) unheard.delete(earlier);
+    }
+
     function commit() {
       rev += 1;
+      notesRev = rev;
+      unheard.set(rev, new Set(notes.map((n) => n.id)));
       hintEl.hidden = true;
       post({ type: "notes", rev, notes: notes.map(serialize) });
       updateSaveState();
     }
 
+    function postDraft(n, text) {
+      draftRev += 1;
+      n.draftUnsaved = draftRev;
+      post({ type: "draft", note: n.id, text, rev: draftRev });
+      updateSaveState();
+    }
+
+    // Empties the draft of a note whose words were said, or that was deleted: the save of the notes holds that.
+    function clearDraft(n) {
+      postDraft(n, "");
+      n.draftUnsaved = null;
+    }
+
     function updateSaveState() {
-      const isSaved = savedRev >= rev;
       for (const n of live()) {
+        const isSaved = storedRev >= notesRev && n.draftUnsaved === null;
         n.view.thread.setAttribute("data-save", isSaved ? "saved" : "unsaved");
         n.view.save.textContent = isSaved ? "Saved" : "Saving";
       }
       for (const view of answerViews.values()) {
         if (view.rev === 0 && !view.stored) continue;
-        const done = view.rev === 0 || savedRev >= view.rev;
+        const done = view.rev === 0 || view.storedRev === view.rev;
         view.set.setAttribute("data-save", done ? "saved" : "unsaved");
         view.state.textContent = done ? "Saved" : "Saving";
       }
@@ -2584,9 +2625,10 @@
         kinds.value = n.kind;
       };
       const draftTyped = (text) => {
+        n.takenDraft = null;
         if (ta.value !== text) ta.value = text;
         sizeField(ta);
-        post({ type: "draft", note: n.id, text });
+        postDraft(n, text);
         startTourIfReady();
       };
       ta.addEventListener("keydown", (ev) => {
@@ -2726,7 +2768,7 @@
     function deleteNote(n) {
       n.deleted = true;
       n.open = false;
-      post({ type: "draft", note: n.id, text: "" });
+      clearDraft(n);
       for (const part of [n.view.mark, n.view.thread]) part.remove();
       n.view = null;
       refreshView();
@@ -2943,7 +2985,7 @@
       n.messages = n.messages.concat([{ author: "human", at: stampFor(n), text }]);
       n.view.ta.value = "";
       sizeField(n.view.ta);
-      post({ type: "draft", note: n.id, text: "" });
+      clearDraft(n);
       renderMessages(n);
       refreshView();
       commit();
@@ -3243,9 +3285,26 @@
     }
 
     // ---- messages from the host ----
+    // The file's notes as the host last sent them, by id.
+    const heard = new Map();
+
+    // Whether the file's note `entry` is another page's, stored under the id this page gave its note
+    // `n`. A note the page was loaded with is the file's, and so is one that holds words said here, those
+    // deleted since included. Of the others, only a mark that is known to be stored and has no words here
+    // is this one: words said here would be in the file, and a note not known to be stored is not. An
+    // entry with no place and no words of the human names a note without describing it.
+    function isAnothers(n, entry) {
+      if (n.loaded || !Array.isArray(entry.messages)) return false;
+      const words = humanKeys(entry.messages.map(cleanMessage).concat(cleanRemoved(entry.removed)));
+      if (words.length === 0 && !isObject(entry.anchor)) return false;
+      const own = humanKeys(n.messages.concat(n.removed));
+      return !own.some((key) => words.includes(key)) && (own.length > 0 || !n.stored);
+    }
+
     function mergeReplies(entry) {
+      if (isObject(entry) && nonEmptyString(entry.id)) heard.set(entry.id, entry);
       const n = isObject(entry) ? find(entry.id) : null;
-      if (!n || !Array.isArray(entry.messages)) return false;
+      if (!n || !Array.isArray(entry.messages) || isAnothers(n, entry)) return false;
       const merged = unionMessages(n.messages, entry.messages, n.removed.map(messageKey));
       const confidence = Object.prototype.hasOwnProperty.call(entry, "confidence") ? entry.confidence : undefined;
       if ((confidence === null || CONFIDENCES.includes(confidence)) && nonEmptyString(entry.confidence_at) &&
@@ -3258,6 +3317,13 @@
       }
       if (merged.added.length > 0) {
         n.messages = merged.messages;
+        // The words this page took over half typed were said on another one.
+        if (n.view && n.takenDraft !== null && n.view.ta.value === n.takenDraft &&
+            merged.added.some((m) => m.author === "human" && m.text === n.takenDraft)) {
+          n.takenDraft = null;
+          n.view.ta.value = "";
+          sizeField(n.view.ta);
+        }
         adoptConfidenceWords(n);
         n.floor = Math.max(n.floor, latestStamp(merged.added));
         if (!n.deleted && !threadShown(n) && merged.added.some((m) => m.author !== "human")) n.unread = true;
@@ -3323,9 +3389,15 @@
         }
       } else if (message.type === "saved") {
         if (Number.isInteger(message.rev) && message.rev >= 0 && message.rev <= rev) {
-          savedRev = Math.max(savedRev, message.rev);
+          confirmSave(message.rev);
+          for (const view of answerViews.values()) if (view.rev === message.rev) view.storedRev = message.rev;
           updateSaveState();
         }
+      } else if (message.type === "draft-saved") {
+        const n = nonEmptyString(message.note) ? find(message.note) : null;
+        if (!n || n.draftUnsaved !== message.rev) return;
+        n.draftUnsaved = null;
+        updateSaveState();
       } else if (message.type === "replies") {
         if (!Array.isArray(message.notes)) return;
         for (const entry of message.notes) mergeReplies(entry);
@@ -3375,6 +3447,8 @@
         renderStatus();
       } else if (message.type === "question-go") {
         if (nonEmptyString(message.id)) goToQuestion(message.id);
+      } else if (message.type === "field-go") {
+        goToField(message.field, message.focus === true);
       } else if (message.type === "send-saved") {
         if (finished || !sendPosting || message.n !== sends) return;
         sendPosting = false;
@@ -3395,15 +3469,64 @@
         tourAt(message.order);
       } else if (message.type === "move-proposal") {
         const n = nonEmptyString(message.note) ? find(message.note) : null;
-        if (n) setProposal(n, message.card_id, null);
+        const entry = n && heard.get(n.id);
+        if (n && !(entry && isAnothers(n, entry))) setProposal(n, message.card_id, null);
         refreshView();
       }
+    }
+
+    // The field that has the focus: its note as the page holds it, or the id of its answer, with the text
+    // and the place of the cursor. Null when no such field has it.
+    function heldField() {
+      const at = doc.activeElement;
+      const n = live().find((held) => held.view && held.view.ta === at);
+      const answer = Array.from(answerViews.values()).find((view) => view.area && view.area === at);
+      if (!n && !answer) return null;
+      const field = { text: at.value, start: at.selectionStart, end: at.selectionEnd };
+      if (!n) return { ...field, answer: answer.id };
+      return { ...field, note: { id: n.id, anchor: n.anchor, words: n.messages.map(messageKey) } };
+    }
+
+    // The note that a field of another copy of the page was in. Two copies may name one note by two ids, so
+    // it is known by one of its messages. A note with none is known by its half typed text, or, when nothing
+    // is typed in it either, by its place, and is only taken for another note with no message.
+    function noteOfField(field) {
+      const was = field.note;
+      if (!isObject(was) || !Array.isArray(was.words) || !isObject(was.anchor)) return null;
+      const place = (anchor) => JSON.stringify(recordOf(anchorFields({ ...recordOf(anchor), slideId: null })));
+      const found = live().filter((n) => {
+        const words = n.messages.map(messageKey);
+        if (was.words.length > 0) return words.some((key) => was.words.includes(key));
+        return words.length === 0 && n.view.ta.value === field.text &&
+          (field.text !== "" || place(n.anchor) === place(was.anchor));
+      });
+      return found.find((n) => n.id === was.id) || found[0] || null;
+    }
+
+    function goToField(field, focus) {
+      if (finished || !isObject(field)) return;
+      const n = noteOfField(field);
+      const answer = nonEmptyString(field.answer) ? answerViews.get(field.answer) : null;
+      const area = n ? n.view.ta : answer && answer.area;
+      if (!area) return;
+      if (n) {
+        showStepSlide(noteSlide(n));
+        openNote(n, focus);
+      } else {
+        const held = answer.set.closest("[data-slide-id]");
+        if (held) showStepSlide(held.getAttribute("data-slide-id"));
+        if (focus) area.focus();
+      }
+      if (!focus || !Number.isInteger(field.start) || !Number.isInteger(field.end)) return;
+      const last = area.value.length;
+      area.setSelectionRange(Math.min(field.start, last), Math.min(field.end, last));
     }
 
     // ---- start ----
     for (const raw of Array.isArray(saved.notes) ? saved.notes : []) {
       const n = normalizeNote(raw);
       if (!n || find(n.id)) continue;
+      n.loaded = true;
       notes.push(n);
       if (!n.deleted) {
         n.view = buildView(n);
@@ -3434,6 +3557,7 @@
       const held = find(noteId);
       if (!held || held.deleted || !held.view || typeof text !== "string" || text === "") continue;
       held.view.ta.value = text;
+      held.takenDraft = text;
       sizeField(held.view.ta);
     }
     const draftNote = nonEmptyString(saved.draft_note) ? find(saved.draft_note) : null;
@@ -3446,7 +3570,53 @@
     if (status && status.state === "done" && !finished && tourUnseen && tourSteps.length > 0) speakRoundEnd();
     if (finished) finish();
 
-    return { draw, say, setKind: changeKind, placeMark, markBox, viewSlide, refresh: relayout, reposition: refreshView, receive, goWithRecommended, openQuestions, widgets, addWidget };
+    return { draw, say, setKind: changeKind, placeMark, markBox, viewSlide, refresh: relayout, reposition: refreshView, receive, heldField, goWithRecommended, openQuestions, widgets, addWidget };
+  }
+
+  const NOT_TEXT = ["button", "checkbox", "color", "file", "hidden", "image", "radio", "range", "reset", "submit"];
+  // Whether `element` is a field that a person types text in.
+  function takesText(element) {
+    if (!element) return false;
+    if (element.isContentEditable === true || element.localName === "textarea") return true;
+    return element.localName === "input" && !NOT_TEXT.includes(element.getAttribute("type"));
+  }
+
+  // How long after the last key a person who is still in the field counts as typing.
+  const TYPING_REST = 5000;
+
+  // Tells when a person types in a text field of `doc`: `tell(true)` at each key, input or step of a
+  // composition in the field that has the focus, and `tell(false)` once, when the field is left or
+  // nothing came for `TYPING_REST` milliseconds. An open composition counts as typing for as long as
+  // its field has the focus. A window that loses the focus has not left its field. Returns a function
+  // that ends the typing at once.
+  function watchTyping(doc, tell) {
+    let field = null;
+    let composing = false;
+    let timer = null;
+    const end = () => {
+      clearTimeout(timer);
+      composing = false;
+      if (field === null) return;
+      field = null;
+      tell(false);
+    };
+    const rest = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => (composing && doc.activeElement === field ? rest() : end()), TYPING_REST);
+    };
+    const typed = (ev) => {
+      if (ev.target !== doc.activeElement || !takesText(ev.target)) return;
+      field = ev.target;
+      if (ev.type === "compositionstart") composing = true;
+      if (ev.type === "compositionend") composing = false;
+      tell(true);
+      rest();
+    };
+    for (const type of ["keydown", "input", "compositionstart", "compositionupdate", "compositionend"]) doc.addEventListener(type, typed, true);
+    doc.addEventListener("focusout", (ev) => {
+      if (ev.target === field && doc.activeElement !== field) end();
+    }, true);
+    return end;
   }
 
   const bootedLayers = new WeakMap();
@@ -3599,6 +3769,6 @@
     return layer;
   }
 
-  const api = { recordAnchor, findAnchor, moveAnchor, placePanel, hostBottomInset, mount, boot, createWidgetRegistry, notesInPageOrder };
+  const api = { recordAnchor, findAnchor, moveAnchor, placePanel, hostBottomInset, mount, boot, createWidgetRegistry, notesInPageOrder, watchTyping };
   return api;
 });

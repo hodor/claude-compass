@@ -48,7 +48,8 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
     GET  /r/<id>/<i>/<token>           the page, the layer, its saved state and
                                        the script that connects them; the state
                                        block's `page` is the lowercase hex
-                                       SHA-256 of the page file served. Each GET
+                                       SHA-256 of the page file served and `view`
+                                       the name of this load. Each GET
                                        is a new page session; the first one of a
                                        review writes `<id>.seen`.
     POST /r/<id>/<i>/<token>/message   one message of the layer (notes, draft,
@@ -60,8 +61,19 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        is answered 400), saved through
                                        `reviewlib` and answered
                                        `{"type": "saved", "rev"}` once the file is
-                                       written and read back.
-    GET  /r/<id>/<i>/<token>/events[?page=<hash>]
+                                       written and read back. `view` names the
+                                       page load, whose own note ids the file
+                                       holds in `page_ids`; `loaded` lists the ids
+                                       it was loaded with. `changed` of a save of
+                                       notes maps the id of a note to the fields the
+                                       person changed on the page. A draft, a send and
+                                       a move carry in `of` the notes they name as
+                                       the page last posted them, for a note no
+                                       save of the page stored. A draft with no text
+                                       lists in `clears` the texts it was written
+                                       for, and clears no other one but the page's
+                                       own.
+    GET  /r/<id>/<i>/<token>/events[?page=<hash>&view=<view>]
                                        a server-sent event stream of the layer's
                                        host messages (`replies`, `status`,
                                        `tour`, `move-proposal`), sent as the
@@ -325,6 +337,11 @@ REWATCH_SECONDS = 1
 SETTLE_SECONDS = 0.02
 SETTLE_LIMIT_SECONDS = 0.5
 PAGE_WAIT_SECONDS = 0.5
+# How many loads of one page the service remembers; an older one that is still open is known by the
+# notes file alone.
+VIEWS_HELD = 16
+# How often a page that is served looks at a notes file it cannot read before it says so.
+SHOWN_TRIES = 5
 # The first and the longest pause before an open stream reads again what was held from it.
 HELD_READ_SECONDS = 0.02
 HELD_READ_LIMIT_SECONDS = 1.0
@@ -400,19 +417,22 @@ HOST_SCRIPT = r"""
   var toured = false;
   var notice = null;
   function showNotice(show, words) {
-    if (show && !notice) {
+    var text = words || "not saved: run compass review --serve";
+    if (show && notice) notice.textContent = text;
+    else if (show) {
       notice = document.createElement("div");
       notice.setAttribute("role", "alert");
-      notice.textContent = words || "not saved: run compass review --serve";
+      notice.textContent = text;
       notice.style.cssText = "position:fixed;left:50%;top:8px;transform:translateX(-50%);z-index:2147483647;" +
         "padding:6px 12px;border-radius:6px;background:#3a1d1d;color:#f3d6d6;font:13px system-ui,sans-serif";
       document.body.appendChild(notice);
-    } else if (!show && notice) {
+    } else if (notice) {
       notice.remove();
       notice = null;
     }
   }
   function deliver(message) {
+    if (message.type === "saved" && typeof message.rev === "number") confirmCopies(message.rev);
     for (var i = 0; i < listeners.length; i++) listeners[i](message);
   }
   var state = {};
@@ -422,6 +442,69 @@ HOST_SCRIPT = r"""
     state = {};
   }
   var served = typeof state.page === "string" && /^[0-9a-f]{64}$/.test(state.page) ? state.page : "";
+  // The name of this load of the page, which each message carries. A message about notes says which
+  // ids the page was loaded with. A save of notes says what the person changed (`nameChanges`), and a
+  // message that names notes takes along their copies as last posted, so the service knows a note the
+  // page made though no save of it arrived.
+  var view = typeof state.view === "string" ? state.view : "";
+  var loaded = ((state.saved && state.saved.notes) || []).map(function (note) { return note && note.id; });
+  var posted = [];
+  // The copies of each note that may be the one stored: first the last one known to be, null while
+  // none is, then those posted since. `NOT_HIS` holds the fields that say nothing of what the person
+  // changed: the messages are merged one by one, and Compass alone proposes a move.
+  var NOT_HIS = ["id", "messages", "removed", "proposal"];
+  var copies = {};
+  ((state.saved && state.saved.notes) || []).forEach(function (note) {
+    if (note && note.id) copies[note.id] = [{ rev: null, note: note }];
+  });
+  // The value of a field as the person sees it. The page works out `slide_id` and `spot` at each save.
+  function valueOf(note, field) {
+    var value = note[field];
+    if (field === "anchor" && value) value = Object.assign({}, value, { slide_id: undefined, spot: undefined });
+    return JSON.stringify(value || null);
+  }
+  // For each posted note that is known to be stored, the names of the fields the person changed since:
+  // those that differ from any copy that may be the one stored.
+  function nameChanges(notes, rev) {
+    var changed = {};
+    notes.forEach(function (note) {
+      var held = copies[note.id] = copies[note.id] || [null];
+      if (held[0]) {
+        changed[note.id] = Object.keys(note).filter(function (field) {
+          return NOT_HIS.indexOf(field) < 0 && held.some(function (copy) {
+            return valueOf(copy.note, field) !== valueOf(note, field);
+          });
+        });
+      }
+      held.push({ rev: rev, note: JSON.parse(JSON.stringify(note)) });
+    });
+    return changed;
+  }
+  function confirmCopies(rev) {
+    Object.keys(copies).forEach(function (id) {
+      var at = copies[id].map(function (copy) { return copy && copy.rev; }).lastIndexOf(rev);
+      if (at > 0) copies[id] = copies[id].slice(at);
+    });
+  }
+  // The draft of each note the page was loaded with, and the last one typed on it.
+  var taken = Object.assign({}, state.saved && state.saved.drafts);
+  if (state.saved && state.saved.draft_note) taken[state.saved.draft_note] = state.saved.draft;
+  var typed = {};
+  // An emptied draft names the texts it was written for, so it clears no text of another page.
+  function nameDraft(message, named) {
+    if (message.text) typed[message.note] = message.text;
+    else named.clears = [taken[message.note], typed[message.note]].filter(Boolean);
+    return named;
+  }
+  function nameNotes(message) {
+    if (message.type === "notes") posted = message.notes || [];
+    var ids = message.type === "send" ? message.notes || []
+      : message.type === "draft" || message.type === "move-accepted" ? [message.note] : null;
+    if (message.type === "notes") return { view: view, loaded: loaded, changed: nameChanges(posted, message.rev) };
+    if (!ids) return { view: view };
+    var named = { view: view, loaded: loaded, of: posted.filter(function (note) { return ids.indexOf(note.id) >= 0; }) };
+    return message.type === "draft" ? nameDraft(message, named) : named;
+  }
   var channel = typeof state.channel === "string" ? state.channel : "";
   var instance = Date.now().toString(36) + Math.random().toString(36).slice(2);
   // A message posted to a bar that does not listen yet is lost, so what the layer posts waits here
@@ -448,7 +531,7 @@ HOST_SCRIPT = r"""
     });
   }
   function announce() {
-    tellBar({ type: "compass-ready", channel: channel, instance: instance, page: served,
+    tellBar({ type: "compass-ready", channel: channel, instance: instance, page: served, view: view,
       finished: state.finished === true, toured: toured });
   }
   var host = {
@@ -466,7 +549,7 @@ HOST_SCRIPT = r"""
       if (message && message.type === "tour") toured = true;
       if (message && message.type === "tour" && served) body = Object.assign({}, message, { page: served });
       if (message && message.type === "draft") {
-        draftRev += 1;
+        draftRev = Number.isInteger(message.rev) ? message.rev : draftRev + 1;
         body = Object.assign({}, message, { rev: draftRev });
       }
       if (!bar) {
@@ -474,16 +557,22 @@ HOST_SCRIPT = r"""
         failSend(message, "the page is outside its review bar");
         return;
       }
+      if (view && body) body = Object.assign({}, body, nameNotes(body));
       // The message crosses as its JSON text would read, the form the service takes.
       var carried = { type: "compass-post", channel: channel, message: JSON.parse(JSON.stringify(body)) };
       if (relayed) tellBar(carried); else held.push(carried);
+      if (body && body.type === "send" && endTyping) endTyping();
     },
     listen: function (handler) {
       listeners.push(handler);
     }
   };
-  CompassNotes.boot(host);
+  var endTyping = null;
+  var layer = CompassNotes.boot(host);
   if (!bar) return;
+  if (CompassNotes.watchTyping) endTyping = CompassNotes.watchTyping(document, function (on) {
+    tellBar({ type: "compass-typing", channel: channel, on: on });
+  });
   // A page inside the review bar asks the bar to load its new copy out of sight and swap it in; one
   // the bar does not answer reloads itself.
   function reloadPage() {
@@ -494,15 +583,33 @@ HOST_SCRIPT = r"""
     window.parent.postMessage({ type: "compass-reload" }, "*");
     setTimeout(function () { if (!answered) location.reload(); }, 500);
   }
+  // While the bar decides whether this copy of the page goes, it takes no input, which would go with it.
+  var leaving = null;
+  function setLeaving(on) {
+    clearTimeout(leaving);
+    leaving = on ? setTimeout(function () { leaving = null; }, 1000) : null;
+  }
+  ["keydown", "beforeinput", "paste", "drop", "pointerdown", "mousedown", "click"].forEach(function (type) {
+    window.addEventListener(type, function (event) {
+      if (leaving === null) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }, true);
+  });
   window.addEventListener("message", function (event) {
     var data = event.data;
     if (event.source !== window.parent || !data || typeof data.type !== "string") return;
     if (data.type === "compass-tour-at") deliver({ type: "tour-at", order: data.order });
     else if (data.type === "compass-answered") deliver({ type: "answer-state", state: "saved_waiting", local: true });
+    else if (data.type === "compass-field") deliver({ type: "field-go", field: data.field, focus: data.focus === true });
     else if (data.type === "compass-question-go") deliver({ type: "question-go", id: data.id });
     else if (data.type === "compass-hello") announce();
     else if (data.type === "compass-relay") relayBegan();
-    else if (data.type === "compass-notice") showNotice(data.show === true);
+    else if (data.type === "compass-notice") showNotice(data.show === true, typeof data.words === "string" ? data.words : "");
+    else if (data.type === "compass-leave") {
+      setLeaving(true);
+      tellBar({ type: "compass-left", channel: channel, field: layer && layer.heldField ? layer.heldField() : null });
+    } else if (data.type === "compass-stay") setLeaving(false);
     else if (data.type === "compass-reload-now") {
       deliver({ type: "page", state: "reloading" });
       reloadPage();
@@ -722,6 +829,15 @@ if (window.top === window.self) {
 """
 
 
+# Served in place of a page whose notes file is there and cannot be read: the page with no notes
+# would say that there are none. It loads the page again each second.
+UNREAD_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="1">
+<title>Notes not readable</title></head><body style="margin:0;background:#16181d;color:#d8dce4;font:15px system-ui,sans-serif">
+<p role="status" style="padding:24px">Your notes cannot be read at this moment. This page tries again by itself.</p>
+</body></html>
+"""
+
+
 def build_page(page_text, layer_source, state):
     """`page_text` with the state block, the redirect script, the layer and the
     script that boots it inserted before its last closing body tag that is real
@@ -817,6 +933,18 @@ def tour_key(body):
     return json.dumps([tour if isinstance(tour, list) else [], tour_plan(body)], sort_keys=True)
 
 
+def tell_fault(error):
+    """What went wrong in an OSError, for a person: the file by its name alone."""
+    named = error.filename2 or error.filename
+    return str(error) if named is None else f"{error.strerror}: {Path(os.fsdecode(named)).name}"
+
+
+def view_of(value):
+    """`value` when it is the name of a page load, else "", the name of a page
+    that gives none."""
+    return value if isinstance(value, str) and _PAGE.fullmatch(value) else ""
+
+
 def frame_notes(id_map, file_notes):
     """The file's notes as a page whose renamed notes are `id_map` (the page's id
     to the file's id) knows them: a note under a renamed id carries the page's
@@ -884,6 +1012,21 @@ def get_record_lock(path):
         return _RECORD_LOCKS.setdefault(key, threading.Lock())
 
 
+def read_record_bytes(path):
+    """The bytes of a record, waited for while another process holds it open."""
+    return reviewlib._when_released(path.read_bytes)
+
+
+def hash_saved(path, data):
+    """The hex SHA-256 of what the disk holds at `path`, just written with
+    `data`; that of `data` when another process keeps the file from being read."""
+    try:
+        held = read_record_bytes(path)
+    except PermissionError:
+        held = data
+    return hashlib.sha256(held).hexdigest()
+
+
 def write_whole(path, data, base):
     """Replace the content of the file `path` by `data`. A file with one name
     is replaced through a uniquely named sibling moved over it, so a failure
@@ -892,13 +1035,15 @@ def write_whole(path, data, base):
     uniquely named sibling backup and synced, the new bytes go over the old
     ones and the file is cut to their length, and the backup is removed once
     the new bytes are synced. A backup that cannot be written is an OSError
-    with nothing written to `path`; a failure while writing in place leaves
+    with nothing written to `path`, and so is a `path` that cannot be opened,
+    whose backup is removed; a failure while writing in place leaves
     the backup and says its name in the OSError. Either way the bytes of `path`
     are hashed again just before the change; a hash other than `base` is a
-    Refusal 409 that leaves `path` as it is. Returns the hex SHA-256 of the
-    bytes read back from `path`."""
+    Refusal 409 that leaves `path` as it is. While another process holds `path`
+    open, each step is tried as often as a write of the notes, and a file that
+    stays held is an OSError. Returns the hash of the saved file (`hash_saved`)."""
     if path.stat().st_nlink > 1:
-        old = path.read_bytes()
+        old = read_record_bytes(path)
         if hashlib.sha256(old).hexdigest() != base:
             raise Refusal(409, "the record changed since this page loaded it")
         backup = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.compass-backup")
@@ -911,27 +1056,41 @@ def write_whole(path, data, base):
             with contextlib.suppress(OSError):
                 backup.unlink()
             raise
+        begun = False
         try:
-            with open(path, "r+b") as handle:
+            with reviewlib._when_released(lambda: open(path, "r+b")) as handle:
+                if hashlib.sha256(handle.read()).hexdigest() != base:
+                    raise Refusal(409, "the record changed since this page loaded it")
+                handle.seek(0)
+                begun = True
                 handle.write(data)
                 handle.truncate()
                 handle.flush()
                 os.fsync(handle.fileno())
+            begun = False
         except OSError as error:
-            raise OSError(f"the record may be half written; its old text is kept in {backup.name} ({error})") from error
-        with contextlib.suppress(OSError):
-            backup.unlink()
-        return hashlib.sha256(path.read_bytes()).hexdigest()
+            if not begun:
+                raise
+            raise OSError(f"the record may be half written; its old text is kept in {backup.name} ({tell_fault(error)})") from error
+        finally:
+            if not begun:
+                with contextlib.suppress(OSError):
+                    backup.unlink()
+        return hash_saved(path, data)
     staged = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.compass-save")
-    try:
-        staged.write_bytes(data)
+
+    def move():
         if hashlib.sha256(path.read_bytes()).hexdigest() != base:
             raise Refusal(409, "the record changed since this page loaded it")
         os.replace(staged, path)
+
+    try:
+        staged.write_bytes(data)
+        reviewlib._when_released(move)
     finally:
         with contextlib.suppress(OSError):
             staged.unlink()
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return hash_saved(path, data)
 
 
 class Refusal(Exception):
@@ -943,23 +1102,34 @@ class Refusal(Exception):
         self.text = text
 
 
-class Page:
-    """What the service knows of one open page: the revisions saved in its
-    session, the note ids it renamed, the copies of its notes last saved, and
-    the notes file as the page was served."""
+@contextlib.contextmanager
+def refuse_unreadable():
+    """Read the review's files for a decision (`reviewlib.deciding`); one that
+    stays unreadable is a Refusal 409 that says so."""
+    try:
+        with reviewlib.deciding():
+            yield
+    except reviewlib.FileUnreadable as error:
+        raise Refusal(409, f"A file of this review cannot be read now. Try again. ({error})") from error
 
-    def __init__(self, body=None, text=None):
+
+class Page:
+    """What the service knows of one page load, named `view`, or of the pages
+    that give no name: the revisions saved in its session, the copies of its
+    notes last saved, and the notes file as the page was served."""
+
+    def __init__(self, body=None, text=None, fields=None, view=""):
+        self.view = view
         self.lock = threading.RLock()
         self.notes_rev = None
-        self.draft_rev = None
+        self.draft_revs = {}
         self.base = {}
-        self.id_map = {}
         self.known = {}
         self.text = text
         self.status = "null"
         self.tour = tour_key(None)
         self.proposals = set()
-        self.fields = None
+        self.fields = fields
         if body is not None:
             self.note_body(body)
 
@@ -989,7 +1159,8 @@ def answer_reading(request_path):
 class Stream:
     """The state of one open event stream: what it has already sent."""
 
-    def __init__(self, page, document=None, page_sha=None):
+    def __init__(self, page, document=None, page_sha=None, view=""):
+        self.view = view
         with page.lock:
             self.text = page.text
             self.status = page.status
@@ -1035,11 +1206,10 @@ class Stream:
         if not page.lock.acquire(timeout=PAGE_WAIT_SECONDS):
             return None
         try:
-            ids = dict(page.id_map)
             known = {key: set(value) for key, value in page.known.items()}
         finally:
             page.lock.release()
-        notes = frame_notes(ids, body["notes"])
+        notes = frame_notes(reviewlib.page_ids(body, self.view), body["notes"])
         out = []
         if holds_more(notes, [known, self.sent]):
             out.append({"type": "replies", "notes": notes})
@@ -1055,18 +1225,14 @@ class Stream:
         while a save holds the page."""
         if not page.lock.acquire(timeout=PAGE_WAIT_SECONDS):
             return None
-        try:
-            ids = dict(page.id_map)
-        finally:
-            page.lock.release()
+        page.lock.release()
         out = []
         status = shown or body.get("status")
         if isinstance(status, dict):
             out.extend(self.tell_status(status))
-        back = {file_id: page_id for page_id, file_id in ids.items()}
-        current = proposals_of(body["notes"])
+        current = proposals_of(frame_notes(reviewlib.page_ids(body, self.view), body["notes"]))
         for note_id, card_id, _ in sorted(current - self.proposals, key=str):
-            out.append({"type": "move-proposal", "note": back.get(note_id, note_id), "card_id": card_id})
+            out.append({"type": "move-proposal", "note": note_id, "card_id": card_id})
         self.proposals = current
         return out
 
@@ -1179,17 +1345,17 @@ class Handler:
         self.connection.write(response_head(status, [("Content-Type", content_type),
                                                      ("Content-Length", len(data)), *headers]) + data)
 
-    def answer_html(self, html, policy=()):
+    def answer_html(self, html, policy=(), status=200):
         """Answer a bar or a page, which the service's own pages alone may
         frame. `policy` holds further Content-Security-Policy directives."""
         directives = "; ".join((*policy, "frame-ancestors 'self'"))
-        self.answer(200, html.encode("utf-8", "replace"), "text/html; charset=utf-8",
+        self.answer(status, html.encode("utf-8", "replace"), "text/html; charset=utf-8",
                     [("Content-Security-Policy", directives), ("X-Frame-Options", "SAMEORIGIN")])
 
-    def answer_page(self, html):
+    def answer_page(self, html, status=200):
         """Answer a review's page. It holds what an agent wrote and runs its
         scripts, so it gets an origin of its own however it is opened."""
-        self.answer_html(html, [f"sandbox {web.PAGE_SANDBOX}"])
+        self.answer_html(html, [f"sandbox {web.PAGE_SANDBOX}"], status)
 
     def read_body(self, limit):
         raw = self.headers.get("Content-Length")
@@ -1524,7 +1690,10 @@ class Handler:
         if reviewlib.is_read_only(request):
             reading = "\n".join(path.read_text(encoding="utf-8") for path in (MACHINE_FILE, CHARACTER_FILE))
             return self.answer_page(build_read_only_page(shown, reading))
-        state, text, body = service.state_of(request_path, index)
+        held = service.state_of(request_path, index)
+        if held is None:
+            return self.answer_page(UNREAD_PAGE, 503)
+        state, text, body = held
         state["page"] = hashlib.sha256(page_bytes).hexdigest()
         state["channel"] = make_channel_key(service.secret, review_id, index)
         shown_on = body.get("tour_seen_page") if isinstance(body, dict) else None
@@ -1534,9 +1703,9 @@ class Handler:
         if closed:
             state["finished"] = True
         else:
-            page = Page(body, text)
-            service.replace_page(review_id, index, page)
-            page.fields = reviewlib.page_fields(page_text)
+            state["view"] = secrets.token_hex(8)
+            fields = reviewlib.page_fields(page_text)
+            service.add_page(review_id, index, Page(body, text, fields), Page(body, text, fields, state["view"]))
         html = build_page(shown, layer, state)
         if not closed:
             with contextlib.suppress(OSError):
@@ -1624,9 +1793,10 @@ class Handler:
     def refuse_open_questions(self, service, request_path, request, positions):
         """Refuse with 409 and the words of the state list when a document among
         `positions` holds a question with no answer."""
-        if reviewlib.is_closed(request_path, request):
-            return
-        held = reviewlib.open_questions(service.vault, request_path, request, positions)
+        with refuse_unreadable():
+            if reviewlib.is_closed(request_path, request):
+                return
+            held = reviewlib.open_questions(service.vault, request_path, request, positions)
         count = sum(len(ids) for ids in held.values())
         if count:
             raise Refusal(409, reviewlib.open_questions_words(count))
@@ -1652,7 +1822,7 @@ class Handler:
         if word == "approved":
             self.refuse_open_questions(service, request_path, request, reviewlib.unit_positions(request, position))
         try:
-            with service.writing:
+            with service.writing, refuse_unreadable():
                 positions = reviewlib.answer_document(request_path, request, position, word, note)
         except reviewlib.AnswerRefused as refused:
             raise Refusal({"closed": 410, "settled": 409, "read_only": 409}.get(refused.reason, 400), str(refused))
@@ -1661,7 +1831,7 @@ class Handler:
         except reviewlib.NotesError as error:
             raise Refusal(400, str(error))
         except OSError as error:
-            raise Refusal(503, f"the review files could not be written ({error})")
+            raise Refusal(503, f"the review files could not be written ({tell_fault(error)})")
         self.answer(200, {"type": "answered", "verdict": word, "documents": positions})
 
     def take_close(self, service, request_path, request):
@@ -1672,19 +1842,20 @@ class Handler:
         try:
             reviewlib.close(service.vault, request["id"])
         except OSError as error:
-            raise Refusal(503, f"the review files could not be written ({error})")
+            raise Refusal(503, f"the review files could not be written ({tell_fault(error)})")
         self.answer(200, {"type": "closed"})
 
     def take_done(self, service, request_path, request):
         self.refuse_read_only(request)
         self.read_object(set())
-        current = reviewlib.current_verdicts(request_path, request)
-        moved = reviewlib.taken_over_positions(request_path, request)
+        with refuse_unreadable():
+            current = reviewlib.current_verdicts(request_path, request)
+            moved = reviewlib.taken_over_positions(request_path, request)
         self.refuse_open_questions(service, request_path, request,
                                    [i for i in range(len(reviewlib.request_files(request)))
                                     if i not in moved and current.get(i) != "approved"])
         try:
-            with service.writing:
+            with service.writing, refuse_unreadable():
                 positions = reviewlib.finish(request_path)
         except reviewlib.AnswerRefused as refused:
             raise Refusal({"closed": 410, "working": 409, "read_only": 409}.get(refused.reason, 400), str(refused))
@@ -1693,7 +1864,7 @@ class Handler:
         except reviewlib.NotesError as error:
             raise Refusal(400, str(error))
         except OSError as error:
-            raise Refusal(503, f"the review files could not be written ({error})")
+            raise Refusal(503, f"the review files could not be written ({tell_fault(error)})")
         self.answer(200, {"type": "finished", "documents": positions})
 
     def find_record(self, service, request, position):
@@ -1726,7 +1897,7 @@ class Handler:
         except LaunchBlocked:
             return self.answer(503, {"type": "blocked", "error": LAUNCHES_OFF})
         except OSError as error:
-            raise Refusal(502, f"the editor could not be started ({error})")
+            raise Refusal(502, f"the editor could not be started ({tell_fault(error)})")
         self.answer(200, {"type": "opened", "editor": name_editor(kind, target)})
 
     def load_record(self, service, request):
@@ -1746,7 +1917,7 @@ class Handler:
         except UnicodeDecodeError:
             raise Refusal(422, "the record is not UTF-8 text")
         except OSError as error:
-            raise Refusal(503, f"the record could not be read ({error})")
+            raise Refusal(503, f"the record could not be read ({tell_fault(error)})")
         self.answer(200, {"type": "record", "document": position, "text": text,
                           "hash": hashlib.sha256(data).hexdigest()})
 
@@ -1770,13 +1941,13 @@ class Handler:
             raise Refusal(400, "the text is not valid Unicode")
         record = self.find_record(service, request, position)
         try:
-            with reviewlib.while_open(request_path), get_record_lock(record):
+            with reviewlib.while_open(request_path), get_record_lock(record), refuse_unreadable():
                 if reviewlib.compass_works(request_path):
                     raise Refusal(409, "Compass is working on your send")
                 try:
-                    held = hashlib.sha256(record.read_bytes()).hexdigest()
+                    held = hashlib.sha256(read_record_bytes(record)).hexdigest()
                 except OSError as error:
-                    raise Refusal(503, f"the record could not be read ({error})")
+                    raise Refusal(503, f"the record could not be read ({tell_fault(error)})")
                 if not hmac.compare_digest(held.encode("ascii"), base.encode("ascii")):
                     raise Refusal(409, "the record changed since this page loaded it")
                 written = write_whole(record, data, held)
@@ -1785,7 +1956,7 @@ class Handler:
         except reviewlib.LockTimeout as error:
             raise Refusal(503, str(error))
         except OSError as error:
-            raise Refusal(503, f"the record could not be written ({error})")
+            raise Refusal(503, f"the record could not be written ({tell_fault(error)})")
         self.answer(200, {"type": "saved", "document": position, "hash": written})
 
     def take_message(self, service, review_id, index, request_path):
@@ -1795,12 +1966,13 @@ class Handler:
             message = json.loads(raw.decode("utf-8"), parse_constant=refuse_constant)
         except (ValueError, UnicodeDecodeError, RecursionError):
             raise Refusal(400, "the body is not JSON")
-        page = service.page(review_id, index)
+        view = view_of(message.get("view")) if isinstance(message, dict) else ""
+        page = service.page(review_id, index, view)
         if isinstance(message, dict) and message.get("type") in ("answer", "widget") and page.fields is None:
             page.fields = self.read_fields(service, request_path, index)
         try:
             with reviewlib.while_open(request_path):
-                rev = self.save_message(page, message, request_path, index)
+                rev = self.save_message(page, message, request_path, index, view)
         except reviewlib.AnswerRefused as refused:
             raise Refusal(409 if refused.reason == "read_only" else 410, str(refused))
         except reviewlib.LockTimeout as error:
@@ -1810,7 +1982,7 @@ class Handler:
         except (TypeError, AttributeError, KeyError, ValueError):
             raise Refusal(400, "the message holds a value of the wrong shape")
         except OSError as error:
-            raise Refusal(503, f"the review files could not be written ({error})")
+            raise Refusal(503, f"the review files could not be written ({tell_fault(error)})")
         self.answer(200, {"type": "saved", "rev": rev})
 
     def read_fields(self, service, request_path, index):
@@ -1826,9 +1998,15 @@ class Handler:
             return {}
         return reviewlib.page_fields(text)
 
-    def save_message(self, page, message, request_path, index):
+    def save_message(self, page, message, request_path, index, view=""):
         """Check one message of the layer and write it; the rev it carries."""
         kind = message.get("type") if isinstance(message, dict) else None
+        sent, loaded = (), None
+        if view:
+            if isinstance(message.get("of"), list):
+                sent = [n for n in message["of"] if isinstance(n, dict) and isinstance(n.get("id"), str)]
+            if isinstance(message.get("loaded"), list):
+                loaded = {i for i in message["loaded"] if isinstance(i, str)}
         rev = message.get("rev") if isinstance(message, dict) else None
         if kind in ("notes", "draft", "answer", "widget") and rev is not None and (type(rev) is not int or rev < 0):
             raise Refusal(400, "a rev is a whole number")
@@ -1869,7 +2047,9 @@ class Handler:
             with page.lock:
                 if page.notes_rev is not None and rev is not None and rev < page.notes_rev:
                     raise Refusal(409, "a newer save of the notes is already written")
-                body = reviewlib.save_page_notes(request_path, index, message["notes"], page.base, page.id_map)
+                changed = message.get("changed") if view and isinstance(message.get("changed"), dict) else {}
+                changed = {k: v for k, v in changed.items() if isinstance(v, list)}
+                reviewlib.save_page_notes(request_path, index, message["notes"], page.base, {}, view, loaded, changed)
                 sent = [n for n in message["notes"] if isinstance(n, dict) and isinstance(n.get("id"), str) and n["id"]]
                 for note in sent:
                     page.base[note["id"]] = copy.deepcopy(note)
@@ -1881,12 +2061,12 @@ class Handler:
             if not isinstance(message.get("note"), str) or not isinstance(message.get("text"), str):
                 raise Refusal(400, "a draft is a note id and a text")
             with page.lock:
-                if page.draft_rev is not None and rev is not None and rev < page.draft_rev:
+                if rev is not None and rev < page.draft_revs.get(message["note"], 0):
                     raise Refusal(409, "a newer draft is already written")
-                reviewlib.save_draft(request_path, index, page.id_map.get(message["note"], message["note"]),
-                                     message["text"])
+                clears = message.get("clears") if view and isinstance(message.get("clears"), list) else None
+                reviewlib.save_draft(request_path, index, message["note"], message["text"], view, sent, loaded, clears)
                 if rev is not None:
-                    page.draft_rev = rev if page.draft_rev is None else max(page.draft_rev, rev)
+                    page.draft_revs[message["note"]] = rev
             return rev
         if kind == "send":
             names = message.get("notes")
@@ -1895,7 +2075,7 @@ class Handler:
             if message.get("at") is not None and not isinstance(message.get("at"), str):
                 raise Refusal(400, "a send's time is text")
             with page.lock:
-                reviewlib.write_send(request_path, index, [page.id_map.get(i, i) for i in names], message.get("at"))
+                reviewlib.write_send(request_path, index, names, message.get("at"), view, sent, loaded)
             return None
         if kind == "tour":
             if message.get("seen") is not True or type(message.get("round")) is not int or message["round"] < 1:
@@ -1910,16 +2090,18 @@ class Handler:
             if not isinstance(note, str) or not note or not isinstance(card, str) or not card:
                 raise Refusal(400, "a move names a note and a card")
             with page.lock:
-                reviewlib.accept_move(request_path, index, page.id_map.get(note, note), card)
+                reviewlib.accept_move(request_path, index, note, card, view, sent, loaded)
             return None
         raise Refusal(400, "an unknown message")
 
     def stream_events(self, service, review_id, index, request_path, request):
-        page = service.page(review_id, index)
-        served = parse_qs(urlsplit(self.path).query).get("page", [""])[0]
+        query = parse_qs(urlsplit(self.path).query)
+        view = view_of(query.get("view", [""])[0])
+        page = service.page(review_id, index, view)
+        served = query.get("page", [""])[0]
         located = reviewlib.locate(service.vault, request)
         document = Path(located[1][index][1]) if located is not None and _TOKEN.fullmatch(served) else None
-        stream = Stream(page, document, served if document is not None else None)
+        stream = Stream(page, document, served if document is not None else None, view)
         EventRequest(service, self.connection, review_id, index, request_path, page, stream).open()
 
 
@@ -2271,7 +2453,9 @@ class Service:
         self.assets = {}
         # Held while an answer's files are written, so they are told as one change.
         self.writing = threading.Lock()
+        # For each document, the pages that give no name, and the page loads by their name.
         self.pages = {}
+        self.views = {}
         self.connections = 0
         self.httpd = None
         self.thread = None
@@ -2304,17 +2488,21 @@ class Service:
 
     def open_review(self, review_id, read_only=False):
         """`(request path, request)` of the review `review_id`; a Refusal when
-        it is unknown or withdrawn, and, unless `read_only`, when it is
-        closed."""
+        it is unknown or withdrawn, when its request file is there and cannot be
+        read, and, unless `read_only`, when it is closed. Unless `read_only`, a
+        file another process holds is waited for."""
         self.prune_pages()
         if not _ID.fullmatch(review_id):
             raise Refusal(404, "no such review")
         path = reviewlib.review_dir(self.vault) / f"{review_id}.request.json"
-        request = reviewlib.read_json(path)
-        if request is None or request.get("id") != review_id:
-            raise Refusal(404, "no such review")
-        if not read_only and reviewlib.has_ended(path, request):
-            raise Refusal(410, "the review is closed")
+        with contextlib.nullcontext() if read_only else refuse_unreadable():
+            request = reviewlib.read_json(path)
+            if request is None and path.exists():
+                raise Refusal(409, f"A file of this review cannot be read now. Try again. ({path.name})")
+            if request is None or request.get("id") != review_id:
+                raise Refusal(404, "no such review")
+            if not read_only and reviewlib.has_ended(path, request):
+                raise Refusal(410, "the review is closed")
         return path, request
 
     def review_is_open(self, request_path):
@@ -2333,22 +2521,26 @@ class Service:
             tabs = sum(1 for viewer in self.viewers.values()
                        if viewer.get("review") == review_id and viewer["moving"] is None
                        and self.is_live(viewer, now))
-            pages = sum(1 for held, _ in self.pages if held == review_id)
+            pages = sum(1 for held, _ in {**self.pages, **self.views} if held == review_id)
         live = {"agent": "unknown", "connection": "connected" if tabs or pages else "unknown",
                 "page": "unknown", "tab": "owner" if tabs == 1 else "unknown"}
         return {"review": review_id, "live": live, "tabs": tabs, "pages": pages}
 
     def state_of(self, request_path, index):
         """`(state block, notes file text, notes body)` of the page at `index`:
-        what the layer boots from."""
+        what the layer boots from. None when the notes file is there and cannot
+        be read."""
         path = reviewlib.notes_path(request_path, index)
         text, body = None, None
-        for _ in range(reviewlib.READ_TRIES):
-            text = read_text(path)
-            body = parse_notes_text(text) if text is not None else None
-            if body is not None or text is None:
+        for _ in range(SHOWN_TRIES):
+            with contextlib.suppress(OSError, UnicodeDecodeError):
+                text = path.read_text(encoding="utf-8")
+                body = parse_notes_text(text)
+            if body is not None or not path.exists():
                 break
             time.sleep(0.02)
+        else:
+            return None
         saved = {"notes": [], "draft": "", "draft_note": None, "drafts": {}, "status": None, "tour": [],
                  "tour_plan": [], "answers": {}, "widgets": []}
         seen_round = 0
@@ -2400,6 +2592,13 @@ class Service:
         a page of it is open, so writes elsewhere in the vault wake nothing."""
         hub.watch.add(reviewlib.review_dir(self.vault))
 
+    def forget_pages(self, is_over):
+        """Drop the page sessions of each review `is_over` names. The caller
+        holds the lock."""
+        for held in (self.pages, self.views):
+            for key in [key for key in held if is_over(key[0])]:
+                del held[key]
+
     def prune_pages(self):
         """Drop the page sessions of reviews that are withdrawn, closed or gone."""
         self.catch_up()
@@ -2407,8 +2606,7 @@ class Service:
         if not index.ready:
             return
         with self.lock:
-            for key in [key for key in self.pages if key[0] not in index.open]:
-                del self.pages[key]
+            self.forget_pages(lambda review_id: review_id not in index.open)
 
     def keep_asset(self, extension, text):
         """Keep `text` to be served as a `.<extension>` file; its address."""
@@ -2505,13 +2703,32 @@ class Service:
             return None
         return added, removed, reset, named
 
-    def replace_page(self, review_id, index, page):
+    def add_page(self, review_id, index, unnamed, named):
+        """Hold what is known of a document as it was just served: `named` for
+        the page load it was served to, beside those served before it, and
+        `unnamed` for the pages that give no name."""
         with self.lock:
-            self.pages[(review_id, index)] = page
+            self.pages[(review_id, index)] = unnamed
+            self.keep_view(review_id, index, named)
 
-    def page(self, review_id, index):
+    def page(self, review_id, index, view=""):
+        """The page load `view` of a document, a new one when it is not held.
+        The pages that give no name share one."""
         with self.lock:
-            return self.pages.setdefault((review_id, index), Page())
+            if not view:
+                return self.pages.setdefault((review_id, index), Page())
+            page = self.views.get((review_id, index), {}).get(view)
+            if page is None:
+                page = Page(view=view)
+                self.keep_view(review_id, index, page)
+            return page
+
+    def keep_view(self, review_id, index, page):
+        """Hold `page` by its name, the newest `VIEWS_HELD` of its document."""
+        views = self.views.setdefault((review_id, index), {})
+        views[page.view] = page
+        while len(views) > VIEWS_HELD:
+            del views[next(iter(views))]
 
     def beat(self, page_id, review_id):
         """Note that the page `page_id` is showing review `review_id` and is
@@ -3070,8 +3287,7 @@ class Service:
             self.tell_waiting(hub.live - told)
         with self.lock:
             gone = judged - index.open if index.ready else set()
-            for key in [key for key in self.pages if key[0] in gone]:
-                del self.pages[key]
+            self.forget_pages(gone.__contains__)
         self.schedule()
 
     def tell_waiting(self, requests):

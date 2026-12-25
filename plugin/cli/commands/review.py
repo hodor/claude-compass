@@ -130,8 +130,9 @@ answer); it writes `<id>.send.<n>.taken`. A send
 whose notes file is not yet whole stays for a later look. An answer or a
 revision is handed on first. With a verdict or an answer, one
 `note ...` line per note of the answered documents that is not deleted
-follows the printed documents (a resolved note ends `(resolved)`); a review
-with no notes file prints as before.
+follows the printed documents (a resolved note ends `(resolved)`); a notes
+file that stays unreadable gets one line `notes and answers not shown: <why>`,
+and a review with no notes file prints as before.
 
 Compass's side: `--reply <id> <note> <text>` adds a message from Compass to
 the note; `--progress <id> working|done <text> [--step K --of M]` stores the
@@ -603,7 +604,11 @@ def _close(request_id):
     except FileNotFoundError:
         sys.stderr.write("compass review: no .compass vault found\n")
         return 1
-    waiting = reviewlib.close(vault, request_id)
+    try:
+        waiting = reviewlib.close(vault, request_id)
+    except reviewlib.FileUnreadable as error:
+        sys.stderr.write(f"compass review: review {request_id} stays open: {error}\n")
+        return 1
     if waiting is None:
         sys.stderr.write(f"compass review: no review with id {request_id!r}\n")
         return 1
@@ -706,20 +711,31 @@ def _page_of(documents, index):
     return _page_text(documents[index][1]) if 0 <= index < len(documents) else ""
 
 
-def _print_note_lines(request_path, indexes, documents, after_break=True):
+def _read_notes_to_print(request_path, index):
+    """`(notes body or None, why it cannot be read or None)` of the document at
+    `index`, waited for as for a decision: what is printed is marked handed on."""
+    try:
+        with reviewlib.deciding():
+            return reviewlib.read_notes(reviewlib.notes_path(request_path, index)), None
+    except reviewlib.FileUnreadable as error:
+        return None, error
+
+
+def _print_note_lines(found, documents, after_break=True):
     """One `note` line per note that is not deleted, for each document
-    position in `indexes` that has a whole notes file, in the page's order
-    (`reviewlib.notes_in_page_order`); a resolved note ends `(resolved)`.
+    position of `found`, `{index: _read_notes_to_print(...)}`, that has a whole
+    notes file, in the page's order (`reviewlib.notes_in_page_order`); a resolved
+    note ends `(resolved)`. One line names a notes file that stays unreadable.
     Nothing is printed for a review with no notes file."""
-    for index in indexes:
-        body = reviewlib.read_notes(reviewlib.notes_path(request_path, index))
-        if body is None:
-            continue
-        for note in reviewlib.notes_in_page_order(reviewlib.shown_notes(body), _page_of(documents, index)):
+    for index, (body, unread) in found.items():
+        lines = [] if unread is None else [f"notes and answers not shown: {unread}"]
+        for note in reviewlib.notes_in_page_order(reviewlib.shown_notes(body), _page_of(documents, index)) if body else []:
+            lines.append(_note_line(note) + (" (resolved)" if note.get("resolved") else ""))
+        for line in lines:
             if not after_break:
                 print()
                 after_break = True
-            print(_note_line(note) + (" (resolved)" if note.get("resolved") else ""))
+            print(line)
 
 
 def _page_text(path):
@@ -733,13 +749,12 @@ def _page_text(path):
         return ""
 
 
-def _print_answers(request_id, request_path, documents, indexes):
-    """The answers block of a verdict: every answer the notes files of the
-    documents at `indexes` hold, after a first line
+def _print_answers(request_id, found, documents):
+    """The answers block of a verdict: every answer the notes files of `found`
+    (see `_print_note_lines`) hold, after a first line
     `answers <id> verdict: <M> of <M>`. Nothing is printed when none is held."""
     held = []
-    for index in indexes:
-        body = reviewlib.read_notes(reviewlib.notes_path(request_path, index))
+    for index, (body, _) in found.items():
         if body is not None and 0 <= index < len(documents):
             held += reviewlib.held_answers(body, _page_text(documents[index][1]))
     if held:
@@ -771,17 +786,18 @@ def _print_answer(request, verdict, documents, root, vault, surface_root, covere
     _print_changes(root, request["commit"], _shown_paths(verdict, shown, root, surface_root),
                    reviewlib.review_dir(vault))
     indexes = sorted(covered) if covered is not None else range(len(documents))
+    found = {index: _read_notes_to_print(request_path, index) for index in indexes}
     if not several:
         clean = _print_document(request["file"], documents[0][1], newline=False)
-        _print_note_lines(request_path, indexes, documents, clean)
-        _print_answers(request["id"], request_path, documents, indexes)
+        _print_note_lines(found, documents, clean)
+        _print_answers(request["id"], found, documents)
         return
     edited = {path for path in verdict.get("edited", []) if isinstance(path, str)}
     for rel, path, _ in walked:
         if _one_line(marks.get(rel, (False, "", ""))[1]) or rel in edited:
             _print_document(rel, path, newline=True)
-    _print_note_lines(request_path, indexes, documents)
-    _print_answers(request["id"], request_path, documents, indexes)
+    _print_note_lines(found, documents)
+    _print_answers(request["id"], found, documents)
 
 
 def _next_answer(request, request_path, several):
@@ -850,12 +866,16 @@ def _print_open(request, request_path, documents):
 def _hand_on(request, request_path, documents, root, vault, surface_root):
     """Print and mark handed on the earliest answer no waiter has handed on,
     then every revision no waiter has handed on. False when there is nothing
-    to hand on."""
+    to hand on, or an answer file stays held."""
     several = len(documents) > 1
-    answer = _next_answer(request, request_path, several)
+    try:
+        with reviewlib.deciding():
+            answer = _next_answer(request, request_path, several)
+            groups = _revision_groups(request_path, request)
+    except reviewlib.FileUnreadable:
+        return False
     if answer is not None:
         verdict, covered, marker = answer
-    groups = _revision_groups(request_path, request)
     if answer is None and not groups:
         return False
     if answer is not None:
@@ -895,11 +915,15 @@ def _hand_send(request, request_path, documents):
     the `sent` line and one `note` line, with the note's last message, per
     open note of the send's document. False when there is no send, or its
     notes file is not yet whole."""
-    send = reviewlib.next_send(request_path)
+    try:
+        with reviewlib.deciding():
+            send = reviewlib.next_send(request_path)
+    except reviewlib.FileUnreadable:
+        return False
     if send is None:
         return False
     n, path, body = send
-    notes = reviewlib.read_notes(reviewlib.notes_path(request_path, body["index"]))
+    notes, _ = _read_notes_to_print(request_path, body["index"])
     if notes is None:
         return False
     open_notes = reviewlib.notes_in_page_order([note for note in notes["notes"] if reviewlib.is_open_note(note)],

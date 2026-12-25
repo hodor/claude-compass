@@ -233,6 +233,48 @@ class Library(Waiting):
         index.sync()
         self.assertIn(rid, index.waiting)
 
+    def test_a_held_page_keeps_its_review_on_the_list_and_is_read_again(self):
+        """Adversarial where: a page another process holds has no question, so
+        its waiting review leaves the list until something else changes."""
+        self.serve()
+        rid = self.send(str(self.page), "--title", "Page question")["id"]
+        self.assertEqual(self.verdict(0, "changes", "rework", rid=rid), 200)
+        with hold_reads(self.page.name, 10**6):
+            index = reviewindex.ReviewIndex(self.vault)
+            self.assertNotIn(rid, index.waiting)
+        index.sync()
+        self.assertIn(rid, index.waiting)
+        version = index.version
+        self.page.write_text(self.page.read_text(encoding="utf-8") + " ", encoding="utf-8")
+        with hold_reads(self.page.name, 10**6):
+            index.sync()
+        self.assertIn(rid, index.waiting)
+        self.assertEqual(index.version, version)
+        self.answer_questions(reviewlib.read_json(reviewlib.review_dir(self.vault) / f"{rid}.request.json"))
+        index.sync()
+        self.assertNotIn(rid, index.waiting)
+
+    def test_a_held_notes_file_keeps_an_answered_review_off_the_list_and_is_read_again(self):
+        """Adversarial where: a notes file another process holds has no answer,
+        so an answered review waits until something else changes."""
+        self.serve()
+        rid = self.send(str(self.page), "--title", "Page question")["id"]
+        self.assertEqual(self.verdict(0, "changes", "rework", rid=rid), 200)
+        request = reviewlib.read_json(reviewlib.review_dir(self.vault) / f"{rid}.request.json")
+        self.answer_questions(request)
+        name = f"{rid}.notes.0.json"
+        with hold_reads(name, 10**6):
+            index = reviewindex.ReviewIndex(self.vault)
+            self.assertNotIn(rid, index.waiting)
+            index.update({name})
+            self.assertNotIn(rid, index.waiting)
+        notes = reviewlib.review_dir(self.vault) / name
+        old = notes.stat().st_mtime_ns
+        notes.write_text("{}", encoding="utf-8")
+        os.utime(notes, ns=(old, old))
+        index.sync()
+        self.assertIn(rid, index.waiting, "the held file is read at the next look")
+
     def test_the_index_lists_a_file_that_the_notices_left_out(self):
         """Adversarial where: taking in one notice records the whole folder as
         seen, so a request written before the notice was handled is in no list
