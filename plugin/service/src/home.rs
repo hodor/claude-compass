@@ -44,7 +44,7 @@ use crate::project::{STACK, resolve};
 use crate::projects::{self, Entry, Kept, List, Look, Review};
 use crate::pypath::{collapse, normcase};
 use crate::pyvalue::{self, Value, from_os, to_os};
-use crate::server::{Answer, read_review_id};
+use crate::server::{Answer, give_back_memory, read_review_id};
 use crate::timers::Times;
 use crate::{proof, records};
 
@@ -109,7 +109,7 @@ pub enum Act {
     /// Sends the answer to each connection.
     Answer(Vec<Token>, Answer),
     /// Sends the text to each main page.
-    Event(Vec<Token>, String),
+    Event(Vec<Token>, Arc<str>),
     /// Attaches the vault for the connection, whose answer `Click::answer` makes.
     Attach(Token, String),
 }
@@ -152,7 +152,6 @@ enum Task {
     Look {
         entry: Arc<Entry>,
         kept: Option<Box<Kept>>,
-        parsed: bool,
         thorough: bool,
     },
     Open {
@@ -240,9 +239,9 @@ fn work_tasks(desk: &Mutex<Desk>, waker: &Waker) {
         fault::tick();
         let found = match task {
             Task::List(list) => Found::List(fault::guard(Context::Service, || list.read())),
-            Task::Look { entry, kept, parsed, thorough } => {
+            Task::Look { entry, kept, thorough } => {
                 let context = Context::Project(entry.folder.join(".compass"));
-                let look = || projects::look(&entry, kept.map(|kept| *kept), parsed, thorough);
+                let look = || projects::look(&entry, kept.map(|kept| *kept), thorough);
                 Found::Look(fault::guard(context, look))
             }
             Task::Open { project, id, .. } => {
@@ -344,7 +343,7 @@ pub struct Home {
     /// When the next round of the connected pages is due.
     look_at: Option<Instant>,
     /// The event with the list as the pages were last sent it.
-    event: String,
+    event: Arc<str>,
     /// Counts the changes of `event`.
     version: u64,
     /// Whether something changed since `event` was made.
@@ -369,7 +368,7 @@ impl Home {
             round: 0,
             current: None,
             look_at: None,
-            event: String::new(),
+            event: Arc::default(),
             version: 0,
             changed: true,
             stays: None,
@@ -443,11 +442,6 @@ impl Home {
         if self.pages.remove(&token).is_some() && self.pages.is_empty() {
             self.look_at = None;
             self.stay_for_page();
-            for known in self.known.values_mut() {
-                if let Some(kept) = &mut known.kept {
-                    kept.forget_parsed();
-                }
-            }
         }
     }
 
@@ -497,8 +491,13 @@ impl Home {
                     return;
                 }
                 self.current = None;
+                let is_news = self.changed;
                 self.tell_pages(&is_behind, acts);
                 self.answer_asked(acts);
+                if is_news {
+                    // What the reading of the projects took.
+                    give_back_memory();
+                }
             }
             if self.asked.is_empty() && self.look_at.is_none_or(|at| at > now) {
                 return;
@@ -599,11 +598,6 @@ impl Home {
                 Some(projects::Found::unreachable())
             }
         };
-        if self.pages.is_empty()
-            && let Some(kept) = &mut known.kept
-        {
-            kept.forget_parsed();
-        }
         if found.is_some() {
             known.found = found;
             self.changed = true;
@@ -613,8 +607,8 @@ impl Home {
             && let (Some(entry), Some(current)) = (self.list.find(&key), &mut self.current)
         {
             known.busy = true;
-            let (entry, kept, parsed) = (Arc::clone(entry), known.kept.take(), !self.pages.is_empty());
-            lock(&self.desk).tasks.push_back(Task::Look { entry, kept, parsed, thorough: true });
+            let (entry, kept) = (Arc::clone(entry), known.kept.take());
+            lock(&self.desk).tasks.push_back(Task::Look { entry, kept, thorough: true });
             current.awaited.insert(key);
             self.staff(THREADS);
         }
@@ -727,7 +721,7 @@ impl Home {
         let list = &self.list;
         self.known.retain(|key, known| known.busy || list.find(key).is_some());
         let mut unread = 0;
-        let (parsed, thorough) = (!self.pages.is_empty(), !self.asked.is_empty());
+        let thorough = !self.asked.is_empty();
         {
             let mut desk = lock(&self.desk);
             for entry in &self.list.entries {
@@ -747,7 +741,7 @@ impl Home {
                 known.busy = true;
                 let kept = known.kept.take();
                 unread += usize::from(kept.is_none());
-                desk.tasks.push_back(Task::Look { entry: Arc::clone(entry), kept, parsed, thorough });
+                desk.tasks.push_back(Task::Look { entry: Arc::clone(entry), kept, thorough });
                 awaited.insert(entry.key.clone());
             }
         }
@@ -761,9 +755,12 @@ impl Home {
             return;
         }
         if mem::take(&mut self.changed) {
-            let event = format!("data: {}\n\n", self.format_list(false));
-            if event != self.event {
-                self.event = event;
+            let mut event = String::with_capacity(self.event.len() + 1024);
+            event.push_str("data: ");
+            self.format_list(&mut event, false);
+            event.push_str("\n\n");
+            if *event != *self.event {
+                self.event = event.into();
                 self.version += 1;
             }
         }
@@ -776,7 +773,7 @@ impl Home {
             }
         }
         if !told.is_empty() {
-            acts.push(Act::Event(told, self.event.clone()));
+            acts.push(Act::Event(told, Arc::clone(&self.event)));
         }
     }
 
@@ -793,7 +790,9 @@ impl Home {
         });
         if !asking.is_empty() {
             let answer = if self.list.is_read {
-                Answer { headers: HEADERS.into(), ..Answer::json(self.format_list(true)) }
+                let mut list = String::new();
+                self.format_list(&mut list, true);
+                Answer { headers: HEADERS.into(), ..Answer::json(list) }
             } else {
                 unreachable()
             };
@@ -801,16 +800,16 @@ impl Home {
         }
     }
 
-    /// The list as JSON. A project that is still being read is in it as it was
-    /// known, or with `is_new` as not reachable, as is one never read.
-    fn format_list(&self, is_new: bool) -> String {
-        let unreachable = projects::Found::unreachable();
+    /// Appends the list as JSON. A project that is still being read is in it as it was
+    /// known, or with `is_new` as not reachable.
+    fn format_list(&self, out: &mut String, is_new: bool) {
+        let unknown = if is_new { projects::Found::unreachable() } else { projects::Found::unread() };
         let find = |entry: &Entry| {
             let known = self.known.get(&entry.key).filter(|known| !(is_new && known.busy));
-            known.and_then(|known| known.found.as_ref()).unwrap_or(&unreachable)
+            known.and_then(|known| known.found.as_ref()).unwrap_or(&unknown)
         };
         let found: Vec<_> = self.list.entries.iter().map(|entry| (&**entry, find(entry))).collect();
-        projects::format_projects(&found)
+        projects::write_projects(out, &found);
     }
 }
 

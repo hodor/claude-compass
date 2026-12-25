@@ -5,12 +5,13 @@
 //! The reviews of a project are those of its `.compass` folder and of its linked
 //! worktrees'. A project that was read before is looked at by the times of its
 //! folders and of the files that hold its rows, and only a vault where one of
-//! these changed, or whose rows changed with time alone, is read again. The time
-//! of each file is asked of the file, since its entry in a folder listing can be
-//! older. Where the checkout and the vaults are is looked up again every `PLACES`,
-//! and at a `thorough` look. So is the time of an answer file older than `RECENT`:
-//! Compass makes or replaces such a file, which gives the review folder a new time
-//! at once, and only another program's write into an old one waits for `PLACES`.
+//! these changed, or whose rows changed with time alone, is read again, each
+//! review that changed by itself. The time of each file is asked of the file, since
+//! its entry in a folder listing can be older. Where the checkout and the vaults are
+//! is looked up again every `PLACES`, and at a `thorough` look. So is the time of an
+//! answer file that has not changed for a minute: Compass makes or replaces such a
+//! file, which gives the review folder a new time at once, and only another
+//! program's write into an old one waits for `PLACES`.
 //!
 //! What cannot be read while another process holds it stays as it was read
 //! before, and the next look reads it again.
@@ -31,7 +32,8 @@ use crate::pypath::{self, collapse, normcase};
 use crate::pytext::parse_iso;
 use crate::pyvalue::{self, Value, to_os, write_string};
 use crate::records::{self, Info};
-use crate::waiting::{Meta, Project, Row, Rows, Seen, is_absence, now_seconds};
+use crate::rows::{Row, RowList, Rows};
+use crate::waiting::{Meta, Project, Seen, is_absence};
 use crate::{fault, order, project, proof};
 
 const LIST: &str = "projects.json";
@@ -43,8 +45,6 @@ const MOST: usize = 10;
 /// How long the places of a project's checkout and vaults are taken as they were
 /// found.
 const PLACES: Duration = Duration::from_secs(30);
-/// The age in seconds up to which each look asks for the time of an answer file.
-const RECENT: f64 = 60.0;
 /// How long the list is tried again while another process holds it, and the pause
 /// between two tries.
 const LIST_WAIT: Duration = Duration::from_millis(500);
@@ -54,6 +54,8 @@ const PRESENT: &str = "present";
 const GONE: &str = "gone";
 /// The state of a project whose folder does not answer.
 const UNREACHABLE: &str = "not reachable now";
+/// The state of a project that no look has come back from yet.
+const UNREAD: &str = "not read yet";
 
 /// The folder at `path` as `project::resolve` names it, None when there is none.
 /// The error is of a folder that cannot be looked up now.
@@ -225,59 +227,32 @@ struct Vault {
     folder: PathBuf,
     /// The folder with its links followed, None when it is not there.
     place: Option<PathBuf>,
-    /// The review folder and the pages with the questions of the rows, none when
-    /// the rows are to be read again.
-    seen: Vec<Seen>,
-    /// The files in the review folder that hold the rows.
-    answers: Vec<Seen>,
-    rows: Arc<Rows>,
-    /// What has been parsed of the vault, while it is kept.
-    project: Option<Project>,
+    reviews: RowList,
 }
 
 impl Vault {
     fn new(folder: PathBuf) -> Self {
-        Self { folder, place: None, seen: Vec::new(), answers: Vec::new(), rows: Arc::default(), project: None }
+        Self { folder, place: None, reviews: RowList::default() }
     }
 
     /// Whether nothing changed since the vault was read. Its place is looked up
     /// where `places` says so, or it had none, and an old answer file is looked at
     /// where `places` says so.
     fn is_current(&self, places: bool) -> bool {
-        let since = now_seconds() - RECENT;
-        let is_old = |answer: &Seen| answer.settled && answer.meta.is_some_and(|meta| meta.seconds() < since);
-        !self.seen.is_empty()
-            && now_seconds() < self.rows.until
-            && (!places && self.place.is_some() || find_place(&self.folder).is_ok_and(|place| place == self.place))
-            && self.seen.iter().all(Seen::is_same)
-            && self.answers.iter().all(|answer| !places && is_old(answer) || answer.is_same())
+        (!places && self.place.is_some() || find_place(&self.folder).is_ok_and(|place| place == self.place))
+            && self.reviews.is_current(places)
     }
 
     fn read(&mut self) {
         let Ok(place) = find_place(&self.folder) else {
-            self.seen.clear();
+            self.reviews.expire();
             return;
         };
         if place != self.place {
-            self.project = None;
-            self.rows = Arc::default();
+            self.reviews = RowList::default();
             self.place = place;
         }
-        let project = self.project.get_or_insert_with(|| Project::open(&self.folder));
-        // Looked at first, so that a change during the reading shows.
-        let review = Seen::look(project.review_folder().to_path_buf());
-        let Ok(mut rows) = project.read_rows(WINDOW_DAYS as f64 * DAY, MOST) else {
-            self.seen.clear();
-            return;
-        };
-        let files = std::mem::take(&mut rows.files).into_iter();
-        (self.answers, self.seen) = files.partition(|file| file.path.parent() == Some(project.review_folder()));
-        self.seen.push(review);
-        if !rows.is_whole {
-            rows.keep_unknown(&self.rows);
-            self.seen.clear();
-        }
-        self.rows = Arc::new(rows);
+        self.reviews.read(&mut Project::open(&self.folder), WINDOW_DAYS as f64 * DAY, MOST);
     }
 }
 
@@ -310,13 +285,6 @@ impl Kept {
             vaults: vec![Vault::new(folder.join(".compass"))],
             tasks: Tasks { seen: Seen::unread(done), day: 0, rows: Arc::default() },
             placed: None,
-        }
-    }
-
-    /// Lets go of what only makes the next reading quicker.
-    pub fn forget_parsed(&mut self) {
-        for vault in &mut self.vaults {
-            vault.project = None;
         }
     }
 
@@ -407,12 +375,22 @@ impl Found {
         Self::empty(UNREACHABLE)
     }
 
+    /// A project that was not looked at before.
+    pub fn unread() -> Self {
+        Self::empty(UNREAD)
+    }
+
     fn of(kept: &Kept) -> Self {
         let mut places = HashSet::new();
         let vaults = kept.vaults.iter().enumerate().filter_map(|(at, vault)| {
             let place = vault.place.as_ref().filter(|place| places.insert(*place))?;
             let is_linked = normcase(vault.folder.as_os_str()) != normcase(place.as_os_str());
-            Some(Reviews { place: place.clone(), is_linked, of_worktree: at > 0, rows: Arc::clone(&vault.rows) })
+            Some(Reviews {
+                place: place.clone(),
+                is_linked,
+                of_worktree: at > 0,
+                rows: Arc::clone(&vault.reviews.rows),
+            })
         });
         let vaults: Vec<Reviews> = vaults.collect();
         let is_linked = vaults.first().is_some_and(|vault| vault.is_linked && !vault.of_worktree);
@@ -421,9 +399,8 @@ impl Found {
 }
 
 /// Looks at the project of `entry`, which `kept` holds as it was read before.
-/// With `parsed`, what was parsed of it is kept for the next look, and with
-/// `thorough`, its checkout and vaults are looked up again.
-pub fn look(entry: &Entry, kept: Option<Kept>, parsed: bool, thorough: bool) -> Look {
+/// With `thorough`, its checkout and vaults are looked up again.
+pub fn look(entry: &Entry, kept: Option<Kept>, thorough: bool) -> Look {
     let state = read_state(&entry.folder);
     let in_worktrees = is_in_worktrees(&entry.folder);
     if state != PRESENT {
@@ -436,13 +413,10 @@ pub fn look(entry: &Entry, kept: Option<Kept>, parsed: bool, thorough: bool) -> 
     let is_new = held.is_none();
     let mut kept = held.unwrap_or_else(|| Kept::new(&entry.folder));
     let changed = kept.refresh(thorough) || is_new;
-    if !parsed {
-        kept.forget_parsed();
-    }
     let found = changed.then(|| {
         // What is left of a removed worktree is listed while a review in it waits.
         let is_checkout = kept.trees.root.as_deref() == Some(entry.folder.as_path());
-        let is_left_out = in_worktrees && !is_checkout && kept.vaults[0].rows.waiting.is_empty();
+        let is_left_out = in_worktrees && !is_checkout && kept.vaults[0].reviews.rows.waiting.is_empty();
         Found { is_left_out, ..Found::of(&kept) }
     });
     Look { kept: Some(kept), found }
@@ -484,11 +458,11 @@ fn choose_owners<'a>(found: &[(&Entry, &'a Found)]) -> HashMap<&'a Path, usize> 
     owners.into_iter().map(|(place, (_, at))| (place, at)).collect()
 }
 
-/// The list as JSON. A project whose every vault counts for another one is left
+/// Appends the list as JSON. A project whose every vault counts for another one is left
 /// out of it.
-pub fn format_projects(found: &[(&Entry, &Found)]) -> String {
+pub fn write_projects(out: &mut String, found: &[(&Entry, &Found)]) {
     let owners = choose_owners(found);
-    let mut out = String::from("{\"projects\":[");
+    out.push_str("{\"projects\":[");
     for (at, (entry, found)) in found.iter().enumerate().filter(|(_, (_, found))| !found.is_left_out) {
         let vaults: Vec<&Rows> = found
             .vaults
@@ -502,10 +476,9 @@ pub fn format_projects(found: &[(&Entry, &Found)]) -> String {
         if !out.ends_with('[') {
             out.push(',');
         }
-        write_project(&mut out, entry, found, &vaults);
+        write_project(out, entry, found, &vaults);
     }
     out.push_str("]}");
-    out
 }
 
 /// Appends the project as one JSON object, with the rows of `vaults`.
@@ -517,11 +490,11 @@ fn write_project(out: &mut String, entry: &Entry, found: &Found, vaults: &[&Rows
         write_string(out, value);
         out.push(',');
     }
-    let mut waiting: Vec<&Row> = vaults.iter().flat_map(|rows| &rows.waiting).collect();
+    let mut waiting: Vec<&Row> = vaults.iter().flat_map(|rows| &rows.waiting).map(|row| &**row).collect();
     // Two of one time stay in the order their vault gives them.
     order::sort_by(&mut waiting, |a, b| b.at.total_cmp(&a.at));
     write_rows(out, "waiting", "sent", &waiting);
-    let mut ended: Vec<&Row> = vaults.iter().flat_map(|rows| &rows.ended).collect();
+    let mut ended: Vec<&Row> = vaults.iter().flat_map(|rows| &rows.ended).map(|row| &**row).collect();
     order::sort_by(&mut ended, |a, b| b.at.total_cmp(&a.at));
     ended.truncate(MOST);
     write_rows(out, "ended", "answered_at", &ended);

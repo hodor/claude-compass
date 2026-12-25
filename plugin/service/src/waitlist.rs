@@ -187,7 +187,10 @@ impl WaitingList {
             };
             held.is_due = held.request.as_ref().is_some_and(is_touched);
         }
-
+        // One review is held against the later requests by its own documents alone.
+        if self.held.iter().filter(|held| held.is_due).count() == 1 {
+            reader = reader.for_one();
+        }
         for (Filed { request, .. }, held) in found.iter().zip(&mut self.held).filter(|(_, held)| held.is_due) {
             let Some(name) = request else {
                 held.waiting = None;

@@ -40,6 +40,7 @@ mod records;
 mod reload;
 mod review;
 mod routes;
+mod rows;
 mod selftest;
 mod server;
 mod session;

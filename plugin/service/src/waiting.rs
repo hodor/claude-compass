@@ -2,8 +2,7 @@
 //! `.compass/tmp/review/`: which wait on the human, by the rules of
 //! `list_waiting_reviews` and `waits_on_human` in Compass's `reviewlib.py`, and
 //! which are not over and when age ends them, by `has_ended` there and
-//! `ReviewIndex.ends` in `reviewindex.py`. `Project::read_rows` gives what the
-//! main page shows of them.
+//! `ReviewIndex.ends` in `reviewindex.py`.
 //!
 //! `Reader` holds the rules that read one listing of the folder. The parts of
 //! one review are in `review`, and what Compass does with it in `status`.
@@ -14,7 +13,7 @@
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -45,10 +44,6 @@ const TURNS_HELD: usize = 256;
 /// system counts time in steps, of up to 2 s.
 const STEP: f64 = 2.0;
 pub const REQUEST: &str = ".request.json";
-/// How much later than its file's time the time an answer names can be, as
-/// where two clocks differ.
-const CLOCK_SLACK: f64 = 60.0;
-
 pub fn now_seconds() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |since| since.as_secs_f64())
 }
@@ -56,7 +51,8 @@ pub fn now_seconds() -> f64 {
 /// The time and size of a file or folder.
 #[derive(Clone, Copy, PartialEq, Hash)]
 pub struct Meta {
-    mtime_ns: i128,
+    /// In nanoseconds since the epoch.
+    mtime_ns: i64,
     size: u64,
 }
 
@@ -72,8 +68,8 @@ pub fn is_absence(error: &io::Error) -> bool {
 impl Meta {
     pub fn of(metadata: &fs::Metadata) -> Self {
         let mtime_ns = metadata.modified().map_or(0, |at| match at.duration_since(UNIX_EPOCH) {
-            Ok(after) => after.as_nanos() as i128,
-            Err(before) => -(before.duration().as_nanos() as i128),
+            Ok(after) => after.as_nanos() as i64,
+            Err(before) => -(before.duration().as_nanos() as i64),
         });
         Self { mtime_ns, size: metadata.len() }
     }
@@ -112,11 +108,14 @@ impl Meta {
         };
 
         /// From 1601, where Windows counts from, to 1970, in steps of 100 ns.
-        const EPOCH: i128 = 116_444_736_000_000_000;
+        const EPOCH: i64 = 116_444_736_000_000_000;
         /// The path length that every call of Windows takes.
         const SHORT: usize = 240;
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-        if wide.len() > SHORT || wide[..wide.len() - 1].contains(&0) || !path.is_absolute() {
+        let mut wide = [0; SHORT];
+        let mut units = path.as_os_str().encode_wide();
+        // The last one stays the NUL that ends the path.
+        let length = wide[..SHORT - 1].iter_mut().zip(&mut units).map(|(held, unit)| *held = unit).count();
+        if units.next().is_some() || wide[..length].contains(&0) || !path.is_absolute() {
             return None;
         }
         let mut data = WIN32_FILE_ATTRIBUTE_DATA::default();
@@ -131,7 +130,7 @@ impl Meta {
         }
         let join = |high: u32, low: u32| (u64::from(high) << 32) | u64::from(low);
         let written = join(data.ftLastWriteTime.dwHighDateTime, data.ftLastWriteTime.dwLowDateTime);
-        let mtime_ns = (i128::from(written) - EPOCH) * 100;
+        let mtime_ns = (written as i64).wrapping_sub(EPOCH).wrapping_mul(100);
         Some(Some(Self { mtime_ns, size: join(data.nFileSizeHigh, data.nFileSizeLow) }))
     }
 
@@ -194,6 +193,10 @@ fn fold(name: &str) -> Cow<'_, str> {
     if !cfg!(any(windows, target_os = "macos")) {
         return Cow::Borrowed(name);
     }
+    if name.is_ascii() {
+        let is_folded = !name.bytes().any(|byte| byte.is_ascii_uppercase());
+        return if is_folded { Cow::Borrowed(name) } else { Cow::Owned(name.to_ascii_lowercase()) };
+    }
     let lower = |c: char| {
         let mut mapped = c.to_lowercase();
         match (mapped.next(), mapped.next()) {
@@ -205,7 +208,7 @@ fn fold(name: &str) -> Cow<'_, str> {
 }
 
 /// What stands for `item`.
-fn hash_of(item: impl Hash) -> u64 {
+pub fn hash_of(item: impl Hash) -> u64 {
     let mut hasher = DefaultHasher::new();
     item.hash(&mut hasher);
     hasher.finish()
@@ -231,18 +234,50 @@ pub struct Filed<'a> {
     pub request: Option<&'a str>,
 }
 
-pub struct Entry {
-    fold: String,
-    pub name: String,
+/// One file of a listing.
+#[derive(Clone, Copy)]
+pub struct Entry<'a> {
+    fold: &'a str,
+    pub name: &'a str,
     /// None for a link that names nothing: a listing holds it, and no path
     /// opens it.
     meta: Option<Meta>,
 }
 
+/// Where the names of a file are in the text that holds them all: its own name,
+/// then the folded one, which is empty where it is the same.
+struct Place {
+    name: usize,
+    fold: usize,
+    end: usize,
+    meta: Option<Meta>,
+}
+
+impl Place {
+    fn add(names: &mut String, name: &str, meta: Option<Meta>) -> Self {
+        let start = names.len();
+        names.push_str(name);
+        let middle = names.len();
+        if let Cow::Owned(fold) = fold(name) {
+            names.push_str(&fold);
+        }
+        Self { name: start, fold: middle, end: names.len(), meta }
+    }
+
+    fn entry<'a>(&self, names: &'a str) -> Entry<'a> {
+        let name = &names[self.name..self.fold];
+        let fold = &names[self.fold..self.end];
+        Entry { fold: if fold.is_empty() { name } else { fold }, name, meta: self.meta }
+    }
+}
+
 /// The review folder as one listing: each name with its size and time, in the
 /// order of the folded names.
 #[derive(Default)]
-pub struct Listing(Vec<Entry>);
+pub struct Listing {
+    names: String,
+    files: Vec<Place>,
+}
 
 impl Listing {
     /// The listing of `folder`, empty for one that is not there. The error is of
@@ -253,11 +288,11 @@ impl Listing {
             Err(error) if is_absence(&error) => return Ok(Self::default()),
             found => found?,
         };
-        let mut entries = Vec::new();
+        let mut listing = Self::default();
         for entry in found {
             let entry = entry?;
             fault::tick();
-            let name = from_os(&entry.file_name());
+            let name = entry.file_name().into_string().map_or_else(|name| from_os(&name), pyvalue::hold);
             // A link has the size and time of the file it names, as `stat` gives them.
             let linked = entry.file_type().is_ok_and(|kind| kind.is_symlink());
             let metadata = if linked { fs::metadata(entry.path()) } else { entry.metadata() };
@@ -265,28 +300,47 @@ impl Listing {
                 Err(error) if !linked && !is_absence(&error) => return Err(error),
                 metadata => metadata.ok().map(|metadata| Meta::of(&metadata)),
             };
-            entries.push(Entry { fold: fold(&name).into_owned(), meta, name });
+            listing.files.push(Place::add(&mut listing.names, &name, meta));
         }
-        order::sort_by(&mut entries, |a, b| (&a.fold, &a.name).cmp(&(&b.fold, &b.name)));
-        Ok(Self(entries))
+        let key = |place: &Place| {
+            let Entry { fold, name, .. } = place.entry(&listing.names);
+            (fold, name)
+        };
+        order::sort_by(&mut listing.files, |a, b| key(a).cmp(&key(b)));
+        Ok(listing)
     }
 
     /// The listing that holds the file `name` of `folder` alone.
     fn of_file(folder: &Path, name: &str) -> Self {
         let meta = Meta::look(&folder.join(to_os(name)));
-        Self(vec![Entry { fold: fold(name).into_owned(), meta, name: name.to_string() }])
+        let mut names = String::new();
+        let files = vec![Place::add(&mut names, name, meta)];
+        Self { names, files }
+    }
+
+    fn iter(&self) -> impl DoubleEndedIterator<Item = Entry<'_>> {
+        self.files.iter().map(|place| place.entry(&self.names))
+    }
+
+    /// Each request file that a path opens, with its time and size and what stands
+    /// for the files of its review.
+    pub fn list_requests(&self) -> Vec<(&str, Meta, u64)> {
+        let prints: HashMap<u64, u64> = self.reviews().iter().map(|filed| (filed.key, filed.print)).collect();
+        let print_of = |fold: &str| fold.split_once('.').and_then(|(id, _)| prints.get(&hash_of(id))).copied();
+        let requests = self.iter().filter(|entry| entry.name.ends_with(REQUEST));
+        requests.filter_map(|entry| Some((entry.name, entry.meta?, print_of(entry.fold)?))).collect()
     }
 
     /// The names of the request files.
     pub fn requests(&self) -> impl DoubleEndedIterator<Item = &str> {
-        self.0.iter().map(|entry| entry.name.as_str()).filter(|name| name.ends_with(REQUEST))
+        self.iter().map(|entry| entry.name).filter(|name| name.ends_with(REQUEST))
     }
 
     /// The files of each review, in the order of the listing.
     pub fn reviews(&self) -> Vec<Filed<'_>> {
         let mut found: Vec<Filed> = Vec::new();
         let mut last = "";
-        for Entry { fold, name, meta } in &self.0 {
+        for Entry { fold, name, meta } in self.iter() {
             let Some((id, _)) = fold.split_once('.') else {
                 continue;
             };
@@ -308,15 +362,16 @@ impl Listing {
     }
 
     /// The entries from the first whose folded name is `fold` or after it.
-    fn tail_from(&self, fold: &str) -> &[Entry] {
-        &self.0[self.0.partition_point(|e| e.fold.as_str() < fold)..]
+    fn tail_from<'a>(&'a self, fold: &str) -> impl Iterator<Item = Entry<'a>> + use<'a> {
+        let start = self.files.partition_point(|place| place.entry(&self.names).fold < fold);
+        self.files[start..].iter().map(|place| place.entry(&self.names))
     }
 
     /// The size and time of the file that the path of `name` opens.
     pub fn get(&self, name: &str) -> Option<Meta> {
         let fold = fold(name);
         let mut found = None;
-        for entry in self.tail_from(&fold).iter().take_while(|e| e.fold == fold) {
+        for entry in self.tail_from(&fold).take_while(|e| e.fold == fold) {
             if entry.name == name {
                 return entry.meta;
             }
@@ -330,23 +385,22 @@ impl Listing {
     }
 
     /// Whether the listing holds `name` itself or a path of that name opens.
-    fn lists_or_has(&self, name: &str) -> bool {
+    pub fn lists_or_has(&self, name: &str) -> bool {
         let fold = fold(name);
-        self.tail_from(&fold).iter().take_while(|e| e.fold == fold).any(|e| e.name == name || e.meta.is_some())
+        self.tail_from(&fold).take_while(|e| e.fold == fold).any(|e| e.name == name || e.meta.is_some())
     }
 
     /// The entries whose names start with `prefix`, its case included.
-    fn entries<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = &'a Entry> {
+    fn entries<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = Entry<'a>> {
         let folded = fold(prefix).into_owned();
         self.tail_from(&folded)
-            .iter()
             .take_while(move |e| e.fold.starts_with(&folded))
             .filter(move |e| e.name.starts_with(prefix))
     }
 
     /// The names that start with `prefix`, its case included.
     pub fn starting<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = &'a str> {
-        self.entries(prefix).map(|e| e.name.as_str())
+        self.entries(prefix).map(|e| e.name)
     }
 
     /// `(n, name)` of each `<prefix><n>.json`, by `n`.
@@ -601,7 +655,7 @@ pub struct Waiting {
     /// Its title, or the name of its first document.
     pub title: String,
     /// The time of its request file.
-    pub sent: i128,
+    pub sent: i64,
 }
 
 /// Whether one review waits on the human, and what changes that beside the
@@ -615,19 +669,6 @@ pub struct Judged {
     /// the epoch: when time alone takes it off the list, or a change of a file that
     /// was just written would show.
     pub ends: Option<f64>,
-}
-
-/// One review as the main page lists it.
-#[derive(Clone)]
-pub struct Row {
-    /// The name of its request file, without `.request.json`.
-    stem: String,
-    pub id: String,
-    /// Its title, or the name of its first document.
-    pub title: String,
-    /// When its request was written, or for a review that is over when it was
-    /// last answered, in seconds since the epoch.
-    pub at: f64,
 }
 
 /// The word a document is answered with.
@@ -679,81 +720,8 @@ pub struct Sent {
     pub position: Option<usize>,
 }
 
-/// The order of the reviews that are over: the newest answer first.
-fn newest_first(a: &Row, b: &Row) -> Ordering {
-    let ids = || codes(&b.id).cmp(codes(&a.id));
-    b.at.total_cmp(&a.at).then_with(ids).then_with(|| codes(&b.title).cmp(codes(&a.title)))
-}
-
 /// Files, each looked at before it was read.
 pub type Files = Vec<Seen>;
-
-/// What the main page shows of the reviews of one vault.
-pub struct Rows {
-    /// The reviews that wait on the human, newest request first.
-    pub waiting: Vec<Row>,
-    /// The newest answered of the reviews that are over, newest answer first.
-    pub ended: Vec<Row>,
-    /// How many reviews have every document answered, are not over and do not
-    /// wait.
-    pub answered: usize,
-    /// The files that can change these rows with no name added to the review
-    /// folder or taken from it.
-    pub files: Files,
-    /// When time alone changes these rows, in seconds since the epoch.
-    pub until: f64,
-    /// Whether every file asked for could be read. One that could not counts as
-    /// it was read before.
-    pub is_whole: bool,
-    /// The stems of the reviews that `answered` counts.
-    open: HashSet<String>,
-    /// The stems of the reviews that are over with no `.closed`.
-    over: HashSet<String>,
-    /// The stems of the reviews that hang on a file that could not be read and
-    /// was not read before.
-    unknown: HashSet<String>,
-    /// The stems of the reviews judged with a later request lacking for that reason,
-    /// which can only end them.
-    may_be_over: HashSet<String>,
-}
-
-impl Default for Rows {
-    fn default() -> Self {
-        Self {
-            waiting: Vec::new(),
-            ended: Vec::new(),
-            answered: 0,
-            files: Files::new(),
-            until: f64::INFINITY,
-            is_whole: true,
-            open: HashSet::new(),
-            over: HashSet::new(),
-            unknown: HashSet::new(),
-            may_be_over: HashSet::new(),
-        }
-    }
-}
-
-impl Rows {
-    /// Has the reviews that hang on a file that could not be read stand as they
-    /// do in `last`, where they stand in it.
-    pub fn keep_unknown(&mut self, last: &Self) {
-        let is_listed = |stem: &String| last.waiting.iter().chain(&last.ended).any(|row| row.stem == *stem);
-        let mut kept = std::mem::take(&mut self.unknown);
-        kept.retain(|stem| last.open.contains(stem) || last.over.contains(stem) || is_listed(stem));
-        kept.extend(std::mem::take(&mut self.may_be_over).into_iter().filter(|stem| last.over.contains(stem)));
-        for (rows, last) in [(&mut self.waiting, &last.waiting), (&mut self.ended, &last.ended)] {
-            rows.retain(|row| !kept.contains(&row.stem));
-            rows.extend(last.iter().filter(|row| kept.contains(&row.stem)).cloned());
-            order::sort_by(rows, newest_first);
-        }
-        for (stems, last) in [(&mut self.open, &last.open), (&mut self.over, &last.over)] {
-            stems.retain(|stem| !kept.contains(stem));
-            stems.extend(last.intersection(&kept).cloned());
-        }
-        self.answered = self.open.len();
-    }
-}
 
 /// One project: its vault and what has been read of it, which the projects open
 /// for one vault share.
@@ -821,7 +789,8 @@ impl Project {
             is_unknown: false,
             is_recent: false,
             is_later_unknown: false,
-            is_later_asked: false,
+            asks_later: false,
+            is_alone: Arc::strong_count(&self.cache) == 1,
         }
     }
 
@@ -854,106 +823,6 @@ impl Project {
     /// The review folder.
     pub fn review_folder(&self) -> &Path {
         &self.review
-    }
-
-    /// What the main page shows of the reviews, those over with an answer at
-    /// most `window` seconds old, and of these the `most` newest. A page to read
-    /// is not among them. An answer is not written before the time it names, so
-    /// the times of the answer files, which the listing gives, say which of the
-    /// reviews that are over have to be opened. The error is of a review folder
-    /// that cannot be listed now.
-    pub fn read_rows(&mut self, window: f64, most: usize) -> io::Result<Rows> {
-        let mut rows = Rows::default();
-        let listing = self.list_folder()?;
-        let mut reader = self.read(&listing);
-        reader.opened = Some(Files::new());
-        let now = reader.now;
-        let mut waiting = Vec::new();
-        let mut over: Vec<(f64, &str)> = Vec::new();
-        for Entry { name, meta, .. } in &listing.0 {
-            let (Some(stem), Some(meta)) = (name.strip_suffix(REQUEST), meta) else {
-                continue;
-            };
-            if !listing.lists_or_has(&beside(name, ".closed")) {
-                let request = reader.request(name).filter(|request| !request.read_only);
-                let id = request.as_ref().and_then(|request| request.id.as_ref()?.as_str());
-                let (Some(request), Some(id)) = (&request, id) else {
-                    // One that is still being written, is held, or is no review to answer.
-                    rows.files.extend(reader.take_opened());
-                    reader.note_unknown(stem, &mut rows);
-                    continue;
-                };
-                let waits = reader.is_waiting(name, request);
-                if waits || matches!(reader.standing(name, stem), Standing::Open(_)) {
-                    if waits {
-                        let title = read_title(request, id);
-                        waiting.push((Waiting { sent: meta.mtime_ns, id: id.into(), title }, stem));
-                    } else {
-                        rows.open.insert(stem.to_string());
-                    }
-                    rows.until = reader.find_end(name, request).map_or(rows.until, |end| end.min(rows.until));
-                    rows.files.extend(reader.take_opened());
-                    reader.note_unknown(stem, &mut rows);
-                    continue;
-                }
-                // A later request that is not known cannot open it again.
-                reader.is_later_asked = false;
-                reader.note_unknown(stem, &mut rows);
-                rows.over.insert(stem.to_string());
-            }
-            if let Some(written) = reader.last_answer_file(name).filter(|at| at + CLOCK_SLACK >= now - window) {
-                over.push((written, name));
-            }
-            reader.take_opened();
-        }
-        rows.answered = rows.open.len();
-        order::sort_by(&mut waiting, |(a, _), (b, _)| compare_waiting(a, b));
-        let row = |(held, stem): (Waiting, &str)| Row {
-            stem: stem.to_string(),
-            id: held.id.to_string(),
-            title: held.title,
-            at: held.sent as f64 / 1e9,
-        };
-        rows.waiting = waiting.into_iter().map(row).collect();
-        order::sort_by(&mut over, |a, b| b.0.total_cmp(&a.0));
-        let mut ended: Vec<(Row, Files)> = Vec::new();
-        for (written, name) in over {
-            if ended.len() >= most && ended.last().is_some_and(|(last, _)| last.at > written + CLOCK_SLACK) {
-                break;
-            }
-            let request = reader.request(name).filter(|request| !request.read_only);
-            let stem = stem_of(name);
-            reader.note_unknown(stem, &mut rows);
-            let Some(request) = request else {
-                continue;
-            };
-            let Some(id) = request.id.as_ref().and_then(Value::as_str) else {
-                continue;
-            };
-            let answers = reader.read_answers(name, &request);
-            let at = reader.find_last_written(&answers.files);
-            let opened = reader.take_opened();
-            reader.note_unknown(stem, &mut rows);
-            if at.is_none() {
-                // An answer that is still being written.
-                rows.files.extend(opened);
-                continue;
-            }
-            if let Some(at) = at.filter(|at| now - at <= window) {
-                let row = Row { stem: stem.to_string(), id: id.to_string(), title: read_title(&request, id), at };
-                let place = ended.partition_point(|(held, _)| newest_first(held, &row).is_lt());
-                ended.insert(place, (row, opened));
-                ended.truncate(most);
-            }
-        }
-        for (row, opened) in ended {
-            rows.until = rows.until.min(row.at + window);
-            rows.files.extend(opened);
-            rows.ended.push(row);
-        }
-        rows.is_whole = reader.is_whole;
-        reader.forget_removed();
-        Ok(rows)
     }
 
     /// The request file of the review `id`, a name of letters, digits, `_` and
@@ -989,7 +858,7 @@ impl Project {
         reader.open_requests();
         let mut found = Vec::new();
         let mut last_aged: Option<f64> = None;
-        for Entry { name, .. } in &listing.0 {
+        for Entry { name, .. } in listing.iter() {
             let Some(stem) = name.strip_suffix(REQUEST) else {
                 continue;
             };
@@ -1097,12 +966,13 @@ pub struct Reader<'a> {
     /// Whether one that could not be was not read before either.
     pub is_unknown: bool,
     /// Whether a file's time is so new that a later change may not show in it.
-    is_recent: bool,
+    pub is_recent: bool,
     /// Whether `later` lacks a request for that reason.
-    is_later_unknown: bool,
-    /// Whether the later requests were asked for with one of them lacking, since
-    /// the last `note_unknown`.
-    is_later_asked: bool,
+    pub is_later_unknown: bool,
+    /// Whether no other `Project` has the vault open.
+    is_alone: bool,
+    /// Whether the later requests were asked for.
+    pub asks_later: bool,
 }
 
 /// The newest stamps of the requests that list one document.
@@ -1168,15 +1038,20 @@ impl<'a> Reader<'a> {
         value
     }
 
-    /// Notes in `rows` whether the review of the request file `stem` was judged
-    /// without a file that is there, since the last call of this.
-    fn note_unknown(&mut self, stem: &str, rows: &mut Rows) {
-        let is_later_asked = std::mem::take(&mut self.is_later_asked);
-        if std::mem::take(&mut self.is_unknown) {
-            rows.unknown.insert(stem.to_string());
-        } else if is_later_asked {
-            rows.may_be_over.insert(stem.to_string());
+    /// Begins with another review: what its files are is noted from here on.
+    pub fn begin(&mut self) {
+        self.opened = Some(Files::new());
+        (self.is_whole, self.is_unknown, self.is_recent, self.asks_later) = (true, false, false, false);
+    }
+
+    /// The files looked at since the last call of this, for a review that was
+    /// judged. What was read of its answers is let go, where no other `Project` has
+    /// the vault open.
+    pub fn finish(&mut self) -> Files {
+        if self.is_alone {
+            self.cache.objects.lock().clear();
         }
+        self.take_opened()
     }
 
     /// The files looked at since the last call of this.
@@ -1273,7 +1148,7 @@ impl<'a> Reader<'a> {
 
     // Where a listed document is.
 
-    fn obsidian_root(&self) -> Option<&Path> {
+    pub fn obsidian_root(&self) -> Option<&Path> {
         self.obsidian
             .get_or_init(|| {
                 fault::tick();
@@ -1445,7 +1320,7 @@ impl<'a> Reader<'a> {
 
     /// The latest time of an answer or revision file of the review, by its name
     /// alone; None when it has none.
-    fn last_answer_file(&self, name: &str) -> Option<f64> {
+    pub fn last_answer_file(&self, name: &str) -> Option<f64> {
         let mut last: Option<f64> = None;
         for part in [".verdict.", ".revision."] {
             let prefix = beside(name, part);
@@ -1503,7 +1378,7 @@ impl<'a> Reader<'a> {
     /// written. `aged` once the window has passed with every answer and send
     /// taken; `ends` is when it passes, None while one is untaken or when the
     /// window has no start.
-    fn age(&mut self, name: &str, request: &Request) -> (Option<f64>, bool) {
+    pub fn age(&mut self, name: &str, request: &Request) -> (Option<f64>, bool) {
         let answers = self.read_answers(name, request).files;
         let start = if request.read_only {
             self.listing.get(name).map(Meta::seconds)
@@ -1517,7 +1392,7 @@ impl<'a> Reader<'a> {
     }
 
     /// When age ends the review, None when it does not.
-    fn find_end(&mut self, name: &str, request: &Request) -> Option<f64> {
+    pub fn find_end(&mut self, name: &str, request: &Request) -> Option<f64> {
         if request.revisable && self.is_answered(name, request) { self.age(name, request).0 } else { None }
     }
 
@@ -1555,7 +1430,6 @@ impl<'a> Reader<'a> {
             // The requests of other reviews are no files of the one judged.
             let opened = self.opened.take();
             let requests = listing
-                .0
                 .iter()
                 .filter(|e| if any_case { e.fold.ends_with(folded.as_ref()) } else { e.name.ends_with(REQUEST) });
             for Entry { name, .. } in requests {
@@ -1594,7 +1468,7 @@ impl<'a> Reader<'a> {
         let keys = self.keys(request);
         let stamp = stamp_of(name);
         self.later_index(&stamp, &keys);
-        self.is_later_asked |= self.is_later_unknown;
+        self.asks_later = true;
         let later = self.later_index(&stamp, &keys);
         positions.iter().filter_map(|&i| keys[i].as_ref()).filter_map(|key| later.get(key)).any(|held| {
             let newest = if request.read_only { Some(&held.any) } else { held.asking.as_ref() };
@@ -1685,7 +1559,7 @@ impl<'a> Reader<'a> {
 
     /// Whether `list_waiting_reviews` lists the review, which has no closed
     /// marker.
-    fn is_waiting(&mut self, name: &str, request: &Request) -> bool {
+    pub fn is_waiting(&mut self, name: &str, request: &Request) -> bool {
         // With every document answered at once, only a page can still hold a question.
         let holds_page = || (0..request.files.len()).any(|i| request.is_page(i));
         (!self.listing.lists_or_has(&beside(name, ".verdict.json")) || holds_page())
@@ -1744,7 +1618,9 @@ pub fn to_position((_, digits): &(usize, String)) -> Option<usize> {
 
 /// The code points that begin a request file's name, which order two requests.
 pub fn stamp_of(name: &str) -> Vec<u32> {
-    codes(name).take(STAMP).collect()
+    let mut stamp = Vec::with_capacity(STAMP);
+    stamp.extend(codes(name).take(STAMP));
+    stamp
 }
 
 /// Whether Python's `str.isspace` takes `c`.
@@ -1855,7 +1731,7 @@ pub mod tests {
         let folder = project.review_folder().to_path_buf();
         let held = hold_listing(&folder);
         assert!(project.list_folder().is_err() && project.list_open().is_err());
-        assert!(project.read_waiting().is_err() && project.read_rows(1.0, 1).is_err());
+        assert!(project.read_waiting().is_err());
         assert!(project.open_page(ID, "0").is_ok(), "the request file says that the review is open");
         assert!(matches!(project.open_page("other", "0"), Err(NoPage::Unknown)));
         drop(held);

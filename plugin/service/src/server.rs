@@ -192,7 +192,7 @@ impl Gathered {
 /// Gives the freed memory that the heaps of the process hold for later requests
 /// back to the system. It takes some 0.1 ms.
 #[cfg(windows)]
-fn give_back_memory() {
+pub fn give_back_memory() {
     use std::ptr::null_mut;
 
     use windows_sys::Win32::System::Memory::{HeapOptimizeResources, HeapSetInformation};
@@ -205,7 +205,7 @@ fn give_back_memory() {
 }
 
 #[cfg(not(windows))]
-fn give_back_memory() {}
+pub fn give_back_memory() {}
 
 impl Served {
     /// Lets go what the worker keeps while the review folder is watched, and
