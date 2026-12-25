@@ -2,14 +2,14 @@
 //! on a thread of its own: the next part of a file that is being sent, and the
 //! words of the page that `reload` makes. A slow read of the project holds up
 //! none of them, and one that is slow itself ends its own connection alone. The
-//! parts have a bounded number of threads: past it one waits for its turn, and
-//! its time starts with its own read.
+//! parts have a bounded number of threads: past it one waits for its turn, for
+//! as long as a read may take, and the time of its own read starts after that.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mio::{Token, Waker};
 
@@ -29,7 +29,7 @@ pub struct For {
     pub path: Option<PathBuf>,
     pub port: u16,
     pub token: Token,
-    /// The longest the read may take.
+    /// The longest the read may take, and the longest it may wait for its turn.
     pub limit: Duration,
 }
 
@@ -46,11 +46,18 @@ struct Reading {
     progress: Arc<Progress>,
 }
 
+/// A part that waits for its turn.
+struct Waiting {
+    whom: For,
+    context: Context,
+    read: Read,
+    since: Instant,
+}
+
 #[derive(Default)]
 pub struct Apart {
     running: Vec<Reading>,
-    /// The parts that wait for their turn.
-    queue: VecDeque<(For, Context, Read)>,
+    queue: VecDeque<Waiting>,
 }
 
 impl Apart {
@@ -70,7 +77,7 @@ impl Apart {
             return false;
         }
         if !self.has_room(&whom) {
-            self.queue.push_back((whom, context, read));
+            self.queue.push_back(Waiting { whom, context, read, since: Instant::now() });
             return true;
         }
         self.run(whom, context, read, replies, waker)
@@ -80,8 +87,8 @@ impl Apart {
     /// started.
     pub fn start_waiting(&mut self, replies: &Sender<Reply>, waker: &Arc<Waker>) -> Vec<Token> {
         let mut failed = Vec::new();
-        while let Some(at) = self.queue.iter().position(|(whom, ..)| self.has_room(whom)) {
-            let Some((whom, context, read)) = self.queue.remove(at) else {
+        while let Some(at) = self.queue.iter().position(|waiting| self.has_room(&waiting.whom)) {
+            let Some(Waiting { whom, context, read, .. }) = self.queue.remove(at) else {
                 break;
             };
             let token = whom.token;
@@ -127,15 +134,48 @@ impl Apart {
         Some(self.running.remove(at).token)
     }
 
-    /// How long until a read that a connection waits for is over its limit.
+    /// How long until a read that a connection waits for, or the wait for its
+    /// turn, is over its limit.
     pub fn time_left(&self) -> Option<Duration> {
-        self.running.iter().filter(|reading| reading.token.is_some()).map(Reading::time_left).min()
+        let reads = self.running.iter().filter(|reading| reading.token.is_some()).map(Reading::time_left);
+        reads.chain(self.queue.iter().map(Waiting::time_left)).min()
     }
 
-    /// Takes the connections whose read is over its limit.
+    /// Takes the connections whose read, or whose wait for its turn, is over its
+    /// limit.
     pub fn take_stalled(&mut self) -> Vec<Token> {
         let over = self.running.iter_mut().filter(|reading| reading.time_left().is_zero());
-        over.filter_map(|reading| reading.token.take()).collect()
+        let mut stalled: Vec<Token> = over.filter_map(|reading| reading.token.take()).collect();
+        stalled.append(&mut self.drop_queued(&|waiting| waiting.time_left().is_zero()));
+        stalled
+    }
+
+    /// Whether the part of the connection `token` waits for its turn.
+    pub fn is_queued(&self, token: Token) -> bool {
+        self.queue.iter().any(|waiting| waiting.whom.token == token)
+    }
+
+    /// Lets go of the part that waits for the connection `token`, which closes.
+    pub fn leave(&mut self, token: Token) {
+        if self.is_queued(token) {
+            self.drop_queued(&|waiting| waiting.whom.token == token);
+        }
+    }
+
+    /// Drops the waiting parts that `picks` picks, and gives their connections.
+    fn drop_queued(&mut self, picks: &dyn Fn(&Waiting) -> bool) -> Vec<Token> {
+        let (dropped, kept): (VecDeque<_>, _) = std::mem::take(&mut self.queue).into_iter().partition(picks);
+        self.queue = kept;
+        let tokens = dropped.iter().map(|waiting| waiting.whom.token).collect();
+        if !dropped.is_empty() {
+            // Their files are closed on one thread, as a close may wait too.
+            let close = move || {
+                fault::follow(Arc::default());
+                drop(dropped);
+            };
+            let _ = fault::spawn("close", STACK, Box::new(close));
+        }
+        tokens
     }
 
     /// Lets go of the reads of the project on `port`, which is released, and
@@ -148,19 +188,14 @@ impl Apart {
                 reading.token.take()
             })
             .collect();
-        let (own, others): (VecDeque<_>, _) =
-            std::mem::take(&mut self.queue).into_iter().partition(|(whom, ..)| whom.port == port);
-        self.queue = others;
-        waiting.extend(own.iter().map(|(whom, ..)| whom.token));
-        if !own.is_empty() {
-            // Their files are closed on one thread, as a close may wait too.
-            let close = move || {
-                fault::follow(Arc::default());
-                drop(own);
-            };
-            let _ = fault::spawn("close", STACK, Box::new(close));
-        }
+        waiting.append(&mut self.drop_queued(&|queued| queued.whom.port == port));
         waiting
+    }
+}
+
+impl Waiting {
+    fn time_left(&self) -> Duration {
+        self.whom.limit.saturating_sub(self.since.elapsed())
     }
 }
 

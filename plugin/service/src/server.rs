@@ -233,6 +233,11 @@ fn give_up_at(due: Option<Instant>, took: bool, now: Instant) -> Instant {
     due.filter(|_| !took).unwrap_or(now + TAKE_WAIT)
 }
 
+/// Whether a socket with this error is as good as before.
+fn is_passing(error: &io::Error) -> bool {
+    matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted)
+}
+
 /// Whether the projects are handed on at `now`: once no answer is being made, and
 /// at the time `by` whatever is.
 fn is_to_hand_over(by: Instant, now: Instant, is_answering: bool) -> bool {
@@ -550,6 +555,7 @@ impl Server {
             let _ = self.poll.registry().deregister(&mut connection.stream);
             self.attaches.forget(token);
             self.main_page.forget(token);
+            self.apart.leave(token);
             if let Some(mut page) = connection.page {
                 let port = connection.port;
                 self.guarded(port, |server| {
@@ -647,6 +653,14 @@ impl Server {
                 }
             }
             if connection.waiting {
+                // A part that waits for its turn is let go once its client left.
+                if self.apart.is_queued(token) {
+                    match connection.stream.peek(&mut chunk[..1]) {
+                        Ok(0) => return self.close(token),
+                        Err(error) if !is_passing(&error) => return self.close(token),
+                        _ => {}
+                    }
+                }
                 // On the main port, where an attach is waited for, what
                 // arrives is kept for after the answer, so that the end of the
                 // client's sending is seen at once.
