@@ -23,6 +23,8 @@ mod events;
 mod fault;
 mod home;
 mod http;
+#[cfg(windows)]
+mod launch;
 mod locks;
 mod order;
 mod pages;
