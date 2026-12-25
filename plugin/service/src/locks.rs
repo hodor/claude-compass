@@ -108,7 +108,10 @@ pub fn persist(action: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
         left -= 1;
         match action() {
             Err(error) if left > 0 && is_held(&error) => fault::rest(REST),
-            done => return done,
+            done => {
+                fault::pause();
+                return done;
+            }
         }
     }
 }
@@ -210,6 +213,7 @@ impl Draft {
     /// The file `path`, which is not there yet, holding `bytes`. With `is_synced`
     /// the disk has them.
     pub fn write(path: PathBuf, bytes: &[u8], is_synced: bool) -> io::Result<Self> {
+        fault::claim()?;
         fault::tick();
         let mut file = OpenOptions::new().write(true).create_new(true).open(&path)?;
         let draft = Self(path);

@@ -16,7 +16,7 @@ use std::io::{self, Write};
 use std::panic::{self, AssertUnwindSafe, Location, PanicHookInfo};
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, TryLockError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -105,12 +105,34 @@ pub struct Progress {
     pub abandoned: AtomicBool,
     /// Whether an attach has added its project.
     pub committed: AtomicBool,
+    /// How a post stands: `OPEN` until its thread claims it or its waiter gives
+    /// it up, whichever comes first. It changes once, so a post that was told as
+    /// refused stores nothing.
+    stage: AtomicU8,
 }
+
+const OPEN: u8 = 0;
+const CLAIMED: u8 = 1;
+const GIVEN_UP: u8 = 2;
 
 impl Progress {
     /// How long until the latest read is over its limit, zero once it is.
     pub fn time_left(&self) -> Duration {
         READ_LIMIT.saturating_sub(self.read_time())
+    }
+
+    /// Moves an open post to `stage`; whether it stands there now.
+    fn move_to(&self, stage: u8) -> bool {
+        match self.stage.compare_exchange(OPEN, stage, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => true,
+            Err(held) => held == stage,
+        }
+    }
+
+    /// Whether the waiter of a post may answer it as refused: its thread has not
+    /// begun to write and will not.
+    pub fn give_up(&self) -> bool {
+        self.move_to(GIVEN_UP)
     }
 
     /// How long the latest read has taken, zero while none is waited for.
@@ -122,7 +144,7 @@ impl Progress {
     }
 }
 
-/// What `Progress` holds in place of a time while the thread waits for a lock.
+/// What `Progress` holds in place of a time while the thread does not read.
 pub const RESTING: u64 = u64::MAX;
 
 /// Reports the reads of this thread to `progress`.
@@ -149,6 +171,23 @@ pub fn tick() {
     });
 }
 
+/// Says that the read that began last is over: what the thread does with it is no
+/// wait for the project's folder.
+pub fn pause() {
+    PROGRESS.with(|current| {
+        if let Some(progress) = current.borrow().as_ref() {
+            progress.read_at.store(RESTING, Ordering::Release);
+        }
+    });
+}
+
+/// Goes before the first write of a post, and may go before each. An error when
+/// its waiter gave it up: it must write nothing then.
+pub fn claim() -> io::Result<()> {
+    let is_mine = progress().is_none_or(|progress| progress.move_to(CLAIMED));
+    if is_mine { Ok(()) } else { Err(io::Error::other("the request was answered as refused")) }
+}
+
 /// Says that the thread with the place `own` in `reads` starts a read, or with
 /// `is_over` that it does no more. Several threads read for the one job of
 /// `progress`, which then tells of the read that has taken longest.
@@ -161,11 +200,7 @@ pub fn tick_beside(progress: &Progress, reads: &[AtomicU64], own: usize, is_over
 /// Sleeps for `time` while another program holds a lock: no read waits for the
 /// project's folder meanwhile, however long the thread goes on resting.
 pub fn rest(time: Duration) {
-    PROGRESS.with(|current| {
-        if let Some(progress) = current.borrow().as_ref() {
-            progress.read_at.store(RESTING, Ordering::Release);
-        }
-    });
+    pause();
     thread::sleep(time);
     tick();
 }
@@ -645,7 +680,33 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use super::{Progress, READ_LIMIT, RESTING, ends_process, follow, now_ms, rest, tick, tick_beside};
+    use super::{Progress, READ_LIMIT, RESTING, claim, ends_process, follow, now_ms, pause, rest, tick, tick_beside};
+
+    #[test]
+    fn a_post_is_claimed_or_given_up_and_never_both() {
+        assert!(claim().is_ok(), "a thread with no waiter writes");
+        for _ in 0..200 {
+            let progress = Arc::new(Progress::default());
+            let held = Arc::clone(&progress);
+            let thread = std::thread::spawn(move || {
+                follow(held);
+                [claim().is_ok(), claim().is_ok()]
+            });
+            let is_given_up = progress.give_up();
+            assert_eq!(thread.join().unwrap(), [!is_given_up; 2]);
+            assert_eq!(progress.give_up(), is_given_up);
+        }
+    }
+
+    #[test]
+    fn the_work_after_a_read_does_not_run_its_time_out() {
+        let progress = Arc::new(Progress::default());
+        follow(Arc::clone(&progress));
+        tick();
+        pause();
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(progress.read_time(), Duration::ZERO);
+    }
 
     #[test]
     fn a_read_that_hangs_shows_while_other_threads_of_its_job_go_on() {

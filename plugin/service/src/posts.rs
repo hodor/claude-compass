@@ -2,7 +2,8 @@
 //! a project and `FOR_ALL` in the process. The others wait in the order they
 //! arrived, and a post passes only those of a project that has its share. A post
 //! whose read is over its limit keeps its place in its project's share, and
-//! leaves the one in the share of the process.
+//! leaves the one in the share of the process. It is answered as refused and
+//! stores nothing, unless it has begun to write: then it is answered at its end.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -95,13 +96,15 @@ impl Posts {
         self.running.iter().filter(|post| !post.stalled).map(|post| post.progress.time_left()).min()
     }
 
-    /// Marks the posts whose read is over its limit, and returns the project and
-    /// the connection of each.
+    /// Marks the posts whose read is over its limit, and returns the project of
+    /// each and the connection to answer as refused. One that has begun to write
+    /// is answered at its end.
     pub fn take_stalled(&mut self) -> Vec<(Arc<Shared>, Option<Token>)> {
         let over = self.running.iter_mut().filter(|post| !post.stalled && post.progress.time_left().is_zero());
         over.map(|post| {
             post.stalled = true;
-            (Arc::clone(&post.project), post.token.take())
+            let is_refused = post.progress.give_up();
+            (Arc::clone(&post.project), if is_refused { post.token.take() } else { None })
         })
         .collect()
     }

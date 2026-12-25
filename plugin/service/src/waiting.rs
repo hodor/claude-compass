@@ -535,6 +535,7 @@ pub fn read_object(path: &Path) -> io::Result<Option<Value>> {
         Err(error) if is_absence(&error) => return Ok(None),
         read => read?,
     };
+    fault::pause();
     let text = std::str::from_utf8(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes));
     Ok(text.ok().and_then(pyvalue::loads).filter(|value| matches!(value, Value::Dict(_))))
 }

@@ -365,7 +365,7 @@ impl Reader<'_> {
 
     /// Each status that a notes file of the review holds, then that of its
     /// `.progress.json`.
-    fn list_statuses(&mut self, name: &str) -> Vec<Held> {
+    pub fn list_statuses(&mut self, name: &str) -> Vec<Held> {
         let mut found = Vec::new();
         for (_, file) in self.list_notes(name) {
             if let Some(body) = self.read_notes(&file)

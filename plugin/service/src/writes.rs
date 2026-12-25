@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fs, mem};
 
 use crate::assets::Assets;
-use crate::locks::{Fault, LOCK_TIME, REST, TRIES, name_of, refusal, take_turn, write_new, write_whole};
+use crate::locks::{Fault, LOCK_TIME, REST, TRIES, is_held, name_of, refusal, take_turn, write_new, write_whole};
 use crate::pages::UNLISTED;
 use crate::pytext::read_number;
 use crate::pyvalue::{self, Form, Members, Value, codes, dumps, loads_strict, write_string};
@@ -328,10 +328,14 @@ fn change_notes(
     let text = write_json(&Value::Dict(body))?;
     write_whole(&path, &text)?;
     fault::tick();
-    if fs::read(&path).is_ok_and(|held| held == text.as_bytes()) {
-        return Ok(());
+    let held = fs::read(&path);
+    fault::pause();
+    match held {
+        Ok(held) if held == text.as_bytes() => Ok(()),
+        // It is stored, whether or not another program lets it be read back.
+        Err(error) if is_held(&error) => Ok(()),
+        _ => read_notes(&path)?.map(drop).ok_or_else(|| refuse_not_whole(&path)),
     }
-    read_notes(&path)?.map(drop).ok_or_else(|| refuse_not_whole(&path))
 }
 
 /// `value` as a review file holds it.
@@ -1080,14 +1084,24 @@ fn quote(text: &str) -> String {
     out
 }
 
+/// The digits of the number after the one that `digits`, with no leading zero,
+/// write.
+fn follow(digits: &str) -> String {
+    let rest = digits.trim_end_matches('9');
+    let zeros = "0".repeat(digits.len() - rest.len());
+    match rest.as_bytes().last() {
+        None => format!("1{zeros}"),
+        Some(last) => format!("{}{}{zeros}", &rest[..rest.len() - 1], char::from(last + 1)),
+    }
+}
+
 /// Writes `body` as the file that follows those of `reader` named
 /// `<prefix><n>.json`, with its number as the member `key`.
 fn write_next(reader: &Reader<'_>, prefix: &str, body: &mut Members, key: &str) -> Result<(), Fault> {
-    let last = reader.listing.numbered(prefix).pop();
-    let mut number = last.map_or(0, |((_, digits), _)| digits.parse().unwrap_or(u64::MAX));
+    let mut number = reader.listing.numbered(prefix).pop().map_or_else(String::new, |((_, digits), _)| digits);
     loop {
-        number = number.checked_add(1).ok_or_else(|| Fault::refused(format!("no number follows the last {prefix}")))?;
-        set(body, key, as_number(number));
+        number = follow(&number);
+        set(body, key, Value::Int(number.as_str().into()));
         let text = write_members(body)?;
         match write_new(&reader.review.join(format!("{prefix}{number}.json")), &text) {
             Err(fault) if fault.is_taken => {}
@@ -1207,6 +1221,7 @@ fn take_message(call: &mut Call<'_>) -> Result<String, Fault> {
             let path = reader.locate(&request, position);
             fault::tick();
             let text = path.and_then(|path| fs::read(path).ok());
+            fault::pause();
             page.fields = text.map(|text| Arc::new(page_fields(&String::from_utf8_lossy(&text))));
         }
         let document = Document { review: reader.review, id, position, file: &request.files[position] };
@@ -1490,6 +1505,9 @@ fn take_done(call: &mut Call<'_>) -> Result<String, Fault> {
         if reader.compass_works(&name) {
             return refuse(409, "Compass is still answering a send");
         }
+        // Each notes file is looked at, that of a Markdown document too: one that
+        // cannot be read keeps the review open.
+        reader.list_statuses(&name);
         let moved = reader.moved(&name, &request);
         let mut fresh = open.clone();
         fresh.retain(|&at| held[at].is_none() && !moved[at]);
@@ -1508,6 +1526,7 @@ fn take_done(call: &mut Call<'_>) -> Result<String, Fault> {
 
 /// Writes the mark of a review that is closed.
 fn close(review: &Path, name: &str) -> Result<(), Fault> {
+    fault::claim()?;
     fault::tick();
     Ok(fs::write(review.join(beside(name, ".closed")), b"")?)
 }
@@ -1669,6 +1688,21 @@ mod tests {
         assert_eq!((names.get("n2"), names.get("n5")), (Some("n1"), Some("n6")));
         names.keep(&mut body);
         assert_eq!(dumps(&Value::Dict(body), Form::Line).as_deref(), Some(text));
+    }
+
+    #[test]
+    fn a_number_of_any_length_is_followed() {
+        let huge = "99999999999999999999999999";
+        for (digits, wanted) in [
+            ("", "1"),
+            ("1", "2"),
+            ("9", "10"),
+            ("1099", "1100"),
+            ("18446744073709551615", "18446744073709551616"),
+            (huge, "100000000000000000000000000"),
+        ] {
+            assert_eq!(follow(digits), wanted);
+        }
     }
 
     #[test]
