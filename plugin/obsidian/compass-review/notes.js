@@ -3484,19 +3484,21 @@
       if (!n && !answer) return null;
       const field = { text: at.value, start: at.selectionStart, end: at.selectionEnd };
       if (!n) return { ...field, answer: answer.id };
-      return { ...field, note: { id: n.id, anchor: n.anchor, words: humanKeys(n.messages) } };
+      return { ...field, note: { id: n.id, anchor: n.anchor, words: n.messages.map(messageKey) } };
     }
 
     // The note that a field of another copy of the page was in. Two copies may name one note by two ids, so
-    // it is known by a message of the person, or, for a note with none, by its half typed text or its place.
+    // it is known by one of its messages. A note with none is known by its half typed text, or, when nothing
+    // is typed in it either, by its place, and is only taken for another note with no message.
     function noteOfField(field) {
       const was = field.note;
       if (!isObject(was) || !Array.isArray(was.words) || !isObject(was.anchor)) return null;
       const place = (anchor) => JSON.stringify(recordOf(anchorFields({ ...recordOf(anchor), slideId: null })));
       const found = live().filter((n) => {
-        const words = humanKeys(n.messages);
+        const words = n.messages.map(messageKey);
         if (was.words.length > 0) return words.some((key) => was.words.includes(key));
-        return words.length === 0 && (field.text !== "" ? n.view.ta.value === field.text : place(n.anchor) === place(was.anchor));
+        return words.length === 0 && n.view.ta.value === field.text &&
+          (field.text !== "" || place(n.anchor) === place(was.anchor));
       });
       return found.find((n) => n.id === was.id) || found[0] || null;
     }

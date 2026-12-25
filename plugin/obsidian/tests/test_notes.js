@@ -3179,6 +3179,22 @@ describe("layer adversarial: nothing the human wrote is lost", () => {
       assert.equal(placed.doc.activeElement, textareaOf(placed, "n2"));
     });
 
+    it("takes no note that holds a reply or half typed text for an empty mark at the same place", () => {
+      /** Adversarial where: only the person's own messages are looked at, and the next letters go into
+       *  the half typed text of a note that Compass answered. */
+      const reply = [msg("compass", "a reply", 5)];
+      const mark = held(open([note("n4", [], "here")], {}), "n4", 0, 0);
+      const ctx = open([note("n1", reply, "here"), note("n2", [], "here"), note("n8", [], "here")], { n1: "another text", n2: "one more" });
+      go(ctx, mark);
+      assert.equal(ctx.doc.activeElement, textareaOf(ctx, "n8"));
+      const none = open([note("n1", reply, "here"), note("n2", [], "here")], { n2: "one more" });
+      go(none, mark);
+      for (const id of ["n1", "n2"]) assert.notEqual(none.doc.activeElement, textareaOf(none, id));
+      const answered = open([note("n1", [], "here"), note("n2", reply, "here")], {});
+      go(answered, held(open([note("n4", reply, "here")], {}), "n4", 0, 0));
+      assert.equal(answered.doc.activeElement, textareaOf(answered, "n2"), "a note with only a reply is known by it");
+    });
+
     it("keeps the cursor inside a shorter text and takes no field that is not one", () => {
       const field = held(open([note("n1", words("one"))], { n1: "half typed" }), "n1", 9, 9);
       const ctx = open([note("n1", words("one"))], { n1: "half" });
