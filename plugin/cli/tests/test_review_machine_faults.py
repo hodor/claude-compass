@@ -180,7 +180,8 @@ def add_review(project, rid):
 
 class BlockedFile:
     """The file at `path`, holding `data`, whose open for reading waits until
-    `release`."""
+    `release`. On Windows the lock is on the file before it comes to `path`, so
+    no program reads `data` without waiting."""
 
     def __init__(self, path, data):
         self.path, self.data, self.handle = path, data, None
@@ -189,10 +190,37 @@ class BlockedFile:
             os.mkfifo(path)
             self.handle = True
             return
-        path.write_bytes(data)
-        self._take_oplock()
+        self.path = path.with_name(path.name + ".held")
+        self.path.write_bytes(data)
+        self._take_oplock(access=0x80010000)  # GENERIC_READ and DELETE, which a rename needs
+        self._rename(path)
 
-    def _take_oplock(self):
+    def _rename(self, path):
+        """Move the file to `path` through the handle that has the lock: an open by
+        name would break it."""
+        import ctypes
+        from ctypes import wintypes
+
+        name = str(path)
+
+        class RenameInfo(ctypes.Structure):
+            _fields_ = [("flags", wintypes.DWORD), ("root", wintypes.HANDLE), ("length", wintypes.DWORD),
+                        ("name", wintypes.WCHAR * (len(name) + 1))]
+
+        # Replace the file that is there (1), also while a program has it open (2).
+        info = RenameInfo(3, None, len(name) * 2, name)
+        rename = self.kernel.SetFileInformationByHandle
+        rename.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        deadline = time.monotonic() + 10
+        while not rename(self.handle, 22, ctypes.byref(info), ctypes.sizeof(info)):  # FileRenameInfoEx
+            error = ctypes.get_last_error()
+            if time.monotonic() > deadline:
+                self.release()
+                raise ctypes.WinError(error)
+            time.sleep(0.01)
+        self.path = path
+
+    def _take_oplock(self, access=0x80000000):  # GENERIC_READ
         import ctypes
         from ctypes import wintypes
 
@@ -210,8 +238,8 @@ class BlockedFile:
         self.kernel = kernel
         deadline = time.monotonic() + 10
         while True:
-            # GENERIC_READ, every share, OPEN_EXISTING, FILE_FLAG_OVERLAPPED.
-            handle = kernel.CreateFileW(str(self.path), 0x80000000, 7, None, 3, 0x40000000, None)
+            # Every share, OPEN_EXISTING, FILE_FLAG_OVERLAPPED.
+            handle = kernel.CreateFileW(str(self.path), access, 7, None, 3, 0x40000000, None)
             self.overlapped = Overlapped()
             # FSCTL_REQUEST_BATCH_OPLOCK is granted when the call stays pending (997).
             done = kernel.DeviceIoControl(handle, 0x00090008, None, 0, None, 0, None, ctypes.byref(self.overlapped))
