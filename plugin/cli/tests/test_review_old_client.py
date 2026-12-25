@@ -26,7 +26,7 @@ from tests.test_reviewmachine import (
     world,  # noqa: F401
 )
 from tests.test_review_serve import port_open
-from tests.test_review_serve_projects import mark_served_by, proves, wait_until
+from tests.test_review_serve_projects import proves, wait_until
 
 import reviewlib
 import reviewpost
@@ -91,7 +91,6 @@ def test_an_old_client_sends_waits_and_stops_beside_the_machine_service(world, o
     assert (world.home / MACHINE_RECORD).is_file()
 
 
-@mark_served_by("TASK-786", "the release of a project whose `serve.json` another process took")
 def test_the_machine_service_releases_a_project_an_old_client_took(world, old_compass):  # noqa: F811
     """Adversarial where: once an older client's service holds `serve.json`, the
     next attach of the project should release it and leave that file alone."""

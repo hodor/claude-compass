@@ -7,26 +7,49 @@
 //! `parity waiting <vault>` prints the reviews of one `.compass` folder that
 //! wait on the human, as `[{"id", "title"}]`. `parity open <vault>` prints the
 //! reviews of it that are not over, with the time age ends each, as
-//! `[{"id", "ends"}]`. `selftest watch <folder>` runs the cases of the folder
+//! `[{"id", "ends"}]`. `parity json <file>` prints the forms in which the
+//! service writes the JSON value of each line of `<file>`. `selftest watch <folder>` runs the cases of the folder
 //! watch inside `<folder>`, and `selftest follow <folder>...` writes what the
 //! watches of the folders report. `--version` prints the protocol number and
 //! the code stamp of the build.
 
 mod alnum;
+mod apart;
+mod assets;
+mod bar;
+mod calls;
 mod entities;
+mod events;
 mod fault;
+mod home;
 mod http;
+mod locks;
+mod order;
+mod pages;
+mod parity;
+mod pending;
+mod posts;
 mod project;
+mod projects;
 mod proof;
 mod pypath;
 mod pytext;
 mod pyvalue;
+mod record;
 mod records;
+mod reload;
+mod review;
+mod routes;
 mod selftest;
 mod server;
+mod session;
+mod status;
 mod timers;
+mod viewers;
 mod waiting;
+mod waitlist;
 mod watch;
+mod writes;
 
 use std::env;
 use std::ffi::OsString;
@@ -40,13 +63,19 @@ pub const PROTOCOL: u32 = 1;
 /// The first port a project can be given, unless `COMPASS_REVIEW_PORT` names one.
 const FIRST_PORT: u16 = 8770;
 
-const USAGE: &str = "usage: compass-review-service serve --home <folder> --port <n>
+/// The usage text, with a line for each command of `parity`.
+fn usage() -> String {
+    let start = "usage: compass-review-service serve --home <folder> --port <n>
                               [--watch-release-seconds <s>] [--idle-release-seconds <s>]
-       compass-review-service parity waiting <vault>
-       compass-review-service parity open <vault>
-       compass-review-service selftest watch <folder>
+";
+    let mut text = String::from(start);
+    for (name, args, _) in parity::COMMANDS {
+        text.push_str(&format!("       compass-review-service parity {name} {args}\n"));
+    }
+    text + "       compass-review-service selftest watch <folder>
        compass-review-service selftest follow <folder>...
-       compass-review-service --version";
+       compass-review-service --version"
+}
 
 /// The code stamp that `build.py` compiles in: the commit, its time in seconds
 /// since the epoch, and for a build of uncommitted sources the time of their
@@ -116,12 +145,7 @@ fn run(args: &[OsString]) -> Option<io::Result<()>> {
     let (first, rest) = args.split_first()?;
     match (first.to_str()?, rest) {
         ("serve", _) => Some(server::run(parse_serve(rest)?)),
-        ("parity", [what, vault]) if what == "waiting" => {
-            Some(print(&waiting::Project::open(Path::new(vault)).format_waiting()))
-        }
-        ("parity", [what, vault]) if what == "open" => {
-            Some(print(&waiting::Project::open(Path::new(vault)).format_open()))
-        }
+        ("parity", _) => parity::run(rest),
         ("selftest", [what, folder]) if what == "watch" => Some(selftest::watch(Path::new(folder))),
         ("selftest", [what, folders @ ..]) if what == "follow" && !folders.is_empty() => {
             Some(selftest::follow(folders))
@@ -140,7 +164,7 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
         None => {
-            eprintln!("{USAGE}");
+            eprintln!("{}", usage());
             ExitCode::from(2)
         }
     }

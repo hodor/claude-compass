@@ -44,8 +44,15 @@ WORDS = "The planting plan comes as its own review. This record is written again
 HOUR = 3600
 
 
+# Windows gives the id of an ended process to a new one once no handle to it is open.
+_ENDED = []
+
+
 def dead_pid():
+    """The id of a process that has ended, which no other process is given while
+    the tests run on Windows."""
     process = subprocess.Popen([sys.executable, "-c", "pass"])
+    _ENDED.append(process)
     process.wait()
     return process.pid
 
@@ -343,6 +350,18 @@ class TurnOfTheSession(Turns, ServeProject):
         reviewlib.settle(self.turns_dir(), SESSION)
         self.record("running")
         self.assertEqual(self.send_part(), "done")
+
+    def test_a_round_whose_notes_cannot_be_read_is_not_marked_finished(self):
+        """Adversarial where: a torn notes file reads as one with no open note."""
+        path = self.owned()
+        self.send_note(taken=True)
+        self.record("ended")
+        notes = reviewlib.notes_path(path, 1)
+        whole = notes.read_bytes()
+        notes.write_bytes(whole[:-9])
+        reviewlib.settle(self.turns_dir(), SESSION)
+        notes.write_bytes(whole)
+        self.assertFalse(reviewlib.settled_path(path).exists())
 
     def test_a_round_left_unfinished_reads_stopped_in_a_later_turn_until_compass_writes_progress(self):
         """Adversarial where: any later work of the session reads as work on this review."""
