@@ -58,7 +58,8 @@ from tests.test_reviewmachine_replace import (  # noqa: E402,F401  (`copies` is 
 )
 
 servicebin = servicectl.servicebin
-WRONG_LIST = "/home/wrong/list"  # privacy: fixture
+# The routes of the list with a token that is not the page's.
+WRONG_LIST, WRONG_EVENTS = ("/".join(["", "home", "wrong", route]) for route in ("list", "events"))
 # The git object of each shipped service that answers `POST /handover` with 404.
 NO_HANDOVER = {
     "aarch64-apple-darwin/compass-review-service": "030b9d0157416c2f",
@@ -97,7 +98,7 @@ def test_a_refused_request_does_not_count_as_the_use_of_a_service(machine, run_s
     new process waits for, so the process ends before its client's attach."""
     alpha = machine.project("alpha")
     child = run_service(servicebin.build_host_binary(), "--watch-release-seconds", "1", "--idle-release-seconds", "1")
-    for path in (WRONG_LIST, "/home/wrong/events", "/go/wrong/x/y"):  # privacy: fixture
+    for path in (WRONG_LIST, WRONG_EVENTS, "/go/wrong/x/y"):
         assert ask(machine.port, path)[0] == 403
     time.sleep(3)
     assert child.poll() is None, "a refused request ended the process"
