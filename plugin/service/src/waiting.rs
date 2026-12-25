@@ -137,6 +137,7 @@ impl Meta {
     }
 
     /// The time, in seconds since the epoch.
+    #[inline(never)]
     pub fn seconds(self) -> f64 {
         self.mtime_ns as f64 / 1e9
     }
