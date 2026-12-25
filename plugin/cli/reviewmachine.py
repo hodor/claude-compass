@@ -22,10 +22,14 @@ binary. A copy takes over only after its binary ran `--version`, and a failure
 note that names it holds further automatic replacements back for
 `HOLD_BACK_SECONDS`, or until that binary starts.
 
-A service whose process runs and does not answer is asked for `SILENT_SECONDS`
-and is never doubled: a send the machine's service does not answer uses the
-Python service, and a send of a project whose Python service does not answer
-stays with that one. A start that fails is written to `review-service.failure`,
+A send waits for the machine's service while its process runs and is on its way:
+`DETACH_SECONDS` of `reviewserve` for one that starts, `MACHINE_SECONDS` for one
+that runs and does not answer, `ATTACH_SECONDS` for an attach and the first
+answer of the project's port, `BUSY_SECONDS` for one that refuses for now. After
+`TELL_SECONDS` one line says that the command waits. The Python service is for a
+program that is missing, does not run, has ended or stays silent past its limit,
+and the log and one line on stderr say which. A send of a project whose Python
+service does not answer within `SILENT_SECONDS` stays with that one. A start that fails is written to `review-service.failure`,
 so the sends that waited for it on the lock, and would start the same binary,
 start nothing themselves. A project held by a live Python service stays with it:
 the machine's service releases a project for a Python service that took it while
@@ -61,6 +65,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -91,20 +96,23 @@ RECORD_NAME = "review-service.json"
 LOCK_NAME = "review-service.lock"
 # `{id, why, build}` of the last start that failed.
 FAILURE_NAME = "review-service.failure"
-# How long a service that runs and does not answer is asked again.
+# How long a project's Python service that runs and does not answer is asked again.
 SILENT_SECONDS = 10
-# The same for the machine's service right after it answered an attach, within what is left of
-# `ATTACH_SECONDS`; the Python service still has to start when it stays silent.
-AFTER_ATTACH_SECONDS = 6
-# The longest a client waits for the starts before its own.
-LOCK_SECONDS = 60
-# The longest a service takes to answer an attach, which can wait on the port record.
+# The same for the machine's service, which a loaded machine can keep from answering.
+MACHINE_SECONDS = 30
+# The longest a client waits for the starts before its own: longer than one start and the wait for a
+# service that runs.
+LOCK_SECONDS = 120
+# The longest a service takes to answer an attach, which can wait on the port record, and then to
+# answer on the project's port.
 ATTACH_SECONDS = 30
 # The longest a service takes to give the list of every project's reviews.
 LIST_SECONDS = 30
 # How long an attach answered 503, as by a service that is ending, is sent again,
 # and likewise one that met a service being replaced.
 BUSY_SECONDS = 20
+# How long a command waits before it says so.
+TELL_SECONDS = 2
 # How long a service has to end after it answered a handover, before it is stopped.
 HANDOVER_SECONDS = 5
 # How long a binary that failed is not tried again in place of a service that runs.
@@ -141,7 +149,12 @@ class _Silent(_NoService):
 
 
 class _Again(_NoService):
-    """The service is ending or was replaced, so the attach is sent again."""
+    """The service, process `pid`, is ending, was replaced, or runs and did not
+    take the attach, so the attach is sent again."""
+
+    def __init__(self, why, pid):
+        super().__init__(why)
+        self.pid = pid
 
 
 def find_compass_home():
@@ -358,12 +371,14 @@ def start(vault, on_silent=None):
     if info is None:
         try:
             reviewserve.drop_copied_info(vault)
-            info = _attach(vault, on_silent)
+            with _tell_wait():
+                info = _attach(vault, on_silent)
         except (_NoService, OSError, RuntimeError) as why:
             # An older release's service is seen here by its fixed proof, and then keeps the project.
             info = _find_own_service(vault, on_silent, takes_fixed=True)
             if info is None:
                 log(f"{vault}: {why}; starting the project's Python service")
+                sys.stderr.write(f"compass review: {why}; the project gets a service of its own\n")
                 info = reviewserve.start_detached(vault, reviewserve.default_port())
                 if info is None:
                     log(f"{vault}: the project's Python service did not start")
@@ -372,6 +387,20 @@ def start(vault, on_silent=None):
     if info is not None:
         _list_project(vault)
     return info
+
+
+@contextlib.contextmanager
+def _tell_wait():
+    """While the block runs, one line on stderr after `TELL_SECONDS` says what the
+    command waits for."""
+    timer = threading.Timer(TELL_SECONDS, sys.stderr.write,
+                            ["compass review: waiting for the review service of this machine\n"])
+    timer.daemon = True
+    timer.start()
+    try:
+        yield
+    finally:
+        timer.cancel()
 
 
 def _find_own_service(vault, on_silent, takes_fixed=False):
@@ -598,10 +627,11 @@ def _ask_recorded_service():
     record = _read_record()
     if record is None:
         return None, None
-    state, challenge = reviewserve.wait_for_service(record, SILENT_SECONDS,
+    state, challenge = reviewserve.wait_for_service(record, MACHINE_SECONDS,
                                                     lambda info, answered: _is_service_process(info["pid"]))
     if state == reviewserve.SILENT:
-        raise _Silent(f"the review service, process {record['pid']}, does not answer on port {record['port']}")
+        raise _Silent(f"the review service, process {record['pid']}, did not answer on port {record['port']} for "
+                      f"{MACHINE_SECONDS} s")
     return record, challenge
 
 
@@ -774,7 +804,7 @@ def restart():
     # The binary is tried before the lock, which other sends wait for.
     why = _check_copy()
     try:
-        with reviewserve.hold_file_lock(find_compass_home() / LOCK_NAME, LOCK_SECONDS):
+        with _tell_wait(), reviewserve.hold_file_lock(find_compass_home() / LOCK_NAME, LOCK_SECONDS):
             service, challenge = _ask_recorded_service()
             if challenge is not None:
                 if why:
@@ -899,7 +929,8 @@ def read_home_list():
     # A service that was replaced meanwhile leaves its request to the next one.
     for _ in range(2):
         try:
-            service, _ = _reach_service()
+            with _tell_wait():
+                service, _ = _reach_service()
         except (_NoService, OSError, RuntimeError) as error:
             why = str(error)
             break
@@ -998,19 +1029,28 @@ def _was_replaced(service):
 def _attach(vault, on_silent):
     """Attach the project of `vault` to the machine's service and return its
     `serve.json`; `_NoService` when it is not attached."""
-    give_up = None
+    busy = give_up = None
     while True:
         try:
             return _attach_once(vault, on_silent)
         except _Again as why:
-            give_up = give_up or time.monotonic() + BUSY_SECONDS
+            # Each service has its own time: the next one may have taken long to start.
+            if why.pid != busy:
+                busy, give_up = why.pid, time.monotonic() + BUSY_SECONDS
             if time.monotonic() > give_up:
                 raise _NoService(f"{why} for {BUSY_SECONDS} s") from why
             time.sleep(0.2)
 
 
+def _refuse_attach(service, why, is_busy):
+    """What is raised for an attach that `service` did not take: `_Again` when it
+    can take the next one (`is_busy`) or was replaced, else `_NoService`."""
+    return _Again(why, service["pid"]) if is_busy or _was_replaced(service) else _NoService(why)
+
+
 def _attach_once(vault, on_silent):
-    """`_attach`, with `_Again` for a service that is ending or was replaced."""
+    """`_attach`, with `_Again` for a service that is ending, was replaced, or runs
+    and dropped the attach or its project."""
     import reviewserve
 
     begun, repeats = None, 2
@@ -1018,7 +1058,8 @@ def _attach_once(vault, on_silent):
         service, challenge = _reach_service()
         if not challenge:
             raise _NoService(f"the review service on port {service['port']} gives no challenge")
-        begun = begun or time.monotonic()
+        sent = time.monotonic()
+        begun = begun or sent
         answer = reviewserve.post_call(service, "attach", {"vault": os.path.abspath(vault)}, challenge,
                                        ATTACH_SECONDS)
         if answer is not None and answer[0] == 409:
@@ -1027,11 +1068,16 @@ def _attach_once(vault, on_silent):
             if own is not None:
                 return own
         if answer is None or answer[0] != 200:
-            refused = f"the review service on port {service['port']} " + (
-                "dropped the attach" if answer is None else f"answered the attach with {answer[0]}")
             busy = answer is not None and answer[0] == 503
-            raise (_Again if busy or _was_replaced(service) else _NoService)(refused)
-        info = reviewserve.read_info(vault)
+            if answer is not None:
+                refused = f"answered the attach with {answer[0]}"
+            elif time.monotonic() - sent >= ATTACH_SECONDS:
+                refused = f"did not answer the attach within {ATTACH_SECONDS} s"
+            else:
+                refused, busy = "dropped the attach", _is_service_process(service["pid"])
+            raise _refuse_attach(service, f"the review service on port {service['port']} {refused}", busy)
+        # A scan can hold the file that the service has just written.
+        info = reviewserve.read_info(vault, waits=True)
         # A service that bound meanwhile wrote over `serve.json`: an attach writes it again.
         if info is None or info["pid"] == service["pid"] or not repeats:
             break
@@ -1039,13 +1085,13 @@ def _attach_once(vault, on_silent):
     if info is None:
         state = reviewserve.ABSENT
     elif info["pid"] == service["pid"]:
-        left = max(0, min(AFTER_ATTACH_SECONDS, begun + ATTACH_SECONDS - time.monotonic()))
+        left = max(0, begun + ATTACH_SECONDS - time.monotonic())
         state = reviewserve.wait_for_service(info, left, may_be_service, ping_past_end=False)[0]
     else:
         state = reviewserve.wait_for_service(info, SILENT_SECONDS, may_be_service)[0]
     if state == reviewserve.ABSENT:
-        why = "the project was attached and no service proves the secret of its serve.json"
-        raise (_Again if _was_replaced(service) else _NoService)(why)
+        raise _refuse_attach(service, "the project was attached and no service proves the secret of its serve.json",
+                             _is_service_process(service["pid"]))
     if state == reviewserve.SILENT:
         silent = f"process {info['pid']} does not answer on port {info['port']}"
         if info["pid"] == service["pid"]:
@@ -1121,16 +1167,18 @@ def _wait_for_record(child):
     when neither happens in time."""
     import reviewserve
 
-    # An antivirus can take this long to scan a new binary before it first runs.
     deadline = time.monotonic() + reviewserve.DETACH_SECONDS
     while child.poll() is None:
         record = _read_record()
-        if record is not None and record["pid"] == child.pid:
+        is_recorded = record is not None and record["pid"] == child.pid
+        if is_recorded:
             challenge = reviewserve.ask_service_challenge(record)
             if challenge is not None:
                 return record, challenge
         if time.monotonic() > deadline:
-            raise _NoService(f"the review service gave no record within {reviewserve.DETACH_SECONDS} s")
+            raise _NoService(f"the review service, process {child.pid}, started and "
+                             + (f"did not answer on port {record['port']}" if is_recorded else "gave no record")
+                             + f" within {reviewserve.DETACH_SECONDS} s")
         time.sleep(0.02)
     return None
 
