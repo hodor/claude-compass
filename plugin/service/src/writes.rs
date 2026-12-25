@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fs, mem};
 
 use crate::assets::Assets;
-use crate::locks::{Fault, LOCK_TIME, REST, TRIES, is_held, name_of, refusal, take_turn, write_new, write_whole};
+use crate::locks::{Fault, LOCK_TIME, REST, TRIES, name_of, refusal, take_turn, write_new, write_whole};
 use crate::pages::UNLISTED;
 use crate::pytext::read_number;
 use crate::pyvalue::{self, Form, Members, Value, codes, dumps, loads_strict, write_string};
@@ -22,8 +22,8 @@ use crate::server::Answer;
 use crate::session::{Mark, Page, hold_within, is_true, is_view, message_key, page_ids};
 use crate::status::read_moment;
 use crate::waiting::{
-    Listing, Project, Reader, Request, Verdict, beside, holds_notes, join_words, read_object as read_file, strip,
-    word_missing, word_unread,
+    Listing, Project, Reader, Request, Verdict, beside, holds_notes, is_absence, join_words, read_object as read_file,
+    strip, word_missing, word_unread,
 };
 use crate::{fault, order, record};
 
@@ -241,6 +241,7 @@ fn is_too_deep(text: &str) -> bool {
 
 /// The value that the bytes of a body hold.
 fn read_body(body: Vec<u8>) -> Result<Value, Fault> {
+    fault::pause();
     let text = std::str::from_utf8(&body).ok().filter(|text| !is_too_deep(text));
     text.and_then(loads_strict).ok_or_else(|| refusal(400, "the body is not JSON"))
 }
@@ -292,6 +293,7 @@ fn refuse_not_whole(path: &Path) -> Fault {
 fn read_notes(path: &Path) -> Result<Option<Value>, Fault> {
     fault::tick();
     if !path.try_exists()? {
+        fault::pause();
         return Ok(None);
     }
     for left in (0..TRIES).rev() {
@@ -332,8 +334,8 @@ fn change_notes(
     fault::pause();
     match held {
         Ok(held) if held == text.as_bytes() => Ok(()),
-        // It is stored, whether or not another program lets it be read back.
-        Err(error) if is_held(&error) => Ok(()),
+        // It is stored, whether or not it can be read back.
+        Err(error) if !is_absence(&error) => Ok(()),
         _ => read_notes(&path)?.map(drop).ok_or_else(|| refuse_not_whole(&path)),
     }
 }

@@ -149,6 +149,7 @@ pub fn take_turn(path: &Path) -> Result<Turn, Fault> {
     let lock = with_end(path, ".lock");
     let until = Instant::now() + LOCK_TIME;
     loop {
+        fault::check_wanted()?;
         fault::tick();
         match OpenOptions::new().write(true).create_new(true).open(&lock) {
             Ok(_) => {

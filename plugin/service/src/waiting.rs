@@ -1735,6 +1735,7 @@ impl<'a> Reader<'a> {
                 Err(error) if is_absence(&error) || path.is_dir() => return Ok(None),
                 read => read?,
             };
+            fault::pause();
             let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n").replace('\r', "\n");
             Ok(Some(list_answer_ids(&text)))
         };

@@ -184,8 +184,18 @@ pub fn pause() {
 /// Goes before the first write of a post, and may go before each. An error when
 /// its waiter gave it up: it must write nothing then.
 pub fn claim() -> io::Result<()> {
-    let is_mine = progress().is_none_or(|progress| progress.move_to(CLAIMED));
-    if is_mine { Ok(()) } else { Err(io::Error::other("the request was answered as refused")) }
+    go_on_if(|progress| progress.move_to(CLAIMED))
+}
+
+/// An error when the waiter of this thread's post gave it up: it has nothing to
+/// wait for any more.
+pub fn check_wanted() -> io::Result<()> {
+    go_on_if(|progress| progress.stage.load(Ordering::Acquire) != GIVEN_UP)
+}
+
+fn go_on_if(may: fn(&Progress) -> bool) -> io::Result<()> {
+    let may = progress().is_none_or(|progress| may(&progress));
+    if may { Ok(()) } else { Err(io::Error::other("the request was answered as refused")) }
 }
 
 /// Says that the thread with the place `own` in `reads` starts a read, or with
@@ -530,10 +540,15 @@ pub mod inject {
 
     /// `bytes` are about to be written to `file`, opened from `path`. The file
     /// `fault-full` of its folder holds how many more are written whole there; at
-    /// 0 the first half of `bytes` is written and the disk is full.
+    /// 0 the first half of `bytes` is written and the disk is full. The file
+    /// `fault-hang` holds for how many milliseconds the disk does not answer.
     pub fn at_write(path: &Path, file: &mut File, bytes: &[u8]) -> io::Result<()> {
+        let read = |marker: &Path| fs::read_to_string(marker).ok()?.parse::<u32>().ok();
+        if let Some(time) = read(&path.with_file_name("fault-hang")) {
+            thread::sleep(Duration::from_millis(time.into()));
+        }
         let marker = path.with_file_name("fault-full");
-        let Some(left) = fs::read_to_string(&marker).ok().and_then(|text| text.parse::<u32>().ok()) else {
+        let Some(left) = read(&marker) else {
             return Ok(());
         };
         if left > 0 {
@@ -680,7 +695,10 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use super::{Progress, READ_LIMIT, RESTING, claim, ends_process, follow, now_ms, pause, rest, tick, tick_beside};
+    use super::{
+        Progress, READ_LIMIT, RESTING, check_wanted, claim, ends_process, follow, now_ms, pause, rest, tick,
+        tick_beside,
+    };
 
     #[test]
     fn a_post_is_claimed_or_given_up_and_never_both() {
@@ -690,7 +708,7 @@ mod tests {
             let held = Arc::clone(&progress);
             let thread = std::thread::spawn(move || {
                 follow(held);
-                [claim().is_ok(), claim().is_ok()]
+                [claim().is_ok(), check_wanted().is_ok()]
             });
             let is_given_up = progress.give_up();
             assert_eq!(thread.join().unwrap(), [!is_given_up; 2]);

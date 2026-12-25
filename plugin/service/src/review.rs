@@ -7,10 +7,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::order;
 use crate::pytext::{is_word, read_number, unescape};
 use crate::pyvalue::{self, Members, Value};
 use crate::waiting::{REQUEST, REVISE_SECONDS, Reader, Request, Standing, Verdict, beside, stamp_of, stem_of, strip};
+use crate::{fault, order};
 
 /// The choice of a question that is explained in words.
 const OTHER: &str = "other";
@@ -37,6 +37,7 @@ impl Reader<'_> {
     pub fn find(&mut self, id: &str) -> Result<(String, Arc<Request>), Option<String>> {
         let name = format!("{id}{REQUEST}");
         let Some(request) = self.request(&name) else {
+            fault::tick();
             let is_there = self.review.join(&name).exists();
             return Err(is_there.then(|| self.unread.clone().unwrap_or(name)));
         };

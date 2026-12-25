@@ -20,6 +20,9 @@ const FOR_ONE: usize = 8;
 /// The most posts of the process that run at once.
 const FOR_ALL: usize = 32;
 
+/// How long a write that hangs keeps the process from its end.
+const WRITE_WAIT: Duration = Duration::from_secs(30);
+
 /// A post that runs.
 struct Post {
     serial: u64,
@@ -29,6 +32,17 @@ struct Post {
     progress: Arc<Progress>,
     /// Whether a read of it is over its limit.
     stalled: bool,
+}
+
+impl Post {
+    /// How long the end of the process still waits for a post over its limit, zero
+    /// for one that nobody waits for.
+    fn wait_left(&self) -> Duration {
+        match self.token {
+            Some(_) => WRITE_WAIT.saturating_sub(self.progress.read_time()),
+            None => Duration::ZERO,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -91,9 +105,14 @@ impl Posts {
         Some(self.running.remove(at).token)
     }
 
-    /// How long until the read of a post is over its limit, zero once one is.
+    /// How long until the read of a post is over its limit, zero once one is, or
+    /// until one that writes is waited for no longer.
     pub fn time_left(&self) -> Option<Duration> {
-        self.running.iter().filter(|post| !post.stalled).map(|post| post.progress.time_left()).min()
+        let left = |post: &Post| match post.stalled {
+            false => Some(post.progress.time_left()),
+            true => Some(post.wait_left()).filter(|left| !left.is_zero()),
+        };
+        self.running.iter().filter_map(left).min()
     }
 
     /// Marks the posts whose read is over its limit, and returns the project of
@@ -129,8 +148,8 @@ impl Posts {
     }
 
     /// Whether a post is at work, or waits for its turn. One whose folder does
-    /// not answer is not waited for.
+    /// not answer is waited for while it writes, for `WRITE_WAIT` at most.
     pub fn is_busy(&self) -> bool {
-        !self.queue.is_empty() || self.running.iter().any(|post| !post.stalled)
+        !self.queue.is_empty() || self.running.iter().any(|post| !post.stalled || !post.wait_left().is_zero())
     }
 }
