@@ -33,6 +33,7 @@ from tests.test_review_machine_faults import block, fault_build  # noqa: E402,F4
 from tests.test_review_serve import free_start_port, token_for  # noqa: E402
 from tests.test_review_serve_projects import proves, wait_until  # noqa: E402
 from tests.test_reviewhome import (  # noqa: E402
+    BENCH,
     COMPASS,
     HOUR,
     NO_WINDOW,
@@ -49,6 +50,7 @@ from tests.test_reviewhome import (  # noqa: E402
     waiting_ids,
     write_done,
 )
+from tests.test_service_build import read_linux_counters, read_windows_counters  # noqa: E402
 
 WINDOWS_ONLY = pytest.mark.skipif(sys.platform != "win32", reason="only Windows refuses to open a file held by another")
 
@@ -364,6 +366,24 @@ def test_a_panic_in_one_project_leaves_the_others_listed(machine, fault_build):
     finally:
         child.kill()
         child.wait(10)
+
+
+@pytest.mark.skipif(sys.platform not in ("win32", "linux"), reason="process counters are read on Windows and Linux")
+def test_a_page_opened_first_keeps_the_service_under_10_mb(machine):
+    """Adversarial where: the page is what has every project read, and each review
+    file stays in memory as it was parsed for as long as the page is open."""
+    manifest = BENCH / "manifest.json"
+    if not manifest.is_file():
+        pytest.skip(f"the bench projects are not on this machine: {manifest} is missing")
+    folders = [Path(project["path"]) for project in json.loads(manifest.read_text(encoding="utf-8"))["projects"]]
+    for folder in folders:
+        reviewprojects.add(folder / ".compass")
+    machine.start(machine.project("seed"))
+    page = machine.open_stream()
+    assert page.wait_for(lambda listed: all(entry["state"] == "present" for entry in listed["projects"]), 60)
+    time.sleep(3)
+    private, _ = (read_windows_counters if sys.platform == "win32" else read_linux_counters)(machine.pid)
+    assert private <= 10_000_000, f"{private / 1e6:.1f} MB private with a page open"
 
 
 @WINDOWS_ONLY
