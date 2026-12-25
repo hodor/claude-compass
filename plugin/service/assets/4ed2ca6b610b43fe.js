@@ -4368,7 +4368,11 @@
     }, wait);
     fetch(link.frame.getAttribute("src") + "/events", { cache: "no-store" }).then(function (response) {
       if (response.body) response.body.cancel();
-      if ([403, 404, 410].indexOf(response.status) >= 0 && link.source === source) close(link);
+      if ([403, 404, 410].indexOf(response.status) < 0 || link.source !== source) return;
+      close(link);
+      // The service answers: only a post that is not stored is still a reason for the box of the page.
+      link.away = link.failed.length > 0 || link.asking !== null;
+      notice(link);
     }, function () {});
   }
   function listen(link, served, view) {
@@ -4420,6 +4424,7 @@
       }).then(function (there) {
         if (!link.away || link.asking !== timer) return;
         if (!there) return askLater(link, Math.min(LONGEST_WAIT, wait * 2));
+        stopAsking(link);
         link.away = false;
         notice(link);
         if (link.changed) reloadWhenSaved(link);
