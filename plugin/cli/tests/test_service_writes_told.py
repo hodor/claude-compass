@@ -1,8 +1,9 @@
 """What a person is told about a save, against what the review's files then hold,
 asked of the Python and of the Rust service.
 
-Adversarial themes: a write that goes on after the page was told it failed, and a
-review closed over words that could not be read.
+Adversarial themes: a write that goes on after the page was told it failed, a
+review closed over words that could not be read, and a verdict changed on a review
+that a newer one replaced.
 """
 
 import hashlib
@@ -74,3 +75,18 @@ def test_a_finish_over_a_torn_notes_file_closes_nothing(open_side, project, posi
     before = files_of(side, rid)
     answer = side.ask("POST", side.bar(rid, "/done"), {})
     assert (answer.status, files_of(side, rid)) == (409, before)
+
+
+@pytest.mark.parametrize("is_listed_later, status", [(False, 200), (True, 409)], ids=["newest", "listed later"])
+def test_a_verdict_changes_only_while_no_newer_review_lists_its_document(open_side, project, is_listed_later, status):
+    """Adversarial where: a page left open changes the verdict of a document that a
+    newer review asks about, so the document holds two current verdicts."""
+    names = [project.page(name, text=RECORD) for name in ("a.md", "b.md")]
+    rid = project.request(1, names, revisable=True)
+    project.answer(rid, "verdict.0", index=0)
+    if is_listed_later:
+        project.request(2, names[:1], revisable=True)
+    side = open_side(project.folder)
+    before = files_of(side, rid)
+    answer = side.ask("POST", side.bar(rid, "/verdict"), {"document": 0, "verdict": "changes", "note": "shorter"})
+    assert (answer.status, files_of(side, rid) == before) == (status, is_listed_later), answer.body
