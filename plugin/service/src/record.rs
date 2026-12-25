@@ -267,9 +267,11 @@ fn open_unchanged(path: &Path, base: &str) -> Result<File, Fault> {
         let file = opened.insert(OpenOptions::new().read(true).write(true).open(path)?);
         let mut part = [0; 4096];
         loop {
-            match file.read(&mut part)? {
-                0 => return Ok(()),
-                count => hash.update(&part[..count]),
+            match file.read(&mut part) {
+                Ok(0) => return Ok(()),
+                Ok(count) => hash.update(&part[..count]),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
             }
         }
     });

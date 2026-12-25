@@ -416,7 +416,7 @@ fn copy(value: &Value) -> Value {
 /// Adds to `messages` those of `others` that it does not hold, and puts all but
 /// the ones that `removed` names in the order of their times.
 fn merge_messages(messages: &mut Vec<Value>, others: &[Value], removed: &HashSet<Mark>) {
-    let mut seen = HashSet::new();
+    let (mut seen, mut timed) = (HashSet::new(), Vec::new());
     for message in mem::take(messages) {
         if matches!(message, Value::Dict(_)) {
             let key = message_key(&message);
@@ -425,17 +425,18 @@ fn merge_messages(messages: &mut Vec<Value>, others: &[Value], removed: &HashSet
             }
             seen.insert(key);
         }
-        messages.push(message);
+        timed.push((read_time(&message), message));
     }
     for message in others {
         if matches!(message, Value::Dict(_)) {
             let key = message_key(message);
             if !removed.contains(&key) && seen.insert(key) {
-                messages.push(copy(message));
+                timed.push((read_time(message), copy(message)));
             }
         }
     }
-    order::sort_by(messages, |one, other| read_time(one).cmp(&read_time(other)));
+    order::sort_by(&mut timed, |(one, _), (other, _)| one.cmp(other));
+    timed.into_iter().for_each(|(_, message)| messages.push(message));
 }
 
 /// The messages that the notes name as removed, each once as its author and its
@@ -608,8 +609,6 @@ impl<'a> Origin<'a> {
 struct Names<'a> {
     origin: &'a Origin<'a>,
     ids: Members,
-    /// Whether `ids` are other ones than the file holds.
-    is_changed: bool,
     /// The ids in the file of the notes that the other loads made, for a page that
     /// does not say what it was loaded with.
     made: Places,
@@ -617,7 +616,7 @@ struct Names<'a> {
 
 impl<'a> Names<'a> {
     fn read(body: &Members, origin: &'a Origin<'a>) -> Self {
-        let mut names = Self { origin, ids: Members::default(), is_changed: false, made: Places::new() };
+        let mut names = Self { origin, ids: Members::default(), made: Places::new() };
         if let Some(Value::Dict(pages)) = body.get("page_ids") {
             for (view, _) in pages.iter() {
                 for (id, file_id) in page_ids(body.get("page_ids"), view) {
@@ -632,21 +631,17 @@ impl<'a> Names<'a> {
         names
     }
 
-    fn give(&mut self, id: &str, file_id: &str) {
-        self.is_changed = true;
-        set_text(&mut self.ids, id, file_id);
-    }
-
     /// Puts the ids in `body` when they changed. The load that they changed for
     /// is the last of those held. Of the ones before the last `PAGES_KEPT` those
     /// with a note that holds no message stay: nothing else tells whose it is.
     fn keep(self, body: &mut Members) {
-        if !self.is_changed {
+        let ids = Value::Dict(self.ids);
+        if Value::Dict(Self::read(body, self.origin).ids).equals(&ids) {
             return;
         }
         let mut pages = take_object(body, "page_ids");
         pages.remove(self.origin.view);
-        set(&mut pages, self.origin.view, Value::Dict(self.ids));
+        set(&mut pages, self.origin.view, ids);
         let mut extra = pages.len().saturating_sub(PAGES_KEPT);
         if extra > 0 {
             let mut bare = Places::new();
@@ -687,7 +682,6 @@ impl<'a> Names<'a> {
             if let Some([Some(one), Some(other)]) = have.map(|have| find_firsts(have, note))
                 && one != other
             {
-                self.is_changed = true;
                 self.ids.remove(id);
             }
         }
@@ -765,7 +759,7 @@ impl<'a> Names<'a> {
         for (at, (id, copies)) in unnamed.iter().enumerate() {
             if own[at] {
                 if is_told && !self.is_loaded(id) {
-                    self.give(id, id);
+                    set_text(&mut self.ids, id, id);
                 }
                 continue;
             }
@@ -774,7 +768,7 @@ impl<'a> Names<'a> {
             let by_mark = || find_free(&named, &used, Some(&self.made), note, is_same_empty_mark);
             if let Some(file_id) = by_words.or_else(|| if is_told { None } else { by_mark() }) {
                 add(&mut used, file_id, 0);
-                self.give(id, file_id);
+                set_text(&mut self.ids, id, file_id);
                 continue;
             }
             loop {
@@ -782,7 +776,7 @@ impl<'a> Names<'a> {
                 number = number.wrapping_add(1);
                 let file_id = format!("n{number}");
                 if add(&mut taken, &file_id, 0) {
-                    self.give(id, &file_id);
+                    set_text(&mut self.ids, id, &file_id);
                     break;
                 }
             }
@@ -1559,7 +1553,7 @@ mod tests {
             copies: &[],
             changed: None,
         };
-        let mut names = Names { origin: &origin, ids: Members::default(), is_changed: false, made: Places::new() };
+        let mut names = Names { origin: &origin, ids: Members::default(), made: Places::new() };
         for (id, file_id) in ids {
             set_text(&mut names.ids, id, file_id);
         }
@@ -1644,9 +1638,7 @@ mod tests {
         let note = |body: &mut Members, view: &str, id: &str| {
             let origin = Origin { view, loaded: None, copies: &[], changed: None };
             let mut names = Names::read(body, &origin);
-            if names.get(id) != Some("n9") {
-                names.give(id, "n9");
-            }
+            set_text(&mut names.ids, id, "n9");
             names.keep(body);
         };
         let views = |body: &Members| match body.get("page_ids") {
@@ -1664,6 +1656,19 @@ mod tests {
         let origin = Origin { view: "loadnumber0", loaded: None, copies: &[], changed: None };
         let names = Names::read(&body, &origin);
         assert_eq!((names.get("n1"), names.get("n2"), names.get("n3")), (Some("n7"), None, Some("n9")));
+    }
+
+    #[test]
+    fn ids_that_come_out_as_the_file_has_them_leave_it_as_it_is() {
+        let text = r#"{"page_ids": {"": {"n2": "n1", "n5": "n6"}, "loadnumber1": {"n1": "n2"}}}"#;
+        let mut body = make_members(text);
+        let origin = Origin { view: "", loaded: None, copies: &[], changed: None };
+        let mut names = Names::read(&body, &origin);
+        // The first note of an id tells that the words are others, the last one has them.
+        names.claim(&[make_note("n1", 1), make_note("n1", 2), make_note("n2", 3)], &[&make_note("n2", 2)]);
+        assert_eq!((names.get("n2"), names.get("n5")), (Some("n1"), Some("n6")));
+        names.keep(&mut body);
+        assert_eq!(dumps(&Value::Dict(body), Form::Line).as_deref(), Some(text));
     }
 
     #[test]
