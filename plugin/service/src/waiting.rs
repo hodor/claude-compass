@@ -22,6 +22,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fs, io};
 
 use crate::fault::{self, Context};
+use crate::locks::{REST, TRIES, is_held};
 use crate::order;
 use crate::project::STACK;
 use crate::pypath::{self, Resolver, plain};
@@ -134,6 +135,7 @@ impl Meta {
     }
 
     /// The time, in seconds since the epoch.
+    #[inline(never)]
     pub fn seconds(self) -> f64 {
         self.mtime_ns as f64 / 1e9
     }
@@ -526,7 +528,7 @@ pub fn split_extension(name: &str) -> (&str, &str) {
 
 /// The parsed object at `path`, or None when absent or not a whole JSON object.
 /// An error for a file that is there and cannot be read now.
-fn read_object(path: &Path) -> io::Result<Option<Value>> {
+pub fn read_object(path: &Path) -> io::Result<Option<Value>> {
     fault::tick();
     fault::inject::at_read(path);
     let bytes = match fs::read(path) {
@@ -535,6 +537,17 @@ fn read_object(path: &Path) -> io::Result<Option<Value>> {
     };
     let text = std::str::from_utf8(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes));
     Ok(text.ok().and_then(pyvalue::loads).filter(|value| matches!(value, Value::Dict(_))))
+}
+
+/// Whether `name` is `<id>.notes.<i>.json`.
+fn is_notes_file(name: &str) -> bool {
+    let numbered = name.strip_suffix(".json").and_then(|name| name.rsplit_once(".notes."));
+    numbered.is_some_and(|(_, number)| read_number(number).is_some())
+}
+
+/// Whether `body` is what a notes file holds, an object with a `notes` list.
+pub fn holds_notes(body: &Value) -> bool {
+    body.get("notes").and_then(Value::as_list).is_some()
 }
 
 /// What was read of one file.
@@ -636,10 +649,22 @@ pub enum Standing {
     Over,
 }
 
+/// What a request is told that needs a file which cannot be read, for the reason
+/// `why`.
+pub fn word_unread(why: &str) -> String {
+    format!("A file of this review cannot be read now. Try again. ({why})")
+}
+
+/// The status and the words of the answer to a request for a review that
+/// `Reader::find` did not find, for the reason `why`.
+pub fn word_missing(why: Option<String>) -> (u16, String) {
+    why.map_or_else(|| (404, "no such review".to_string()), |why| (409, word_unread(&why)))
+}
+
 /// Why the page of a review is not to be opened.
 pub enum NoPage {
-    /// No request file names the review.
-    Unknown,
+    /// The review was not found, for the reason that `Reader::find` gives.
+    Missing(Option<String>),
     /// The review is over.
     Over,
     /// The place of the document in the request is not written as a number.
@@ -791,6 +816,9 @@ impl Project {
             is_later_unknown: false,
             is_later_unread: false,
             asks_later: false,
+            is_deciding: false,
+            unread: None,
+            waited: None,
         }
     }
 
@@ -884,7 +912,10 @@ impl Project {
     pub fn open_page(&mut self, id: &str, position: &str) -> Result<Option<PathBuf>, NoPage> {
         let listing = self.list_folder().unwrap_or_else(|_| self.list_request(id));
         let mut reader = self.read(&listing).in_any_case().for_one();
-        let (name, request) = reader.find(id).ok_or(NoPage::Unknown)?;
+        // A held request is waited for, once for a page.
+        reader.decide(true);
+        let (name, request) = reader.find(id).map_err(NoPage::Missing)?;
+        reader.decide(false);
         // With a file that cannot be read now, nothing says that it is over.
         if reader.has_ended(&name) && reader.is_whole {
             return Err(NoPage::Over);
@@ -977,6 +1008,14 @@ pub struct Reader<'a> {
     pub is_later_unread: bool,
     /// Whether the later requests were asked for.
     pub asks_later: bool,
+    /// Whether what is read is for a decision: a file that is held, or a notes
+    /// file that is not whole, is then read again for a second.
+    is_deciding: bool,
+    /// Why a file could not be read for the decision, None while each could.
+    pub unread: Option<String>,
+    /// Why the decision waited for a file, None while it did not. The folder may
+    /// hold other files by then than the listing says.
+    pub waited: Option<String>,
 }
 
 /// The newest stamps of the requests that list one document.
@@ -1032,41 +1071,92 @@ impl<'a> Reader<'a> {
     /// What `read` makes of the file at `path`, which `shelf` holds as `key`, None
     /// for a file that is not there or not whole. It is read when `meta` is not the
     /// one it was read with, or is None. While another program keeps the file from
-    /// being read, it is what the file held when it was read before.
+    /// being read, it is what the file held when it was read before, and `unread`
+    /// refuses the decision that it was read for.
     fn keep<K: Eq + Hash, T>(
         &mut self,
         shelf: &Shelf<K, T>,
         key: K,
         path: &Path,
         meta: Option<Meta>,
-        read: impl FnOnce(&Path) -> io::Result<Option<T>>,
+        read: &dyn Fn(&Path) -> io::Result<Option<T>>,
     ) -> Option<Arc<T>> {
         let held = shelf.lock().get(&key).map(|held| (held.meta, held.reading, Arc::clone(&held.value)));
-        if let Some((_, reading, value)) = held.as_ref().filter(|(held, reading, _)| {
-            meta.is_some() && *held == meta && (*reading == SETTLED || *reading == self.number)
-        }) {
-            self.is_recent |= *reading != SETTLED;
-            return Some(Arc::clone(value));
+        if held.as_ref().is_some_and(|(held, reading, _)| self.is_current(*held, *reading, meta)) {
+            return held.map(|(_, _, value)| value);
         }
         let is_settled = meta.is_some_and(Meta::is_settled);
         self.is_recent |= meta.is_some() && !is_settled;
         let forgets = self.cache.forgets.load(Relaxed);
-        let Ok(value) = read(path) else {
+        let mut value = None;
+        let done = self.settle(path, &mut || {
+            value = read(path)?;
+            Ok(value.is_some())
+        });
+        if done.is_err() {
             self.is_whole = false;
             self.is_unknown |= held.is_none();
             return held.map(|(_, _, value)| value);
-        };
+        }
         let value = value.map(Arc::new);
-        let former = if let Some(value) = &value {
-            let mut held = shelf.lock();
-            let is_settled = is_settled && forgets == self.cache.forgets.load(Relaxed);
-            let reading = if is_settled { SETTLED } else { self.number };
-            held.insert(key, Held { meta, reading, value: Arc::clone(value) })
-        } else {
-            shelf.lock().remove(&key)
+        let mut kept = shelf.lock();
+        let former = match &value {
+            Some(value) => {
+                let is_settled = is_settled && forgets == self.cache.forgets.load(Relaxed);
+                let reading = if is_settled { SETTLED } else { self.number };
+                kept.insert(key, Held { meta, reading, value: Arc::clone(value) })
+            }
+            None => kept.remove(&key),
         };
+        drop(kept);
         shelf.is_replaced.fetch_or(former.is_some(), Relaxed);
         value
+    }
+
+    /// Whether what was read in the reading `reading` of a file that was `held`
+    /// then counts for the file that is `meta` now.
+    fn is_current(&mut self, held: Option<Meta>, reading: u64, meta: Option<Meta>) -> bool {
+        let is_current = meta.is_some() && held == meta && (reading == SETTLED || reading == self.number);
+        self.is_recent |= is_current && reading != SETTLED;
+        is_current
+    }
+
+    /// Runs `read`, which reads the file at `path` and says whether it found
+    /// anything. For a decision it runs again for a second while it gives an error
+    /// or finds nothing in a notes file; `unread` then says so.
+    pub fn settle(&mut self, path: &Path, read: &mut dyn FnMut() -> io::Result<bool>) -> io::Result<()> {
+        // One such file is enough to decide nothing.
+        let mut left = if self.is_deciding && self.unread.is_none() { TRIES } else { 1 };
+        loop {
+            let found = read();
+            if !self.is_deciding {
+                return found.map(drop);
+            }
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let why = match &found {
+                Err(_) | Ok(false) if is_notes_file(&name) => "is absent or not yet whole",
+                Err(error) if is_held(error) => "is held open by another process",
+                Err(_) => "is there and gives an error",
+                Ok(_) => return Ok(()),
+            };
+            self.waited.get_or_insert_with(|| format!("{name} {why}"));
+            left -= 1;
+            if left == 0 {
+                self.unread.get_or_insert_with(|| format!("{name} {why}"));
+                return found.map(drop);
+            }
+            fault::rest(REST);
+        }
+    }
+
+    /// Reads for a decision from here on, or no longer. The newer requests are
+    /// looked for again where a file could not be read: a request that was held is
+    /// not in the index.
+    pub fn decide(&mut self, is_deciding: bool) {
+        self.is_deciding = is_deciding;
+        if !self.is_whole {
+            self.later = None;
+        }
     }
 
     /// Begins with another review: what its files are is noted from here on.
@@ -1112,7 +1202,7 @@ impl<'a> Reader<'a> {
         let path = self.review.join(to_os(name));
         let meta = self.look_at(name, &path)?;
         let read = |path: &Path| read_object(path).map(|body| body.map(Request::parse));
-        self.keep(&self.cache.requests, fold(name).into_owned(), &path, Some(meta), read)
+        self.keep(&self.cache.requests, fold(name).into_owned(), &path, Some(meta), &read)
     }
 
     /// The JSON object in the file `name`, None for one that is not there or is
@@ -1120,13 +1210,18 @@ impl<'a> Reader<'a> {
     pub fn object(&mut self, name: &str) -> Option<Arc<Value>> {
         let path = self.review.join(to_os(name));
         let meta = self.look_at(name, &path)?;
-        self.keep(&self.cache.objects, fold(name).into_owned(), &path, Some(meta), read_object)
+        let key = fold(name).into_owned();
+        let is_notes = self.is_deciding && is_notes_file(name);
+        // A notes file that was not whole is read again whatever its time says.
+        let is_torn = is_notes && self.cache.objects.lock().get(&key).is_some_and(|held| !holds_notes(&held.value));
+        let read = |path: &Path| Ok(read_object(path)?.filter(|body| !is_notes || holds_notes(body)));
+        self.keep(&self.cache.objects, key, &path, Some(meta).filter(|_| !is_torn), &read)
     }
 
     /// The record of the last turn of `session` in the file at `path`, None for one
     /// that is not there or is not whole.
     pub fn turn_record(&mut self, session: &str, path: &Path) -> Option<Arc<Value>> {
-        let record = self.keep(&self.cache.turns, session.to_string(), path, None, read_object);
+        let record = self.keep(&self.cache.turns, session.to_string(), path, None, &read_object);
         if self.cache.turns.len() > TURNS_HELD {
             self.cache.turns.retain(|held| held == session);
         }
@@ -1499,7 +1594,7 @@ impl<'a> Reader<'a> {
 
     /// Whether a request with a later stamp lists one of the documents at
     /// `positions`. A page to read is later only for a page to read.
-    fn listed_later(&mut self, name: &str, request: &Request, positions: &[usize]) -> bool {
+    pub fn listed_later(&mut self, name: &str, request: &Request, positions: &[usize]) -> bool {
         let keys = self.keys(request);
         let stamp = stamp_of(name);
         self.later_index(&stamp, &keys);
@@ -1642,7 +1737,7 @@ impl<'a> Reader<'a> {
             let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n").replace('\r', "\n");
             Ok(Some(list_answer_ids(&text)))
         };
-        self.keep(&self.cache.pages, path.clone(), &path, meta, read)
+        self.keep(&self.cache.pages, path.clone(), &path, meta, &read)
     }
 }
 
@@ -1768,7 +1863,7 @@ pub mod tests {
         assert!(project.list_folder().is_err() && project.list_open().is_err());
         assert!(project.read_waiting().is_err());
         assert!(project.open_page(ID, "0").is_ok(), "the request file says that the review is open");
-        assert!(matches!(project.open_page("other", "0"), Err(NoPage::Unknown)));
+        assert!(matches!(project.open_page("other", "0"), Err(NoPage::Missing(None))));
         drop(held);
         assert_eq!(project.list_open().unwrap().0.len(), 1);
         fs::remove_dir_all(&folder).unwrap();

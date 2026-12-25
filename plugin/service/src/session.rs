@@ -4,15 +4,15 @@
 //! place of a document in it, and both lanes take it by its mutex.
 #![allow(dead_code)]
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-use crate::fault;
 use crate::pyvalue::{Form, Value, dumps};
+use crate::{fault, order};
 
 /// The start of a SHA-256, by which two texts are told apart without keeping
 /// them.
@@ -49,11 +49,11 @@ pub fn is_true(value: &Value) -> bool {
 }
 
 /// What makes two messages one: the author and the time, else the whole.
-fn message_key(message: &Value) -> Mark {
+pub fn message_key(message: &Value) -> Mark {
     let part = |name| message.get(name).filter(|value| is_true(value));
     match (part("author"), part("at")) {
         (Some(author), Some(at)) => {
-            mark(&format!("[{}, {}]", dump(Some(author), Form::Line), dump(Some(at), Form::Line)))
+            mark(&format!("[{}, {}]", dump(Some(author), Form::Sorted), dump(Some(at), Form::Sorted)))
         }
         _ => mark(&dump(Some(message), Form::Sorted)),
     }
@@ -107,20 +107,32 @@ pub fn tour_key(body: Option<&Value>) -> Mark {
     mark(&format!("[{steps}, {:?}]", body.map(tour_plan).unwrap_or_default()))
 }
 
-/// The notes of the file as a page whose renamed notes are `id_map`, the page's
-/// id to the file's, knows them: a note under a renamed id carries the page's
-/// id, and one holding an id the page uses for another note is left out.
-pub fn frame_notes(id_map: &HashMap<String, String>, notes: Vec<Value>) -> Vec<Value> {
-    if id_map.is_empty() {
-        return notes;
-    }
-    let back: HashMap<&str, &str> = id_map.iter().map(|(page, file)| (file.as_str(), page.as_str())).collect();
+/// Whether `text` can name a page load: 8 to 40 letters and digits.
+pub fn is_view(text: &str) -> bool {
+    (8..=40).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+/// The page's id and the file's of each note that the page load `view` knows by
+/// an id of its own, as `pages`, the `page_ids` of a notes file, holds them.
+pub fn page_ids<'a>(pages: Option<&'a Value>, view: &str) -> Vec<(&'a str, &'a str)> {
+    let Some(Value::Dict(ids)) = pages.and_then(|pages| pages.get(view)) else {
+        return Vec::new();
+    };
+    ids.iter().filter_map(|(id, file_id)| Some((id.as_str(), file_id.as_str()?))).collect()
+}
+
+/// The `notes` of the file as a page knows them whose ids for them are `ids`, its
+/// own id and the file's: a note under a renamed id carries the page's id, and one
+/// holding an id the page uses for another note is left out.
+pub fn frame_notes(ids: &[(&str, &str)], notes: Vec<Value>) -> Vec<Value> {
+    let back: HashMap<&str, &str> = ids.iter().map(|&(page, file)| (file, page)).collect();
+    let own: HashSet<&str> = ids.iter().map(|&(page, _)| page).collect();
     let mut shown = Vec::with_capacity(notes.len());
     for mut note in notes {
         let id = id_of(&note).map(str::to_string);
         match (&mut note, id.as_deref().and_then(|id| back.get(id))) {
             (Value::Dict(members), Some(page)) => members.insert("id".to_string(), Value::Str(page.to_string())),
-            _ if id.is_some_and(|id| id_map.contains_key(&id)) => continue,
+            _ if id.is_some_and(|id| own.contains(id.as_str())) => continue,
             _ => {}
         }
         shown.push(note);
@@ -137,34 +149,36 @@ pub struct Proposal {
     at: String,
 }
 
-/// The move that each of `notes` proposes.
-pub fn proposals_of(notes: &[Value]) -> BTreeSet<Proposal> {
+/// The moves that `notes` propose, each once and in order.
+pub fn proposals_of(notes: &[Value]) -> Vec<Proposal> {
     let read = |note: &Value| {
         let proposal = note.get("proposal")?;
         let card = proposal.get("card_id")?.as_str()?.to_string();
         Some(Proposal { note: id_of(note)?.to_string(), card, at: dump(proposal.get("at"), Form::Line) })
     };
-    notes.iter().filter_map(read).collect()
+    let mut proposals: Vec<Proposal> = notes.iter().filter_map(read).collect();
+    order::sort(&mut proposals);
+    proposals.dedup();
+    proposals
 }
 
 /// One open page.
 pub struct Page {
-    /// The highest revision saved of the notes and of the draft.
+    /// The highest revision saved of the notes, and that of the draft of each note
+    /// by the page's id of it.
     pub notes_rev: Option<u64>,
-    pub draft_rev: Option<u64>,
+    pub draft_revs: Vec<(String, u64)>,
     /// The JSON of each note as the page last had it, by the page's id of it.
     pub base: HashMap<String, String>,
-    /// The file's id of each note that the page knows by another.
-    pub id_map: HashMap<String, String>,
     pub known: Known,
     /// The notes file as the page was served, None for one that was not there.
     pub text: Option<Mark>,
     /// The mark of its status, of its tour, and the moves it proposed.
     pub status: Mark,
     pub tour: Mark,
-    pub proposals: BTreeSet<Proposal>,
+    pub proposals: Vec<Proposal>,
     /// The answers of the page and their choices, once they are read.
-    pub fields: Option<Value>,
+    pub fields: Option<Arc<Value>>,
 }
 
 impl Page {
@@ -173,14 +187,13 @@ impl Page {
     pub fn new(text: Option<&str>, body: Option<&Value>) -> Self {
         let mut page = Self {
             notes_rev: None,
-            draft_rev: None,
+            draft_revs: Vec::new(),
             base: HashMap::new(),
-            id_map: HashMap::new(),
             known: Known::new(),
             text: text.map(mark),
             status: mark("null"),
             tour: tour_key(body.filter(|body| body.get("tour").is_some_and(|tour| tour.as_list().is_some()))),
-            proposals: BTreeSet::new(),
+            proposals: Vec::new(),
             fields: None,
         };
         if let Some(body) = body {
@@ -205,35 +218,90 @@ impl Page {
     }
 }
 
+impl Default for Page {
+    fn default() -> Self {
+        Self::new(None, None)
+    }
+}
+
+/// How many named loads of one document have a session.
+const VIEWS_HELD: usize = 16;
+
+/// The sessions of one document: that of the pages which give no name, and those
+/// of the loads that have one, the newest last.
+struct Loads {
+    review: String,
+    position: usize,
+    unnamed: Arc<Mutex<Page>>,
+    named: Vec<(String, Arc<Mutex<Page>>)>,
+}
+
+impl Loads {
+    /// Adds the load `view`; the oldest one goes when there are too many.
+    fn add(&mut self, view: &str, page: Page) -> Arc<Mutex<Page>> {
+        if self.named.len() == VIEWS_HELD {
+            self.named.remove(0);
+        }
+        let page = Arc::new(Mutex::new(page));
+        self.named.push((view.to_string(), Arc::clone(&page)));
+        page
+    }
+}
+
+/// Those of the document at `position` of the review `id`, begun when it has none.
+fn loads_of<'a>(held: &'a mut Vec<Loads>, id: &str, position: usize) -> &'a mut Loads {
+    let at = held.iter().position(|loads| loads.position == position && loads.review == id);
+    let at = at.unwrap_or_else(|| {
+        held.push(Loads { review: id.to_string(), position, unnamed: Arc::default(), named: Vec::new() });
+        held.len() - 1
+    });
+    &mut held[at]
+}
+
 /// The page sessions of one project, by review and position.
 #[derive(Default)]
-pub struct Sessions(Mutex<HashMap<(String, usize), Arc<Mutex<Page>>>>);
+pub struct Sessions(Mutex<Vec<Loads>>);
 
 impl Sessions {
-    fn lock(&self) -> MutexGuard<'_, HashMap<(String, usize), Arc<Mutex<Page>>>> {
+    fn lock(&self) -> MutexGuard<'_, Vec<Loads>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The session of the document at `position` of the review `id`, a new one
-    /// when it has none, as after the service began anew.
-    pub fn get(&self, id: &str, position: usize) -> Arc<Mutex<Page>> {
-        let new = || Arc::new(Mutex::new(Page::new(None, None)));
-        Arc::clone(self.lock().entry((id.to_string(), position)).or_insert_with(new))
+    /// The session of the page load `view`, "" for the pages that give no name and
+    /// share one, of the document at `position` of the review `id`. One that is not
+    /// held begins empty, as after the service began anew.
+    pub fn get(&self, id: &str, position: usize, view: &str) -> Arc<Mutex<Page>> {
+        let mut held = self.lock();
+        let loads = loads_of(&mut held, id, position);
+        if view.is_empty() {
+            return Arc::clone(&loads.unnamed);
+        }
+        match loads.named.iter().find(|(name, _)| name == view) {
+            Some((_, page)) => Arc::clone(page),
+            None => loads.add(view, Page::default()),
+        }
     }
 
-    /// Begins the session of a page that was just served.
-    pub fn replace(&self, id: &str, position: usize, page: Page) {
-        self.lock().insert((id.to_string(), position), Arc::new(Mutex::new(page)));
+    /// Begins the session of the page load `view`, or anew the one of the pages
+    /// that give no name, for a page that was just served.
+    pub fn begin(&self, id: &str, position: usize, view: &str, page: Page) {
+        let mut held = self.lock();
+        let loads = loads_of(&mut held, id, position);
+        if view.is_empty() {
+            loads.unnamed = Arc::new(Mutex::new(page));
+        } else {
+            loads.add(view, page);
+        }
     }
 
     /// How many documents of the review `id` have a session.
     pub fn count(&self, id: &str) -> usize {
-        self.lock().keys().filter(|(held, _)| held == id).count()
+        self.lock().iter().filter(|loads| loads.review == id).count()
     }
 
     /// Drops the sessions of the reviews that `is_open` does not name.
     pub fn retain(&self, is_open: impl Fn(&str) -> bool) {
-        self.lock().retain(|(id, _), _| is_open(id));
+        self.lock().retain(|loads| is_open(&loads.review));
     }
 
     /// Drops the sessions of the reviews that a change of the files `names` of
@@ -248,7 +316,7 @@ impl Sessions {
                 matches!(is_there(closed), Ok(true)) || matches!(is_there(request), Ok(false))
             }
         };
-        let ids: HashSet<String> = self.lock().keys().map(|(id, _)| id.clone()).collect();
+        let ids: HashSet<String> = self.lock().iter().map(|loads| loads.review.clone()).collect();
         let over: HashSet<String> = ids.into_iter().filter(|id| is_over(id)).collect();
         if !over.is_empty() {
             self.retain(|id| !over.contains(id));
@@ -320,12 +388,12 @@ mod tests {
 
     #[test]
     fn a_page_sees_its_renamed_note_under_its_own_id_and_not_the_one_that_has_it() {
-        let id_map = HashMap::from([("n1".to_string(), "n4".to_string())]);
+        let ids_of = [("n1", "n4")];
         let file = r#"[{"x": 1, "id": "n1"}, {"id": "n2"}, {"x": 2, "id": "n4", "y": 3}, "odd", {"x": 4}]"#;
-        let shown = frame_notes(&id_map, notes(file));
+        let shown = frame_notes(&ids_of, notes(file));
         assert_eq!(ids(&shown), ["n2", "n1", "none", "none"]);
         assert_eq!(dumps(&shown[1], Form::Line).as_deref(), Some(r#"{"x": 2, "id": "n1", "y": 3}"#));
-        assert_eq!(frame_notes(&HashMap::new(), notes(file)).len(), 5);
+        assert_eq!(frame_notes(&[], notes(file)).len(), 5);
     }
 
     #[test]
@@ -362,7 +430,7 @@ mod tests {
         }
         let sessions = Sessions::default();
         for id in ["a", "ab", "b", "c"] {
-            sessions.get(id, 0);
+            sessions.get(id, 0, "");
         }
         let open = || ["a", "ab", "b", "c"].map(|id| sessions.count(id));
         sessions.take_changes(&folder, &["a.notes.0.json".to_string(), "a.request.json".to_string()]);
@@ -381,5 +449,23 @@ mod tests {
         assert!(held.is_some() && hold_within(&page, Duration::from_millis(20)).is_none());
         drop(held);
         assert!(hold_within(&page, Duration::ZERO).is_some());
+    }
+
+    #[test]
+    fn each_load_of_a_page_has_a_session_of_its_own_and_the_newest_are_kept() {
+        let sessions = Sessions::default();
+        let set = |view: &str, rev| sessions.get("r", 1, view).lock().unwrap().notes_rev = Some(rev);
+        let get = |view: &str| sessions.get("r", 1, view).lock().unwrap().notes_rev;
+        set("", 1);
+        for number in 0..VIEWS_HELD as u64 {
+            set(&format!("load{number}"), number);
+        }
+        assert_eq!((get("load0"), get("load15"), get("")), (Some(0), Some(15), Some(1)));
+        assert_eq!(sessions.count("r"), 1);
+        set("one more", 7);
+        assert_eq!((get("load1"), get("one more"), get("")), (Some(1), Some(7), Some(1)));
+        assert_eq!(get("load0"), None, "the oldest went");
+        sessions.begin("r", 1, "", Page::default());
+        assert_eq!((get(""), get("one more")), (None, Some(7)));
     }
 }

@@ -11,13 +11,13 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::fault::{self, Context};
 use crate::pyvalue::{self, Value, to_os};
+use crate::queue::{Nothing, channel};
 use crate::{Stamp, proof};
 
 const MACHINE_RECORD: &str = "review-service.json";
@@ -467,12 +467,12 @@ fn find_gone(home: &Path, vaults: Vec<String>) -> HashSet<String> {
     let deadline = Instant::now() + GONE_WAIT;
     loop {
         fault::tick();
-        let left = deadline.saturating_duration_since(Instant::now());
-        match told.recv_timeout(left.min(Duration::from_millis(50))) {
+        let now = Instant::now();
+        match told.recv_by(deadline.min(now + Duration::from_millis(50))) {
             Ok(vault) => {
                 gone.insert(vault);
             }
-            Err(RecvTimeoutError::Timeout) if !left.is_zero() => {}
+            Err(Nothing::Yet) if now < deadline => {}
             Err(_) => return gone,
         }
     }

@@ -23,6 +23,8 @@ mod events;
 mod fault;
 mod home;
 mod http;
+#[cfg(windows)]
+mod launch;
 mod locks;
 mod order;
 mod pages;
@@ -35,6 +37,7 @@ mod proof;
 mod pypath;
 mod pytext;
 mod pyvalue;
+mod queue;
 mod record;
 mod records;
 mod reload;

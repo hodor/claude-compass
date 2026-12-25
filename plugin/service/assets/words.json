@@ -41,6 +41,10 @@
     "title": "This folder does not answer",
     "text": "Compass cannot read the files of this project now. The disk may be slow or asleep. This page loads again by itself."
   },
+  "unread": {
+    "title": "Notes not readable",
+    "text": "Your notes cannot be read at this moment. This page tries again by itself."
+  },
   "landing": "#first-question",
   "limits": {
     "waiting_shown": 20,

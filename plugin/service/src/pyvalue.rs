@@ -263,6 +263,12 @@ impl Members {
         Some(value)
     }
 
+    /// Takes out all members.
+    pub fn take(&mut self) -> Vec<(String, Value)> {
+        self.places = None;
+        std::mem::take(&mut self.list)
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (&String, &Value)> {
         self.list.iter().map(|(key, value)| (key, value))
     }

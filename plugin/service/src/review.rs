@@ -31,12 +31,16 @@ pub enum Next {
 }
 
 impl Reader<'_> {
-    /// The name of the request file of the review `id`, and its request; None
-    /// when no request file is of that review.
-    pub fn find(&mut self, id: &str) -> Option<(String, Arc<Request>)> {
+    /// The name of the request file of the review `id`, and its request. The error
+    /// is None when no request file is of that review, and else says which file
+    /// is there and cannot be read.
+    pub fn find(&mut self, id: &str) -> Result<(String, Arc<Request>), Option<String>> {
         let name = format!("{id}{REQUEST}");
-        let request = self.request(&name)?;
-        (request.id.as_ref().and_then(Value::as_str) == Some(id)).then_some((name, request))
+        let Some(request) = self.request(&name) else {
+            let is_there = self.review.join(&name).exists();
+            return Err(is_there.then(|| self.unread.clone().unwrap_or(name)));
+        };
+        if request.id.as_ref().and_then(Value::as_str) == Some(id) { Ok((name, request)) } else { Err(None) }
     }
 
     /// Whether the review of the request file `name` is over: closed, withdrawn

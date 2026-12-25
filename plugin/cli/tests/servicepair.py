@@ -52,6 +52,7 @@ import collections
 import http.client
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -67,7 +68,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import reviewlib  # noqa: E402
 import reviewpost  # noqa: E402
 import reviewserve  # noqa: E402
-from tests import servicebin  # noqa: E402
 from tests.test_review_serve import (  # noqa: E402
     COMPASS,
     free_start_port,
@@ -80,7 +80,6 @@ from tests.test_review_serve_projects import World, proves, wait_until  # noqa: 
 
 SIDES = ("python", "rust")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-ASSETS = servicebin.SERVICE / "assets"
 # The time of change `Side.put` gives a file, in nanoseconds: one that no whole second or microsecond rounds to.
 WRITTEN_AT = 1_790_000_000_123_456_700
 START_SECONDS = 20
@@ -222,19 +221,10 @@ class RustService:
         self.world = World(base, None)
         self.pid = None
 
-    def place_assets(self):
-        """Puts the committed asset folder where a running service looks for it."""
-        record = ASSETS / "assets.json"
-        if record.is_file():
-            service = self.world.home / "service"
-            shutil.copytree(ASSETS, service / "assets" / json.loads(record.read_bytes())["digest"], dirs_exist_ok=True)
-            shutil.copy2(record, service / "assets.json")
-
     def open(self, folder, secret, find_twin):
         write_secret(folder, secret)
         project = SimpleNamespace(vault=folder / ".compass", folder=folder)
         if self.pid is None or not reviewpost.is_alive(self.pid):
-            self.place_assets()
             scratch = {"COMPASS_HOME": str(self.world.home), reviewserve.PORT_VARIABLE: str(self.world.first_port)}
             with mock.patch.dict(os.environ, scratch):
                 self.world.start(project)
@@ -295,9 +285,18 @@ def drop_headers(*names):
     return change
 
 
+def blank_view(value):
+    """`value` with the name of the page load in a page's state block, 16 hex
+    digits, made the same for all. One of another form stays as it is."""
+    if not isinstance(value, Answer):
+        return value
+    return value._replace(body=re.sub(rb'"view": "[0-9a-f]{16}"', b'"view": "0123456789abcdef"', value.body))
+
+
 ACCEPTED = [
     Accepted("Python answers in HTTP/1.0, names itself and the time and closes; Rust answers in HTTP/1.1 and keeps "
              "the connection", drop_headers("server", "date", "connection", "keep-alive")),
+    Accepted("each load of a page gets a random name", blank_view),
 ]
 
 

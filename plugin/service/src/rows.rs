@@ -5,6 +5,10 @@
 //! Each review is held as it was last judged, without the content of its files. A
 //! reading opens the files of a review that changed, or that time or a changed
 //! request can have ended, and the newer requests that it is held against.
+//!
+//! A folder link that changes which of the documents shown in Obsidian are the
+//! same one has a review judged again only once a request, or one of the review's
+//! own files, changes too.
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -217,6 +221,50 @@ impl RowList {
         self.folder.as_ref().is_some_and(Seen::is_same) && now < self.until && self.held.iter().all(is_same)
     }
 
+    /// The rows of the `most` newest of the reviews that are over, those answered in
+    /// the last `window` seconds. `found` holds the request file of each review.
+    #[inline(never)]
+    fn read_ended(
+        &mut self,
+        reader: &mut Reader,
+        found: &[(&str, Meta, u64)],
+        window: f64,
+        most: usize,
+    ) -> Vec<Arc<Row>> {
+        let now = reader.now;
+        let mut over: Vec<(f64, usize)> = Vec::new();
+        for (at, _) in self.held.iter().enumerate().filter(|(_, review)| review.stand == Stand::Over) {
+            let written = reader.last_answer_file(found[at].0).filter(|written| written + CLOCK_SLACK >= now - window);
+            over.extend(written.map(|written| (written, at)));
+        }
+        order::sort_by(&mut over, |a, b| b.0.total_cmp(&a.0));
+        let mut ended: Vec<(Arc<Row>, usize)> = Vec::new();
+        for (written, at) in over {
+            if ended.len() >= most && ended.last().is_some_and(|(last, _)| last.at > written + CLOCK_SLACK) {
+                break;
+            }
+            let review = &mut self.held[at];
+            if !review.is_read {
+                review.read_row(reader, found[at].0, false);
+            }
+            if let Some(row) = review.row.as_ref().filter(|row| now - row.at <= window) {
+                let place = ended.partition_point(|(held, _)| newest_first(held, row).is_lt());
+                ended.insert(place, (Arc::clone(row), at));
+                ended.truncate(most);
+            }
+        }
+        for (row, at) in &mut ended {
+            let review = &mut self.held[*at];
+            if review.files.is_empty() {
+                review.read_row(reader, found[*at].0, true);
+                if let Some(read) = &review.row {
+                    row.clone_from(read);
+                }
+            }
+        }
+        ended.into_iter().map(|(row, _)| row).collect()
+    }
+
     /// Reads what changed. Of the reviews that are over, the `most` newest with an
     /// answer at most `window` seconds old are listed. An answer is not written
     /// before the time it names, so the times of the answer files, which the
@@ -267,41 +315,10 @@ impl RowList {
         }
 
         self.listed = reader.listed.take().unwrap_or_default();
-        let mut over: Vec<(f64, usize)> = Vec::new();
-        for (at, _) in self.held.iter().enumerate().filter(|(_, review)| review.stand == Stand::Over) {
-            let written = reader.last_answer_file(found[at].0).filter(|written| written + CLOCK_SLACK >= now - window);
-            over.extend(written.map(|written| (written, at)));
-        }
-        order::sort_by(&mut over, |a, b| b.0.total_cmp(&a.0));
-        let mut ended: Vec<(Arc<Row>, usize)> = Vec::new();
-        for (written, at) in over {
-            if ended.len() >= most && ended.last().is_some_and(|(last, _)| last.at > written + CLOCK_SLACK) {
-                break;
-            }
-            let review = &mut self.held[at];
-            if !review.is_read {
-                review.read_row(&mut reader, found[at].0, false);
-            }
-            if let Some(row) = review.row.as_ref().filter(|row| now - row.at <= window) {
-                let place = ended.partition_point(|(held, _)| newest_first(held, row).is_lt());
-                ended.insert(place, (Arc::clone(row), at));
-                ended.truncate(most);
-            }
-        }
-        for (row, at) in &mut ended {
-            let review = &mut self.held[*at];
-            if review.files.is_empty() {
-                review.read_row(&mut reader, found[*at].0, true);
-                if let Some(read) = &review.row {
-                    row.clone_from(read);
-                }
-            }
-        }
-
+        let ended = self.read_ended(&mut reader, &found, window, most);
         let of = |stand: Stand| self.held.iter().filter(move |review| review.stand == stand);
         let mut waiting: Vec<Arc<Row>> = of(Stand::Waits).filter_map(|review| review.row.clone()).collect();
         order::sort_by(&mut waiting, |a, b| newest_first(a, b));
-        let ended: Vec<Arc<Row>> = ended.into_iter().map(|(row, _)| row).collect();
         let ends = self.held.iter().map(|review| review.ends).chain(ended.iter().map(|row| row.at + window));
         self.until = ends.fold(f64::INFINITY, f64::min);
         self.rows = Arc::new(Rows { waiting, ended, answered: of(Stand::Answered).count() });

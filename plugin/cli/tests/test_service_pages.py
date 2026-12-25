@@ -247,7 +247,6 @@ STATES = {
     "no round seen on another version": ({"notes": [], "tour_seen": 0, "tour_seen_page": "0" * 64}, {},
                                          {"seen_round": 0}),
     "a version that is no text": ({"notes": [], "tour_seen": 2, "tour_seen_page": 5}, {}, {"seen_round": 2}),
-    "a file cut in the middle": (json.dumps(WHOLE)[:200], {}, {"saved": EMPTY}),
     "an answer nobody took": (None, {".verdict.0.json": CHANGES},
                               {"answer": "saved_waiting", "answers": 1}),
     "an answer taken": (None, {".verdict.0.json": CHANGES,
@@ -275,7 +274,7 @@ def test_the_state_block_holds_what_the_files_of_the_review_say(open_side, revie
     assert "finished" not in state and b"alert(1)</script>" not in seen.body
 
 
-def test_a_notes_file_that_becomes_whole_while_the_page_is_made_is_read(open_side, reviews):  # noqa: F811
+def test_no_page_is_made_from_a_notes_file_until_it_is_whole(open_side, reviews):  # noqa: F811
     """Adversarial where: a page made while a program writes the notes file shows
     none of the notes, and its first save would lose them."""
     rid = write_review(reviews)
@@ -285,11 +284,12 @@ def test_a_notes_file_that_becomes_whole_while_the_page_is_made_is_read(open_sid
     path.write_text(whole[:50], encoding="utf-8")
     writer = threading.Timer(0.4, path.write_text, [whole], {"encoding": "utf-8"})
     writer.start()
-    try:
-        answer = side.ask("GET", side.page(rid, 0))
-    finally:
-        writer.join()
-    assert answer.status == 200
+    answers = [side.ask("GET", side.page(rid, 0))]
+    while answers[-1].status == 503 and writer.is_alive():
+        answers.append(side.ask("GET", side.page(rid, 0)))
+    writer.join()
+    answer = answers[-1] if answers[-1].status == 200 else side.ask("GET", side.page(rid, 0))
+    assert answer.status == 200 and len(answers) > 1
     assert [note["id"] for note in read_state(answer)["saved"]["notes"]] == ["n1"]
 
 
@@ -370,7 +370,7 @@ def test_an_address_that_names_no_page_is_refused(open_side, reviews):  # noqa: 
         "the id in other letters": (rid.upper(), "1", "", 404),
         "a surface that is not known": (placeless, "0", "", 404),
         "a request that names another review": (other, "0", "", 404),
-        "a request cut in the middle": (torn, "0", "", 404),
+        "a request cut in the middle": (torn, "0", "", 409),
     }
 
     def case(side):
@@ -807,10 +807,12 @@ def test_the_files_of_a_page_are_those_of_the_folder_it_lies_in(open_side, revie
     assert {file: answer.body.decode() if answer.status == 200 else None for file, answer in seen.items()} == rows
 
 
-def test_a_review_that_ends_while_its_notes_are_awaited_is_shown_as_over(open_side, reviews):  # noqa: F811
+@pytest.mark.parametrize("seconds", [0.05, 0.4], ids=["during the wait", "after it"])
+def test_a_review_that_ends_while_its_notes_are_awaited_is_shown_as_over(open_side, reviews, seconds):  # noqa: F811
     """Adversarial where: the wait for a notes file that is half written ends with
     the folder as it was before, and the page of a review closed meanwhile takes
-    answers nobody reads."""
+    answers nobody reads. While the file cannot be read, the answer is the page
+    that loads itself again."""
     rid = write_review(reviews)
     side = open_side(reviews.vault.parent)
     folder = reviewlib.review_dir(side.vault)
@@ -821,12 +823,17 @@ def test_a_review_that_ends_while_its_notes_are_awaited_is_shown_as_over(open_si
         (folder / f"{rid}.closed").write_text("", encoding="utf-8")
         notes.write_text('{"notes": []}', encoding="utf-8")
 
-    writer = threading.Timer(0.4, finish)
+    writer = threading.Timer(seconds, finish)
     writer.start()
     try:
         answer = side.ask("GET", side.page(rid, 0))
+        while answer.status == 503 and writer.is_alive():
+            assert read_state(answer) is None
+            answer = side.ask("GET", side.page(rid, 0))
     finally:
         writer.join()
+    if answer.status == 503:
+        answer = side.ask("GET", side.page(rid, 0))
     assert answer.status == 200
     assert read_state(answer).get("finished") is True
     assert not (folder / f"{rid}.seen").exists()

@@ -985,9 +985,11 @@ if (window.top === window.self) {
 
 # Served in place of a page whose notes file is there and cannot be read: the page with no notes
 # would say that there are none. It loads the page again each second.
-UNREAD_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="1">
-<title>Notes not readable</title></head><body style="margin:0;background:#16181d;color:#d8dce4;font:15px system-ui,sans-serif">
-<p role="status" style="padding:24px">Your notes cannot be read at this moment. This page tries again by itself.</p>
+UNREAD_WORDS = {"title": "Notes not readable",
+                "text": "Your notes cannot be read at this moment. This page tries again by itself."}
+UNREAD_PAGE = f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="1">
+<title>{UNREAD_WORDS["title"]}</title></head><body style="margin:0;background:#16181d;color:#d8dce4;font:15px system-ui,sans-serif">
+<p role="status" style="padding:24px">{UNREAD_WORDS["text"]}</p>
 </body></html>
 """
 

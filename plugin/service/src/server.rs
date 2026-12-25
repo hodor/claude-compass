@@ -43,7 +43,6 @@ use std::mem;
 use std::net::Shutdown;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use mio::net::{TcpListener, TcpStream};
@@ -64,6 +63,7 @@ use crate::project::{
 use crate::proof::{self, Challenges};
 use crate::pypath::normcase;
 use crate::pyvalue::{self, Value, from_os, to_os};
+use crate::queue::{Receiver, Sender, channel};
 use crate::routes::{self, Access, Address, Check, Hold, Lane, Route};
 use crate::session::Sessions;
 use crate::timers::{Clock, Times};
@@ -1209,7 +1209,14 @@ impl Server {
                 self.pump(port);
             }
             if wakes {
-                self.guarded(port, |server| server.want_checks(port, |_| true));
+                if let Some(project) = self.projects.get_mut(&port) {
+                    note_change(&mut project.changed, PAGES.to_string());
+                }
+                self.guarded(port, |server| {
+                    server.want_checks(port, |_| true);
+                    // What was saved may have ended the last open review.
+                    server.start_release(port);
+                });
             }
             // While no job has the memory, none waits for it either.
             if let Some(memory) = self.projects.get_mut(&port).and_then(|project| project.memory.as_mut()) {
@@ -1312,7 +1319,7 @@ impl Server {
     /// Answers the connection of `token` with the page that loads again, in the
     /// words of `assets`.
     fn send_reload(&mut self, token: Token, port: u16, assets: Arc<Assets>, refused: u32) {
-        let read = Box::new(move || Done::Answer(reload::build(&assets, refused)));
+        let read = Box::new(move || Done::Answer(reload::build(&assets, "unreachable", reload::wait_after(refused))));
         let whom = For { path: None, port, token, limit: READ_LIMIT };
         if !self.apart.start(whom, Context::Service, read, &self.reply_sender, &self.waker) {
             self.reply(token, reload::build_bare(refused));

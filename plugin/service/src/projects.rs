@@ -243,6 +243,7 @@ impl Vault {
             && self.reviews.is_current(places)
     }
 
+    #[inline(never)]
     fn read(&mut self) {
         let Ok(place) = find_place(&self.folder) else {
             self.reviews.expire();

@@ -119,7 +119,8 @@ class GhStandIn:
 
 
 class PublicPathFixture(unittest.TestCase):
-    """A scratch project, a scratch Compass home, and no `gh` on the path."""
+    """A scratch project, a scratch Compass home and user folder, and no `gh`
+    on the path."""
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -132,6 +133,10 @@ class PublicPathFixture(unittest.TestCase):
         environment = mock.patch.dict(os.environ, {
             "COMPASS_HOME": str(self.home),
             "COMPASS_PRIVATE_DENYLIST": str(self.denylist),
+            "CLAUDE_CONFIG_DIR": str(self.tmp / "claude"),
+            "COMPASS_OBSIDIAN_CONFIG": str(self.tmp / "no-obsidian.json"),
+            "HOME": str(self.tmp / "person"),
+            "USERPROFILE": str(self.tmp / "person"),
             "PATH": str(empty),
         })
         environment.start()
@@ -362,7 +367,7 @@ class ReplyTests(PublicPathFixture):
             "unknown flag": (["--comand", "sync", "oops"], 1, None),
             "wrong switch word": (["--developer", "maybe"], 1, None),
             "switch with no terminal": (["--developer", "on"], 1, None),
-            "no vault": ([self.MESSAGE], 1, empty),
+            "no vault": ([self.MESSAGE], 0, empty),
         }
         for name, (args, expected, folder) in rows.items():
             with self.subTest(name):

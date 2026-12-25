@@ -493,6 +493,21 @@ pub mod inject {
         Ok(Served::Hold(Hold { folder, opening, check: Box::new(Teller { again }) }))
     }
 
+    /// `bytes` are about to be written to `file`, opened from `path`. The file
+    /// `fault-full` of its folder holds how many more are written whole there; at
+    /// 0 the first half of `bytes` is written and the disk is full.
+    pub fn at_write(path: &Path, file: &mut File, bytes: &[u8]) -> io::Result<()> {
+        let marker = path.with_file_name("fault-full");
+        let Some(left) = fs::read_to_string(&marker).ok().and_then(|text| text.parse::<u32>().ok()) else {
+            return Ok(());
+        };
+        if left > 0 {
+            return fs::write(&marker, (left - 1).to_string());
+        }
+        file.write_all(&bytes[..bytes.len() / 2])?;
+        Err(io::ErrorKind::StorageFull.into())
+    }
+
     /// The next part of the file `path` is being read.
     pub fn at_part(path: &Path) {
         if path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("fault-slow")) {
@@ -598,12 +613,18 @@ pub mod inject {
 /// No fault is asked for.
 #[cfg(not(feature = "fault-injection"))]
 pub mod inject {
+    use std::fs::File;
+    use std::io;
     use std::path::Path;
 
     use crate::project::Table;
     use crate::routes::Route;
 
     pub const ROUTES: &[Route] = &[];
+
+    pub fn at_write(_: &Path, _: &mut File, _: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
 
     pub fn at_part(_: &Path) {}
     pub fn at_read(_: &Path) {}

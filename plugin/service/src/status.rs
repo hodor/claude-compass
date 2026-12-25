@@ -17,8 +17,8 @@ use crate::pyvalue::{self, Form, Members, Value, dumps, to_os, write_string};
 use crate::review::Next;
 use crate::session::{is_true, mark};
 use crate::waiting::{
-    Meta, Project, Reader, Request, Verdict, beside, format_list, join_words, read_title, stamp_of, stem_of, strip,
-    to_position,
+    Meta, Project, Reader, Request, Verdict, beside, format_list, is_absence, join_words, read_title, stamp_of,
+    stem_of, strip, to_position,
 };
 use crate::{fault, print};
 
@@ -213,7 +213,7 @@ fn read_seconds(value: Option<&Value>) -> Option<f64> {
 }
 
 /// The time an ISO text names, one with no zone read as UTC.
-fn read_moment(value: Option<&Value>) -> Option<f64> {
+pub fn read_moment(value: Option<&Value>) -> Option<f64> {
     let text = value?.as_str()?;
     let text = text.strip_suffix('Z').map_or(Cow::Borrowed(text), |start| Cow::Owned(format!("{start}+00:00")));
     parse_time(&text).map(|(time, _)| time)
@@ -394,11 +394,19 @@ impl Reader<'_> {
             return Rc::clone(owner);
         }
         let file = beside(name, ".owner");
+        let path = self.review.join(to_os(&file));
         let text = self.listing.get(&file).and_then(|_| {
-            fault::tick();
-            let read = fs::read(self.review.join(to_os(&file)));
-            self.is_whole &= !read.as_ref().is_err_and(|error| error.kind() != io::ErrorKind::NotFound);
-            String::from_utf8(read.ok()?).ok()
+            let mut text = Vec::new();
+            let done = self.settle(&path, &mut || {
+                fault::tick();
+                text = match fs::read(&path) {
+                    Err(error) if is_absence(&error) => return Ok(false),
+                    read => read?,
+                };
+                Ok(true)
+            });
+            self.is_whole &= done.is_ok();
+            String::from_utf8(text).ok()
         });
         let named = text.map(pyvalue::hold);
         let named = named.as_deref().map(strip).filter(|owner| !owner.is_empty());

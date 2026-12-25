@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 
 use crate::assets::Folder;
 use crate::project::FilePart;
-use crate::proof::{hex, review_token};
+use crate::proof::{hex, random, review_token};
 use crate::pypath::plain;
 use crate::pytext::is_word;
 use crate::pyvalue::{self, Form, Members, Value, codes, dumps};
@@ -21,8 +21,8 @@ use crate::review::{match_start, page_fields};
 use crate::routes::{Access, Address, Body, Call, Ground, Lane, Route, Run, Served, Shape};
 use crate::server::{Answer, decode_query};
 use crate::session::{Page, is_true, tour_plan};
-use crate::waiting::{NoPage, Reader, Request, beside, is_space, strip};
-use crate::{fault, order};
+use crate::waiting::{NoPage, Reader, Request, beside, holds_notes, is_space, strip, word_missing};
+use crate::{fault, order, reload};
 
 const fn get(shape: Shape, access: Access, run: Run) -> Route {
     Route { method: "GET", shape, access, lane: Lane::Page, body: Body::None, run }
@@ -35,7 +35,7 @@ pub const ROUTES: &[Route] = &[
 ];
 
 /// How often a notes file that is not whole is read, and the rest between.
-const READ_TRIES: usize = 50;
+const READ_TRIES: usize = 5;
 const READ_REST: Duration = Duration::from_millis(20);
 /// The scripts of a page and of a page to read, in their order.
 const SCRIPTS: [&str; 3] = ["redirect.js", "page.js", "host.js"];
@@ -70,10 +70,17 @@ pub fn channel_key(secret: &str, id: &str, position: usize) -> String {
     review_token(secret, &format!("channel\0{id}\0{position}"))
 }
 
+/// The refusal of what is asked of a review that was not found, for the reason
+/// that `Reader::find` gives.
+pub fn refuse_missing(why: Option<String>) -> Answer {
+    let (status, words) = word_missing(why);
+    Answer::refusal_with(status, &words)
+}
+
 /// The request file, the request and the position of the page that `address`
 /// names, of a review that may be over.
 fn find_page(reader: &mut Reader<'_>, address: &Address) -> Result<(String, Arc<Request>, usize), Answer> {
-    let (name, request) = reader.find(&address.id).ok_or_else(|| Answer::refusal_with(404, "no such review"))?;
+    let (name, request) = reader.find(&address.id).map_err(refuse_missing)?;
     let position = request.read_position(&address.position).map_err(|refused| match refused {
         NoPage::NotANumber => Answer::refusal_with(400, "the document index is a number"),
         _ => Answer::refusal_with(404, "the review has no such page"),
@@ -83,9 +90,12 @@ fn find_page(reader: &mut Reader<'_>, address: &Address) -> Result<(String, Arc<
 
 // -- the page -----------------------------------------------------------------
 
+/// What a request is told while the review folder cannot be listed.
+pub const UNLISTED: &str = "the review folder cannot be read now";
+
 /// The refusal of a page while the review folder cannot be listed.
 pub fn refuse_unlisted(_: io::Error) -> Answer {
-    Answer::refusal_with(503, "the review folder cannot be read now")
+    Answer::refusal_with(503, UNLISTED)
 }
 
 /// `GET /r/<id>/<i>/<token>`: the page with what the note layer starts from and
@@ -118,22 +128,32 @@ fn send_page(call: &mut Call<'_>) -> Result<Served, Answer> {
 
     let review = reader.review.to_path_buf();
     let notes = Notes::read(&review.join(beside(&name, &format!(".notes.{position}.json"))));
+    if notes.is_unread {
+        return Ok(Served::Answer(reload::build(&project.assets, "unread", 1)));
+    }
     // The wait for the notes is long enough for the other files to change.
     let listing = if notes.waited { files.list_folder().map_err(refuse_unlisted)? } else { listing };
     let mut reader = files.read(&listing).in_any_case().for_one();
     let has_ended = reader.has_ended(&name);
-    let session = (!has_ended).then(|| {
-        let mut page = Page::new(notes.text.as_deref(), notes.body.as_ref());
-        page.fields = Some(page_fields(&text));
-        page
-    });
+    // Each load has a session, and the pages that give no name share another.
+    let sessions = if has_ended {
+        None
+    } else {
+        let view = random::<8>().map(|bytes| hex(&bytes)).map_err(|_| Answer::refusal(500))?;
+        let fields = Arc::new(page_fields(&text));
+        let new =
+            || Page { fields: Some(Arc::clone(&fields)), ..Page::new(notes.text.as_deref(), notes.body.as_ref()) };
+        Some((new(), new(), view))
+    };
+    let view = sessions.as_ref().map(|(.., view)| view.as_str());
     let hash = hex(&Sha256::digest(&bytes));
     let channel = channel_key(&project.secret, &address.id, position);
     let body = notes.body.unwrap_or(Value::Null);
-    let state = write_state(&mut reader, &name, &request, position, body, hash, channel);
+    let state = write_state(&mut reader, (&name, &request, position), body, hash, channel, view);
     let page = build_page(&text, &folder, Some(state), SCRIPTS).map_err(unread)?;
-    if let Some(session) = session {
-        project.sessions.replace(&address.id, position, session);
+    if let Some((unnamed, named, view)) = sessions {
+        project.sessions.begin(&address.id, position, "", unnamed);
+        project.sessions.begin(&address.id, position, &view, named);
         let seen = beside(&name, ".seen");
         if !listing.has(&seen) {
             fault::tick();
@@ -158,33 +178,34 @@ struct Notes {
     body: Option<Value>,
     /// Whether it was read more than once.
     waited: bool,
+    /// Whether it is there and could not be read whole at any try.
+    is_unread: bool,
 }
 
 impl Notes {
     /// Reads the file at `path`, and again while a program that writes it holds
     /// it or has left it half written.
     fn read(path: &Path) -> Self {
-        let mut notes = Self { text: None, body: None, waited: false };
+        let mut notes = Self { text: None, body: None, waited: false, is_unread: false };
         for attempt in 0..READ_TRIES {
             if attempt > 0 {
                 fault::rest(READ_REST);
                 notes.waited = true;
             }
             fault::tick();
-            notes.text = match fs::read_to_string(path) {
-                Ok(text) => Some(text),
-                Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidData) => {
-                    return Self { text: None, ..notes };
+            match fs::read_to_string(path) {
+                Ok(text) => {
+                    notes.body = pyvalue::loads(&text).filter(holds_notes);
+                    notes.text = Some(text);
                 }
-                Err(_) => None,
-            };
-            let body = notes.text.as_deref().and_then(pyvalue::loads);
-            notes.body = body.filter(|body| body.get("notes").is_some_and(|notes| notes.as_list().is_some()));
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Self { text: None, ..notes },
+                Err(_) => {}
+            }
             if notes.body.is_some() {
-                break;
+                return notes;
             }
         }
-        notes
+        Self { is_unread: true, ..notes }
     }
 }
 
@@ -198,15 +219,14 @@ fn number(digits: impl ToString) -> Value {
 
 /// What the note layer starts from, as JSON: what `body`, the object of the notes
 /// file, holds, and what the other files of the review say. `hash` is that of the
-/// page file.
+/// page file, and `view` the name of this load of it, None once the review is over.
 fn write_state(
     reader: &mut Reader<'_>,
-    name: &str,
-    request: &Request,
-    position: usize,
+    (name, request, position): (&str, &Request, usize),
     mut body: Value,
     hash: String,
     channel: String,
+    view: Option<&str>,
 ) -> String {
     let mut whole = pyvalue::loads(STATE).unwrap_or(Value::Null);
     let Value::Dict(state) = &mut whole else {
@@ -229,8 +249,9 @@ fn write_state(
     set(state, "answers", number(reader.read_answers(name, request).files.len()));
     set(state, "page", Value::Str(hash));
     set(state, "channel", Value::Str(channel));
-    if reader.has_ended(name) {
-        set(state, "finished", Value::Bool(true));
+    match view {
+        Some(view) => set(state, "view", Value::Str(view.into())),
+        None => set(state, "finished", Value::Bool(true)),
     }
     dumps(&whole, Form::Line).unwrap_or_default()
 }

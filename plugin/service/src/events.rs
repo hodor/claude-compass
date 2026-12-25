@@ -4,7 +4,7 @@
 //! that is slow to read hears the newest state and not each one before it.
 
 use std::cell::{Cell, OnceCell};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
@@ -14,13 +14,14 @@ use std::{fs, io, iter, mem};
 use sha2::{Digest, Sha256};
 
 use crate::http::{Head, write_head, write_stream_head};
+use crate::pages::refuse_missing;
 use crate::project::{Memory, PAGES, next_serial, note_change};
 use crate::pyvalue::{Form, Value, dumps, loads, to_os, write_string};
 use crate::routes::{Access, Body, Call, Check, Ground, Hold, Lane, News, Route, Served, Shape};
 use crate::server::{Answer, decode_query};
 use crate::session::{
-    Known, Mark, Page, Proposal, frame_notes, hold_within, holds_more, mark, proposals_of, remember_notes, tour_key,
-    tour_plan,
+    Known, Mark, Page, Proposal, frame_notes, hold_within, holds_more, is_view, mark, page_ids, proposals_of,
+    remember_notes, tour_key, tour_plan,
 };
 use crate::status::{AnswerState, Shown};
 use crate::waiting::{Listing, Meta, NoPage, REQUEST, Reader, Standing, beside};
@@ -63,12 +64,11 @@ const LOOK_LASTS: Duration = Duration::from_millis(100);
 /// The folder of the document of the page that `call` addresses, a page of a
 /// review that is not over; None when it is not watched.
 pub fn find_page_folder(call: &mut Call<'_>) -> Result<Option<PathBuf>, Answer> {
-    call.ground.memory.files.open_page(&call.address.id, &call.address.position).map_err(|refused| {
-        Answer::refusal(match refused {
-            NoPage::Over => 410,
-            NoPage::NotANumber => 400,
-            NoPage::Unknown | NoPage::NotListed => 404,
-        })
+    call.ground.memory.files.open_page(&call.address.id, &call.address.position).map_err(|refused| match refused {
+        NoPage::Missing(why) => refuse_missing(why),
+        NoPage::Over => Answer::refusal(410),
+        NoPage::NotANumber => Answer::refusal(400),
+        NoPage::NotListed => Answer::refusal(404),
     })
 }
 
@@ -79,9 +79,10 @@ fn read_field(query: &str, name: &str) -> Option<String> {
     named.next().map(|(_, value)| String::from_utf8_lossy(&decode_query(value)).into_owned())
 }
 
-/// `GET /r/<id>/<i>/<token>/events[?page=<hash>]`: the event stream of a page of
-/// a review that is not over, opened by the event `hello`. `page` is the SHA-256
-/// of the page file as the page was served.
+/// `GET /r/<id>/<i>/<token>/events[?page=<hash>&view=<view>]`: the event stream of
+/// a page of a review that is not over, opened by the event `hello`. `page` is the
+/// SHA-256 of the page file as the page was served, and `view` the name of that
+/// load of the page.
 fn open_stream(call: &mut Call<'_>) -> Result<Served, Answer> {
     let folder = find_page_folder(call)?;
     let (ground, address) = (&mut call.ground, &call.address);
@@ -95,14 +96,16 @@ fn open_stream(call: &mut Call<'_>) -> Result<Served, Answer> {
         let files = &mut ground.memory.files;
         let listing = files.list_folder().unwrap_or_else(|_| files.list_request(&address.id));
         let mut reader = files.read(&listing);
-        let (_, request) = reader.find(&address.id)?;
+        let (_, request) = reader.find(&address.id).ok()?;
         Some(Document { path: reader.locate(&request, position)?, served, seen: None, differs: false })
     });
     let notes = format!("{}.notes.{position}.json", address.id);
+    let view = read_field(&call.request.query, "view").filter(|view| is_view(view)).unwrap_or_default();
     let stream = Stream {
         review: address.id.clone(),
         document,
-        session: ground.project.sessions.get(&address.id, position),
+        session: ground.project.sessions.get(&address.id, position, &view),
+        view,
         told: None,
         pause: Pause::default(),
         passed: ground.memory.viewers.kept.pages.get(&notes).map_or(0, |page| page.replied),
@@ -119,8 +122,7 @@ fn open_stream(call: &mut Call<'_>) -> Result<Served, Answer> {
 /// is the version of the waiting list and `at` the mark that it was drawn with.
 fn open_live(call: &mut Call<'_>) -> Result<Served, Answer> {
     let query = &call.request.query;
-    let is_page = |id: &String| (8..=40).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_alphanumeric());
-    let page = read_field(query, "page").filter(is_page).ok_or_else(|| Answer::refusal(400))?;
+    let page = read_field(query, "page").filter(|id| is_view(id)).ok_or_else(|| Answer::refusal(400))?;
     let is_version = |text: &String| text.len() <= 15 && text.bytes().all(|byte| byte.is_ascii_digit());
     let bar = Bar {
         review: call.address.id.clone(),
@@ -487,6 +489,8 @@ struct Stream {
     /// None for a page that did not say what it was served.
     document: Option<Document>,
     session: Arc<Mutex<Page>>,
+    /// The name of the page load, "" for a page that gives none.
+    view: String,
     /// None until the session is first read.
     told: Option<Told>,
     pause: Pause,
@@ -502,7 +506,7 @@ struct Told {
     /// The mark of the status that the page was served with.
     served: Mark,
     tour: Mark,
-    proposals: BTreeSet<Proposal>,
+    proposals: Vec<Proposal>,
     /// The notes sent, beside those the session knows.
     sent: Known,
     /// The notes file as it was last read, and the hash of what it says.
@@ -554,13 +558,12 @@ impl Told {
         }
     }
 
-    /// Tells each move that `notes` propose and did not before, by the id that
-    /// the page has for the note.
-    fn tell_moves(&mut self, out: &mut Vec<u8>, notes: &[Value], ids: &HashMap<String, String>) {
+    /// Tells each move that `notes`, as the page knows them, propose and did not
+    /// before.
+    fn tell_moves(&mut self, out: &mut Vec<u8>, notes: &[Value]) {
         let current = proposals_of(notes);
-        for proposal in current.difference(&self.proposals) {
-            let known = ids.iter().find(|(_, file)| **file == proposal.note).map(|(page, _)| page);
-            let (note, card) = (quote_json(known.unwrap_or(&proposal.note)), quote_json(&proposal.card));
+        for proposal in current.iter().filter(|proposal| !self.proposals.contains(proposal)) {
+            let (note, card) = (quote_json(&proposal.note), quote_json(&proposal.card));
             say(out, &format!("{{\"type\": \"move-proposal\", \"note\": {note}, \"card_id\": {card}}}"));
         }
         self.proposals = current;
@@ -612,7 +615,10 @@ impl Stream {
         let document = self.document.as_mut().map(|document| document.compare(&mut kept.hashed));
         let (differs, is_unread) = document.unwrap_or_default();
         let mut is_held = review.is_held(&mut reader);
-        // A save that holds the session writes the notes, so the page looks again.
+        let body =
+            reader.object(&self.notes).filter(|body| body.get("notes").is_some_and(|notes| notes.as_list().is_some()));
+        // A save that holds the session writes the notes, so the page looks again. A
+        // save waits for the session, so no file is read while it is held here.
         let page = hold_within(&self.session, Duration::ZERO);
         if self.told.is_none() {
             self.told = page.as_deref().map(Told::new);
@@ -620,14 +626,6 @@ impl Stream {
         let Some(told) = &mut self.told else {
             return News { again: self.pause.next(true), ..News::default() };
         };
-        if differs && !review.compass_works(&mut reader) {
-            told.tell_answer(&mut out, review.answer(&mut reader));
-            say(&mut out, r#"{"type": "page-changed"}"#);
-            return end(out);
-        }
-        let mut moves = Vec::new();
-        let body =
-            reader.object(&self.notes).filter(|body| body.get("notes").is_some_and(|notes| notes.as_list().is_some()));
         // Notes that were written again as they were tell nothing.
         let news = body.map(|body| (kept.hash(&body), body)).filter(|(hash, body)| match &mut told.notes {
             Some((held, said)) if said == hash => {
@@ -636,10 +634,21 @@ impl Stream {
             }
             _ => true,
         });
-        match (news, page) {
+        let news = news.map(|(said, body)| (said, rename_notes(&self.view, &body), body));
+        let served = page.as_deref().zip(news.as_ref()).map(|(page, (_, renamed, body))| {
+            let list = renamed.as_ref().or(body.get("notes")).and_then(Value::as_list).unwrap_or_default();
+            (holds_more(list, &[&page.known, &told.sent]), page.text)
+        });
+        drop(page);
+        if differs && !review.compass_works(&mut reader) {
+            told.tell_answer(&mut out, review.answer(&mut reader));
+            say(&mut out, r#"{"type": "page-changed"}"#);
+            return end(out);
+        }
+        let mut moves = Vec::new();
+        match (news, served) {
             (Some(_), None) => is_held = true,
-            (Some((said, body)), Some(page)) => {
-                let renamed = rename_notes(&page, &body);
+            (Some((said, renamed, body)), Some((has_more, text))) => {
                 let notes = renamed.as_ref().or(body.get("notes"));
                 let list = notes.and_then(Value::as_list).unwrap_or_default();
                 let was_served = || {
@@ -647,9 +656,9 @@ impl Stream {
                     let path = reader.review.join(to_os(&self.notes));
                     fault::tick();
                     told.notes.is_none()
-                        && page.text.is_some_and(|text| fs::read_to_string(path).is_ok_and(|now| mark(&now) == text))
+                        && text.is_some_and(|text| fs::read_to_string(path).is_ok_and(|now| mark(&now) == text))
                 };
-                if holds_more(list, &[&page.known, &told.sent]) && !was_served() {
+                if has_more && !was_served() {
                     let replies = match renamed {
                         Some(_) => write_replies(notes).into(),
                         None => tell_replies(messages, said, notes),
@@ -660,8 +669,7 @@ impl Stream {
                     self.passed = kept.replied;
                 }
                 told.tell_tour(&mut out, &body);
-                let list = body.get("notes").and_then(Value::as_list).unwrap_or_default();
-                told.tell_moves(&mut moves, list, &page.id_map);
+                told.tell_moves(&mut moves, list);
                 told.notes = Some((body, said));
             }
             (None, _) => {}
@@ -686,17 +694,18 @@ impl Stream {
     }
 }
 
-/// The notes of `body` as a page that knows some by another id has them, None
-/// for a page that knows each by its id in the file.
-fn rename_notes(page: &Page, body: &Value) -> Option<Value> {
-    if page.id_map.is_empty() {
+/// The notes of `body` as the page load `view` has them, None for one that knows
+/// each by its id in the file.
+fn rename_notes(view: &str, body: &Value) -> Option<Value> {
+    let ids = page_ids(body.get("page_ids"), view);
+    if ids.iter().all(|(id, file_id)| id == file_id) {
         return None;
     }
     let mut copy = loads(&write(body.get("notes"), Form::Line))?;
     let Value::List(notes) = &mut copy else {
         return None;
     };
-    Some(Value::List(frame_notes(&page.id_map, mem::take(notes))))
+    Some(Value::List(frame_notes(&ids, mem::take(notes))))
 }
 
 fn write_replies(notes: Option<&Value>) -> String {
@@ -914,7 +923,7 @@ mod tests {
         /// Serves the page with its notes file as it is.
         fn serve_page(&self) {
             let text = fs::read_to_string(self.project.vault.join(format!("tmp/review/{ID}.notes.0.json"))).unwrap();
-            self.project.sessions.replace(ID, 0, Page::new(Some(&text), loads(&text).as_ref()));
+            self.project.sessions.begin(ID, 0, "", Page::new(Some(&text), loads(&text).as_ref()));
         }
     }
 
@@ -941,20 +950,27 @@ mod tests {
     #[test]
     fn a_page_is_told_of_a_note_by_the_id_it_gave_it() {
         let mut desk = Desk::new("renamed");
-        desk.put(".notes.0.json", NOTES);
-        let session = desk.project.sessions.get(ID, 0);
-        session.lock().unwrap().id_map.insert("mine".to_string(), "n1".to_string());
-        let mut stream = desk.open(open_stream, "");
+        let ids = r#""page_ids": {"loadnumber1": {"mine": "n1"}, "": {"old": "n1"}, "loadnumber2": {"n1": "n9"}}, "#;
+        desk.put(".notes.0.json", &NOTES.replacen('{', &format!("{{{ids}"), 1));
+        for (query, id) in [("view=loadnumber1", "mine"), ("", "old"), ("view=loadnumber3", "n1"), ("view=odd", "old")]
+        {
+            let mut stream = desk.open(open_stream, query);
+            let text = desk.check(&mut stream).0;
+            assert!(text.contains(&format!(r#""notes": [{{"id": "{id}""#)), "{query}: {text}");
+            let told = format!(r#"{{"type": "move-proposal", "note": "{id}", "card_id": "c2"}}"#);
+            assert!(text.contains(&told), "{query}: {text}");
+        }
+        // The page has another note under this id, which the file does not hold.
+        let mut stream = desk.open(open_stream, "view=loadnumber2");
         let text = desk.check(&mut stream).0;
-        assert!(text.contains(r#""notes": [{"id": "mine""#), "{text}");
-        assert!(text.contains(r#"{"type": "move-proposal", "note": "mine", "card_id": "c2"}"#), "{text}");
+        assert!(!text.contains(r#""id": "n1""#) && !text.contains("move-proposal"), "{text}");
     }
 
     #[test]
     fn a_page_whose_save_is_at_work_looks_again_after_pauses_that_double_to_1_s() {
         let mut desk = Desk::new("saving");
         desk.put(".notes.0.json", NOTES);
-        let session = desk.project.sessions.get(ID, 0);
+        let session = desk.project.sessions.get(ID, 0, "");
         let mut stream = desk.open(open_stream, "");
         let saving = session.lock().unwrap();
         for pause in [20, 40, 80, 160, 320, 640, 1000, 1000] {
@@ -1288,7 +1304,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_page_file_that_is_held_is_compared_again_after_a_pause() {
-        let mut desk = Desk::new("page-held");
+        let mut desk = Desk::new("page-compared");
         let mut stream = desk.open(open_stream, &format!("page={}", "0f".repeat(32)));
         let held = hold_file(&desk.project.vault.join("specs/a.html"));
         assert_eq!(desk.check(&mut stream).2, Some(HELD_PAUSE));

@@ -31,6 +31,7 @@ use std::fs::OpenOptions;
 use std::io::{self, Write as _};
 use std::mem;
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -40,6 +41,8 @@ use mio::{Token, Waker};
 
 use crate::fault::{self, Context, Progress, READ_LIMIT};
 use crate::http::Request;
+#[cfg(windows)]
+use crate::launch;
 use crate::project::{STACK, resolve};
 use crate::projects::{self, Entry, Kept, List, Look, Review};
 use crate::pypath::{collapse, normcase};
@@ -937,11 +940,7 @@ impl Launch {
         let work = move || {
             let done = fault::guard(Context::Service, || match &self {
                 Launch::Link(link) => open_link(link),
-                Launch::Editor(_, vault) => {
-                    let mut command = Command::new(program);
-                    command.arg(vault.parent().unwrap_or(vault));
-                    run(command)
-                }
+                Launch::Editor(_, vault) => run(&program, vault.parent().unwrap_or(vault)),
             });
             if let Some(Err(error)) = done {
                 fault::report(&format!("editor: {error}"));
@@ -985,16 +984,17 @@ fn find_program(command: &str) -> Option<PathBuf> {
         .find(is_program)
 }
 
-/// Runs `command` to its end, with no input, no output and no console window.
-fn run(mut command: Command) -> io::Result<()> {
+/// Runs `program` with the argument `argument` to its end, with no input, no
+/// output and no console window.
+fn run(program: &Path, argument: &Path) -> io::Result<()> {
     #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-        std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
-    }
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    let status = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
+    let status = launch::run(program, argument)?;
+    #[cfg(not(windows))]
+    let status = {
+        let mut command = Command::new(program);
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        command.arg(argument).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()?
+    };
     if status.success() { Ok(()) } else { Err(io::Error::other(format!("it ended with {status}"))) }
 }
 
@@ -1015,7 +1015,5 @@ fn open_link(link: &str) -> io::Result<()> {
 
 #[cfg(not(windows))]
 fn open_link(link: &str) -> io::Result<()> {
-    let mut command = Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" });
-    command.arg(link);
-    run(command)
+    run(Path::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" }), Path::new(link))
 }

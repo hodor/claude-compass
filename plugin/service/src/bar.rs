@@ -10,7 +10,7 @@ use std::mem;
 use std::path::Path;
 
 use crate::fault;
-use crate::pages::{channel_key, refuse_unlisted};
+use crate::pages::{channel_key, refuse_missing, refuse_unlisted};
 use crate::project::Memory;
 use crate::proof::review_token;
 use crate::pytext::unescape;
@@ -208,7 +208,7 @@ fn make_bar(call: &mut Call<'_>) -> Result<String, Answer> {
     let (listing, is_news) = list.list_again(files, changed.iter().map(String::as_str)).map_err(refuse_unlisted)?;
     call.ground.wakes |= is_news;
     let mut reader = files.read(&listing).in_any_case().for_one();
-    let (name, request) = reader.find(id).ok_or_else(|| Answer::refusal_with(404, "no such review"))?;
+    let (name, request) = reader.find(id).map_err(refuse_missing)?;
     if !reader.is_located(&request) {
         return Err(Answer::refusal_with(404, "the review's documents cannot be placed"));
     }
