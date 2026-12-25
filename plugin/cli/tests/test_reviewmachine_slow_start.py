@@ -146,6 +146,25 @@ def test_an_attach_dropped_by_a_service_that_runs_is_sent_again(world, monkeypat
     assert info["pid"] == first["pid"]
 
 
+def test_the_next_service_has_its_own_time_to_take_the_attach(monkeypatch):
+    """Adversarial where: a service refuses while it ends, the next one takes long
+    to start, and its first refusal counts as the last of `BUSY_SECONDS`."""
+    monkeypatch.setattr(reviewmachine, "BUSY_SECONDS", 1)
+    asked = []
+
+    def attach(vault, on_silent):
+        asked.append(vault)
+        if len(asked) == 1:
+            raise reviewmachine._Again("503", 11)
+        if len(asked) == 2:
+            time.sleep(1.5)
+            raise reviewmachine._Again("503", 12)
+        return {"pid": 12}
+
+    monkeypatch.setattr(reviewmachine, "_attach_once", attach)
+    assert reviewmachine._attach("alpha", None) == {"pid": 12}
+
+
 @WINDOWS_ONLY
 def test_a_serve_json_held_after_the_attach_is_read_when_it_is_free(
         world, monkeypatch, python_starts):  # noqa: F811

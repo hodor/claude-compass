@@ -115,6 +115,8 @@ BUSY_SECONDS = 20
 TELL_SECONDS = 2
 # How long a service has to end after it answered a handover, before it is stopped.
 HANDOVER_SECONDS = 5
+# How long a folder that is not on a disk of this machine has to say whether its project is served.
+SHARE_SECONDS = 3
 # How long a binary that failed is not tried again in place of a service that runs.
 HOLD_BACK_SECONDS = 3600
 # The pause before a process image that could not be told is looked at again.
@@ -674,21 +676,53 @@ def _kill_service(pid):
     return True
 
 
+def _serves(service, vault):
+    """The port on which the live service `service` serves the project of
+    `vault`, or None. The project's `serve.json` is its own, names the process,
+    and its port proves the secret or, taken, gives no answer. A stopped project
+    keeps its `serve.json`, and its port is free."""
+    import reviewserve
+
+    info = reviewserve.read_info(vault, waits=True)
+    if (info is None or info["pid"] != service["pid"] or not _is_taken(info["port"])
+            or reviewserve.is_kept_for_another(vault, info)):
+        return None
+    answered, challenge = reviewserve.ping_service(info)
+    return None if answered and challenge is None else info["port"]
+
+
 def _list_served(service):
-    """`[vault, port]` of each project of the port record whose `serve.json` names
-    the service `service`."""
+    """`[vault, port]` of each project of the port record that the live service
+    `service` serves (`_serves`). The folders that are not on a disk of this
+    machine are read side by side, and one that does not answer within
+    `SHARE_SECONDS` is left out: the caller holds the start lock."""
     import reviewserve
 
     try:
         recorded = reviewserve.read_ports(reviewserve.ports_path())
     except (OSError, ValueError):
         return []
-    found = []
+    ports = {}
+
+    def look(vault):
+        with contextlib.suppress(OSError, ValueError, RuntimeError):
+            ports[vault] = _serves(service, Path(vault))
+
+    far = [vault for vault in recorded if not reviewserve.is_local_path(vault)]
+    looks = [threading.Thread(target=look, args=(vault,), daemon=True) for vault in far]
+    for one in looks:
+        one.start()
+    deadline = time.monotonic() + SHARE_SECONDS
     for vault in recorded:
-        info = reviewserve.read_info(Path(vault))
-        if info is not None and info["pid"] == service["pid"]:
-            found.append([vault, info["port"]])
-    return found
+        if vault not in far:
+            look(vault)
+    for one in looks:
+        one.join(max(0, deadline - time.monotonic()))
+    found = dict(ports)
+    for vault in recorded:
+        if vault not in found:
+            log(f"{vault}: not handed to the next review service: its folder did not answer")
+    return [[vault, found[vault]] for vault in recorded if found.get(vault) is not None]
 
 
 def _hand_on(service, projects):

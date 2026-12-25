@@ -10,7 +10,6 @@ program holds for a moment.
 """
 
 import os
-import random
 import shutil
 import sys
 import threading
@@ -69,8 +68,7 @@ def test_a_copied_folder_is_not_handed_on_with_the_port_of_its_source(world, old
     assert end_service(world) == {str(source.vault.resolve()): info[source]["port"]}
 
 
-@WINDOWS_ONLY
-def test_a_recorded_share_that_does_not_answer_holds_up_no_takeover(world, older):  # noqa: F811
+def test_a_recorded_share_that_does_not_answer_holds_up_no_takeover(world, older, monkeypatch):  # noqa: F811
     """Adversarial where: the `serve.json` of every recorded project is read, one
     after the other, and each on a share that does not answer takes about 21 s
     under the lock that every send waits for."""
@@ -78,15 +76,36 @@ def test_a_recorded_share_that_does_not_answer_holds_up_no_takeover(world, older
     served = serve(world, alpha, older)
     target = reviewserve.ports_path()
     ports = reviewserve.read_ports(target)
-    # Addresses of TEST-NET-1, new each run since the system remembers a failure.
-    for number, last in enumerate(random.sample(range(1, 255), 3), 1):
-        ports[rf"\\192.0.2.{last}\share\project\.compass"] = served["port"] + number
+    read_info = reviewserve.read_info
+
+    def read(vault, *args, **kwargs):
+        # No host is asked: a path of the invented share answers late, and with nothing.
+        if "stub-share" in str(vault):
+            time.sleep(21)
+            return None
+        return read_info(vault, *args, **kwargs)
+
+    monkeypatch.setattr(reviewserve, "read_info", read)
+    for number in range(1, 4):
+        ports[f"//stub-share-{number}/share/project/.compass"] = served["port"] + number
     reviewserve.write_ports(target, ports)
     began = time.monotonic()
     handed = end_service(world)
     seconds = time.monotonic() - began
     assert handed == {str(alpha.resolve()): served["port"]}
     assert seconds < 15, f"the end of the service took {seconds:.0f} s"
+    assert world.month_log().count("not handed to the next review service") == 3
+
+
+def test_a_project_on_a_share_that_answers_is_handed_on(world, older, monkeypatch):  # noqa: F811
+    """Adversarial where: every folder that is not on a disk of this machine is
+    left out, so a project served from a share that answers loses its page."""
+    alpha, beta = world.project("alpha"), world.project("beta")
+    ports = {str(vault.resolve()): serve(world, vault, older)["port"] for vault in (alpha, beta)}
+    is_local_path = reviewserve.is_local_path
+    monkeypatch.setattr(reviewserve, "is_local_path",
+                        lambda path: "beta" not in str(path) and is_local_path(path))
+    assert end_service(world) == ports
 
 
 @WINDOWS_ONLY
