@@ -624,15 +624,17 @@ def runs_service_program(pid):
 
 def _ask_recorded_service():
     """`(record, challenge)` of the service the machine record names; the
-    challenge is None when no such service runs. `_Silent` when the recorded
-    process runs the service's binary and does not prove the secret in time."""
+    challenge is None when no such service runs, or one that has handed over and
+    ends. `_Silent` when the recorded process runs the service's binary and does
+    not prove the secret in time."""
     import reviewserve
 
     record = _read_record()
     if record is None:
         return None, None
     state, challenge = reviewserve.wait_for_service(record, MACHINE_SECONDS,
-                                                    lambda info, answered: _is_service_process(info["pid"]))
+                                                    lambda info, answered: _is_service_process(info["pid"])
+                                                    and not _has_handed_over(info))
     if state == reviewserve.SILENT:
         raise _Silent(f"the review service, process {record['pid']}, did not answer on port {record['port']} for "
                       f"{MACHINE_SECONDS} s")

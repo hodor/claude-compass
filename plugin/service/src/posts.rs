@@ -158,6 +158,11 @@ impl Posts {
         !self.queue.is_empty() || self.running.iter().any(Post::is_waited_for)
     }
 
+    /// Whether no post runs, one that nobody waits for included.
+    pub fn is_idle(&self) -> bool {
+        self.running.is_empty()
+    }
+
     /// Gives up every post that has not begun to write, and returns their
     /// connections. None of them stores anything.
     pub fn give_up(&mut self) -> Vec<Token> {

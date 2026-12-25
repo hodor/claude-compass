@@ -23,7 +23,8 @@ from tests.test_reviewmachine import world  # noqa: F401  (fixture)
 from tests.test_reviewmachine_replace import change_record, copies, current, is_served, serve  # noqa: F401
 from tests.test_service_writes_parity import start
 
-HANG = 9
+# Longer than a takeover takes on a loaded computer.
+HANG = 20
 
 
 def make_send(second):
@@ -89,10 +90,10 @@ def test_a_send_that_is_being_written_is_stored_once_and_told_as_saved(takeover)
 
     takeover.replace()
 
-    assert reviewpost.is_alive(takeover.old["pid"]), "the older service ended before its save was written"
+    assert reviewpost.is_alive(takeover.old["pid"]), f"the older service ended before its save: {first.result}"
     assert takeover.read_sends() == []
     second = takeover.ask(make_send(2))
-    answer = first.join()
+    answer = first.join(2 * HANG)
     assert answer is not None and answer[0] == 200 and answer[1]["type"] == "saved", answer
     assert second is not None and second[0] == 200, second
     assert takeover.read_sends() == [make_send(1)["at"], make_send(2)["at"]]
@@ -117,5 +118,24 @@ def test_a_send_that_has_not_begun_to_write_is_given_up_and_sent_again(takeover)
     lock.rename(lock.with_name("given-back"))
     time.sleep(1)
     assert takeover.read_sends() == []
+    begun = time.monotonic()
     assert takeover.ask(make_send(1))[0] == 200
+    assert time.monotonic() - begun < 5, "the older service left a lock behind"
+    assert takeover.read_sends() == [make_send(1)["at"]]
+
+
+def test_a_start_does_not_wait_for_a_service_that_was_stopped_and_still_writes(takeover):
+    """Adversarial where: the stopped service is taken for one that is slow to answer,
+    so the next start waits for its write, or fails after 30 s."""
+    (takeover.review / "fault-hang").write_text(str(HANG * 1000), encoding="utf-8")
+    first = start(lambda: takeover.ask(make_send(1)))
+    time.sleep(1.5)
+    stopped = takeover.world.run(takeover.vault, "--serve", "--stop", "--all", script=takeover.new.script)
+    assert stopped.returncode == 0, (stopped.stdout, stopped.stderr)
+
+    takeover.replace()
+
+    assert reviewpost.is_alive(takeover.old["pid"]), "the start waited for the write"
+    answer = first.join(2 * HANG)
+    assert answer is not None and answer[0] == 200, answer
     assert takeover.read_sends() == [make_send(1)["at"]]

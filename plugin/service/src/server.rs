@@ -1774,20 +1774,20 @@ impl Server {
     fn hand_over(&mut self) {
         self.keep_record();
         let ports: Vec<u16> = self.projects.keys().copied().collect();
+        let queued: Vec<Token> =
+            self.listeners.iter().filter(|(_, held)| ports.contains(&held.port)).map(|(&token, _)| token).collect();
+        for token in queued {
+            self.accept(token);
+        }
+        let mut unanswered = self.posts.give_up();
+        let idle = |token, held: &Connection| {
+            ports.contains(&held.port) && !held.has_unsent() && !self.posts.is_awaited_by(token)
+        };
+        unanswered.extend(self.connections.iter().filter(|&(&token, held)| idle(token, held)).map(|(&token, _)| token));
+        for token in unanswered {
+            self.close(token);
+        }
         for port in ports {
-            let queued: Vec<Token> =
-                self.listeners.iter().filter(|(_, held)| held.port == port).map(|(&token, _)| token).collect();
-            for token in queued {
-                self.accept(token);
-            }
-            let mut unanswered = self.posts.give_up();
-            let idle =
-                |token, held: &Connection| held.port == port && !held.has_unsent() && !self.posts.is_awaited_by(token);
-            unanswered
-                .extend(self.connections.iter().filter(|&(&token, held)| idle(token, held)).map(|(&token, _)| token));
-            for token in unanswered {
-                self.close(token);
-            }
             self.release(port);
         }
     }
@@ -2122,8 +2122,11 @@ impl Server {
         self.retire(|_| true, "the service is ending");
     }
 
+    /// Whether the process has nothing left to do. The threads of the posts that
+    /// were given up have until `end_by` to give their locks back.
     fn has_ended(&self) -> bool {
-        !self.posts.is_busy() && self.end_by.is_some_and(|by| self.connections.is_empty() || by <= Instant::now())
+        let is_done = self.connections.is_empty() && self.posts.is_idle();
+        !self.posts.is_busy() && self.end_by.is_some_and(|by| is_done || by <= Instant::now())
     }
 }
 
