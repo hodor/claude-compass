@@ -130,8 +130,8 @@ impl WaitingList {
     /// differs, and says whether there are any.
     fn mark_stale(&mut self, now: f64) -> bool {
         for held in &mut self.held {
-            held.is_due |= held.ends.is_some_and(|end| end <= now)
-                || held.pages.iter().any(|(path, meta)| Meta::look(path) != *meta);
+            held.is_due |=
+                held.ends.is_some_and(|end| end <= now) || held.pages.iter().any(|page| !page.is_unchanged());
         }
         self.held.iter().any(|held| held.is_due)
     }
@@ -193,12 +193,15 @@ impl WaitingList {
                 held.waiting = None;
                 continue;
             };
-            reader.is_read = true;
+            let was_whole = mem::replace(&mut reader.is_whole, true);
+            reader.is_unknown = false;
             let judged = reader.judge(name);
-            // With an answer or a page that could not be read, it stays as it was.
-            if !reader.is_read {
+            if !reader.is_whole {
                 held.print = 0;
-            } else {
+            }
+            reader.is_whole &= was_whole;
+            // With a file that could not be read now or before, it stays as it was.
+            if !reader.is_unknown {
                 held.waiting = judged.waiting.filter(|review| *review.id == *stem_of(name)).map(Arc::new);
             }
             (held.pages, held.ends) = (judged.pages, judged.ends);

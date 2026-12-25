@@ -30,7 +30,10 @@ so the sends that waited for it on the lock, and would start the same binary,
 start nothing themselves. A project held by a live Python service stays with it:
 the machine's service releases a project for a Python service that took it while
 it was being attached and that answers, and until it confirms the release
-`serve.json` names it.
+`serve.json` names it. A service is the project's own when its `serve.json` names
+it and it serves this folder (`reviewserve.is_kept_for_another`): a copied
+project folder brings the `serve.json` of its source, which is removed before
+the copy is attached.
 
 A Compass install holds `service/bin/` beside the folder of this module:
 `manifest.json`, which names the file and SHA-256 of each target's binary, and
@@ -354,6 +357,7 @@ def start(vault, on_silent=None):
     info = _find_own_service(vault, on_silent)
     if info is None:
         try:
+            reviewserve.drop_copied_info(vault)
             info = _attach(vault, on_silent)
         except (_NoService, OSError, RuntimeError) as why:
             # An older release's service is seen here by its fixed proof, and then keeps the project.
@@ -377,7 +381,7 @@ def _find_own_service(vault, on_silent, takes_fixed=False):
     takes it."""
     import reviewserve
 
-    info = reviewserve.read_info(vault, waits=True)
+    info = reviewserve.read_own_info(vault, waits=True)
     record = _read_record()
     if info is None or (record is not None and record["pid"] == info["pid"]):
         return None
@@ -387,7 +391,10 @@ def _find_own_service(vault, on_silent, takes_fixed=False):
             "the send stays with it")
         if on_silent is not None:
             on_silent(info)
-    return None if state == reviewserve.ABSENT else info
+    # A service that was too slow to say whose it is has answered by now.
+    if state == reviewserve.ABSENT or state == reviewserve.PROVED and reviewserve.is_kept_for_another(vault, info):
+        return None
+    return info
 
 
 def _list_project(vault):
@@ -573,10 +580,13 @@ def may_be_service(info, answered):
     """Whether the live process `info` names can be a project's service that is
     slow to answer: nothing answered, the process runs Python or the review
     service binary, and its port is taken."""
-    if answered:
-        return False
-    name = Path(_find_image(info["pid"])).name
-    return (name.lower().startswith("python") or name.startswith(BINARY)) and _is_taken(info["port"])
+    return not answered and runs_service_program(info["pid"]) and _is_taken(info["port"])
+
+
+def runs_service_program(pid):
+    """Whether the process `pid` runs Python or the review service binary."""
+    name = Path(_find_image(pid)).name
+    return name.lower().startswith("python") or name.startswith(BINARY)
 
 
 def _ask_recorded_service():
@@ -634,20 +644,50 @@ def _kill_service(pid):
     return True
 
 
+def _list_served(service):
+    """`[vault, port]` of each project of the port record whose `serve.json` names
+    the service `service`."""
+    import reviewserve
+
+    try:
+        recorded = reviewserve.read_ports(reviewserve.ports_path())
+    except (OSError, ValueError):
+        return []
+    found = []
+    for vault in recorded:
+        info = reviewserve.read_info(Path(vault))
+        if info is not None and info["pid"] == service["pid"]:
+            found.append([vault, info["port"]])
+    return found
+
+
+def _hand_on(service, projects):
+    """Name `projects` in the machine record of the ended service `service`, for
+    the next one to serve, when that record names none itself."""
+    held = _read_record_file()
+    if projects and held and held.get("pid") == service["pid"] and not held.get("handover"):
+        with contextlib.suppress(OSError):
+            _write_record({**held, "handover": projects})
+
+
 def _end_service(service, challenge):
     """Have the service `service`, which gave `challenge` with its proof, hand
     its projects over and end; whether its process has ended. One that knows no
-    handover (404), or accepts it and does not end within `HANDOVER_SECONDS`, is
-    stopped. One that gives no other answer is waited for and left running."""
+    handover (404) is stopped, and its projects are handed on for it. One that
+    accepts it and does not end within `HANDOVER_SECONDS` is stopped. One that
+    gives no other answer is waited for and left running."""
     import reviewserve
 
     pid = service["pid"]
     was_service = _is_service_process(pid)
     answer = reviewserve.post_call(service, "handover", {}, challenge, HANDOVER_SECONDS)
     status = None if answer is None else answer[0]
+    served = _list_served(service) if status == 404 else []
     ended = status != 404 and wait_for_end(pid, was_service, HANDOVER_SECONDS)
     if not ended and status in (200, 404):
         ended = (_kill_service(pid) and wait_for_end(pid, was_service, HANDOVER_SECONDS)) or _has_ended(pid, was_service)
+    if ended:
+        _hand_on(service, served)
     log(f"the review service, process {pid}, " + ("ended for a handover" if ended else "did not end"))
     return ended
 
@@ -703,7 +743,7 @@ def stop_listed(vault):
     answer = challenge and reviewserve.post_call(record, "attach", {"vault": folder}, challenge, ATTACH_SECONDS)
     # 409: another service has the project, the one its `serve.json` names.
     if answer and answer[0] in (200, 409):
-        info = reviewserve.read_info(vault)
+        info = reviewserve.read_own_info(vault)
         outcome = None if info is None else reviewserve.stop_service_of(info)
         if outcome is not None:
             return outcome

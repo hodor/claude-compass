@@ -542,6 +542,13 @@ pub mod inject {
         }
     }
 
+    /// The loop begins a look at the project folder `folder` for the main page.
+    pub fn at_main_page(folder: &Path) {
+        if folder.file_name().is_some_and(|name| name == "fault-panic-main-page") {
+            panic!("fault-injection: fault-panic-main-page");
+        }
+    }
+
     /// The loop takes a request for a page of the review `id`.
     pub fn at_loop(id: &str) {
         if id == "fault-panic-loop" {
@@ -604,6 +611,7 @@ pub mod inject {
     pub fn at_page(_: &str, _: &Table) {}
     pub fn at_change(_: &str) {}
     pub fn at_main_request(_: &str) {}
+    pub fn at_main_page(_: &Path) {}
     pub fn at_loop(_: &str) {}
     pub fn at_attach_check(_: &Path) {}
     pub fn at_attach(_: &Path) {}

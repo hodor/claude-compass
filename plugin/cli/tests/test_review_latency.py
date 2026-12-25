@@ -184,6 +184,8 @@ class Commands(ServeProject):
         does."""
         self.write_notes(self.rid, [open_note()], index=1, file="specs/SPEC-001-x.html")
         self.serve()
+        # The entry a service writes when it starts for its project; the shared one moved here from another.
+        reviewserve.reserve_port(self.vault, reviewserve.read_info(self.vault)["port"])
         done = self.run_traced("--reply", self.rid, "n1", "the path stays clear: é, \"quoted\"")
         self.assertEqual((done.returncode, done.stdout, self.own_errors(done)), (0, "", []))
         self.assertNotIn("reviewlib", self.imported(done))

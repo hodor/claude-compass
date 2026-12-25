@@ -2332,11 +2332,11 @@ def doctor(compass_vault):
     and the row is a WARN when no Markdown editor can."""
     import reviewserve
 
-    info = reviewserve.read_info(compass_vault)
+    info = reviewserve.read_own_info(compass_vault)
     if info is None:
         return _without_browser(compass_vault, "starts with the first review")
     address = reviewserve.service_address(info)
-    if reviewserve.probe_service(info):
+    if reviewserve.find_running(compass_vault, takes_fixed=True) is not None:
         return _without_browser(compass_vault, f"the review service answers at {address}")
     return ("WARN", f"serve.json names a service at {address} that does not answer or does not hold this "
             "project's secret", "run `compass review --serve`")

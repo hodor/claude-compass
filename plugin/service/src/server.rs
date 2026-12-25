@@ -1031,7 +1031,13 @@ impl Server {
 
     /// A request of the routes of `home`.
     fn take_main_page(&mut self, token: Token, request: &Request, is_local: bool) -> Option<Answer> {
-        let taken = self.main_page.take(token, request, is_local, &self.secret, self.projects.is_empty());
+        let is_idle = self.projects.is_empty();
+        let taken =
+            fault::guard(Context::Service, || self.main_page.take(token, request, is_local, &self.secret, is_idle));
+        let Some(taken) = taken else {
+            self.renew_main_page();
+            return Some(Answer { headers: home::HEADERS.into(), ..Answer::refusal(500) });
+        };
         let connection = self.connections.get_mut(&token)?;
         match taken {
             Take::Answer(answer) => {
@@ -1048,12 +1054,30 @@ impl Server {
         None
     }
 
+    /// Puts a new state in the place of the one that a panic of the routes of
+    /// `home` left half changed. The connections it had are closed.
+    fn renew_main_page(&mut self) {
+        let held = self.main_page.connections();
+        self.main_page = Home::new(&self.home, self.times, Arc::clone(&self.waker));
+        self.main_page.stay_for_page();
+        for token in held {
+            self.close(token);
+        }
+    }
+
     /// Does what the routes of `home` have due.
     fn run_main_page(&mut self, now: Instant) {
         let connections = &self.connections;
         let is_behind =
             |token| connections.get(&token).is_some_and(|held: &Connection| held.output.len() - held.sent > BEHIND);
-        for act in self.main_page.run(now, is_behind) {
+        let mut acts = Vec::new();
+        let is_done = fault::guard(Context::Service, || self.main_page.run(now, is_behind, &mut acts)).is_some();
+        if !is_done {
+            self.renew_main_page();
+            // The connections of its clicks are closed.
+            acts.retain(|act| !matches!(act, Act::Attach(..)));
+        }
+        for act in acts {
             match act {
                 Act::Answer(tokens, answer) => {
                     for token in tokens {
