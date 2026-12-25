@@ -46,14 +46,16 @@ class FakePage:
     address (`after_move` is "go": it loads the new review and polls that one
     under a new page id), stays (`"stay"`: it polls its own review again, as a
     page does that holds unsaved text) or vanishes (`"vanish"`); `polls` ends it
-    after that many answers."""
+    after that many answers, `polls_after_move` after that many that follow the
+    first move."""
 
-    def __init__(self, project, rid, page_id, after_move="go", polls=None):
+    def __init__(self, project, rid, page_id, after_move="go", polls=None, polls_after_move=None):
         self.project = project
         self.rid = rid
         self.page_id = page_id
         self.after_move = after_move
         self.polls = polls
+        self.polls_after_move = polls_after_move
         self.answers = []
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True)
@@ -61,7 +63,7 @@ class FakePage:
         project.addCleanup(self.end)
 
     def run(self):
-        while not self.stop.is_set() and (self.polls is None or len(self.answers) < self.polls):
+        while not self.stop.is_set() and not self.has_enough():
             path = f"/r/{self.rid}/{self.project.token(self.rid)}/live?page={self.page_id}"
             try:
                 status, _, body = http_request(self.project.service.port, "GET", path)
@@ -80,6 +82,12 @@ class FakePage:
             if move is not None and self.after_move == "go":
                 self.rid = move.split("/")[2]
                 self.page_id += "x"
+
+    def has_enough(self):
+        if self.polls is not None and len(self.answers) >= self.polls:
+            return True
+        moved = [at for at, answer in enumerate(self.answers) if answer is not None]
+        return self.polls_after_move is not None and bool(moved) and len(self.answers) > moved[0] + self.polls_after_move
 
     def collect_moves(self):
         return [answer for answer in self.answers if answer is not None]
@@ -134,12 +142,12 @@ class Following(WebProject):
         """Adversarial where: the address is delivered to the same page on every
         poll, so a page that stays on its review is told again and again."""
         first = self.start(self.doc, self.page)["id"]
-        page = self.open_live_page(first, PAGE_A, after_move="stay", polls=3)
+        page = self.open_live_page(first, PAGE_A, after_move="stay", polls_after_move=2)
         self.close_review(first)
         second = self.send(str(self.doc), str(self.page))["id"]
-        page.thread.join(10)
+        page.thread.join(20)
+        self.assertFalse(page.thread.is_alive(), "the page did not get its two answers after the move")
         self.assertEqual(page.collect_moves(), [self.address_of(second)])
-        self.assertEqual(len(page.answers), 3)
 
     def test_a_page_with_no_poll_for_longer_than_the_live_window_counts_as_gone(self):
         """Adversarial where: a page that was closed minutes ago is counted as
