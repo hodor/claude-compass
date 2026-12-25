@@ -12148,6 +12148,41 @@ describe("page: a write of the page that fails", () => {
     assert.equal(pgRead(r.app).notes[0].kind, "research");
   });
 
+  // Adversarial where: the page posts all its notes again for a message, and the change that failed before takes
+  // its own second post for a newer write: it is dropped, and the page is told that it is stored.
+  test("stores a change of a note that failed in two saves of the page, when nobody else wrote", async (t) => {
+    const changes = { kind: "good", resolved: true, deleted: true, anchor: { ...pgNote("n1").anchor, card_id: "c-idea" } };
+    for (const [key, value] of Object.entries(changes)) {
+      const r = await open(t);
+      const mark = pgNote("n1", { [key]: value });
+      await pgFromFrame(r.frame, pgNotesMsg(1, [pgNote("n1"), pgNote("n2")]));
+      r.disk.full = true;
+      await pgFromFrame(r.frame, pgNotesMsg(2, [mark, pgNote("n2")]));
+      await pgFromFrame(r.frame, pgNotesMsg(3, [mark, pgNote("n2", { messages: [...pgNote("n2").messages, pgMsg("human", 9, "more")] })]));
+      r.disk.full = false;
+      await r.wait();
+      assert.deepEqual(pgRead(r.app).notes[0][key], value, key);
+    }
+  });
+
+  // Adversarial where: a message said in one panel empties a draft that panel never had, and the half typed
+  // text that waits in the other panel is taken for older and dropped.
+  test("keeps a half typed text that waits while another panel says a message in the same note", async (t) => {
+    const r = await open(t);
+    r.disk.full = true;
+    await r.type("half typed", 1);
+    r.disk.full = false;
+    await openDoc(r.app, PG_REC);
+    await r.plugin.openViewPanel();
+    await settle();
+    const second = await pgUntil(() => pgFrameIn(viewEl(r.app)), "the page in the view panel");
+    await pgLoad(second);
+    await pgFromFrame(second, { type: "draft", note: "n1", text: "", rev: 1 });
+    await pgFromFrame(second, pgNotesMsg(2, [pgNote("n1", { messages: [...pgNote("n1").messages, pgMsg("human", 9, "said")] })]));
+    await r.wait();
+    assert.equal((pgRead(r.app).drafts || {}).n1, "half typed");
+  });
+
   // Adversarial where: two picks of one id and different types take one place, and the first is dropped.
   test("holds a place for each pick by its type and id", async (t) => {
     const r = await open(t);
