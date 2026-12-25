@@ -7,6 +7,7 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::mem;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
@@ -23,26 +24,42 @@ pub const TRIES: usize = 50;
 /// The locks of dead writers that a thread is taking away.
 static CLEARING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-/// Why nothing was read or written: the words of the refusal and its status.
-pub struct Fault {
+/// Why nothing was read or written.
+pub struct Fault(Box<Refusal>);
+
+/// The words of a refusal and its status.
+pub struct Refusal {
     pub status: u16,
     pub words: String,
     /// Whether the file to make was there already.
     pub is_taken: bool,
 }
 
+impl Deref for Fault {
+    type Target = Refusal;
+
+    fn deref(&self) -> &Refusal {
+        &self.0
+    }
+}
+
 impl Fault {
+    #[cold]
+    #[inline(never)]
+    fn new(status: u16, words: String, is_taken: bool) -> Self {
+        Self(Box::new(Refusal { status, words, is_taken }))
+    }
+
     /// What was sent, or a file, does not allow the write.
     #[cold]
     pub fn refused(words: String) -> Self {
-        Self { status: 409, words, is_taken: false }
+        Self::new(409, words, false)
     }
 
     /// Another writer kept its turn to write `path`.
     #[cold]
     pub fn late(path: &Path) -> Self {
-        let words = format!("{} is being written by another process", name_of(path));
-        Self { status: 503, words, is_taken: false }
+        Self::new(503, format!("{} is being written by another process", name_of(path)), false)
     }
 }
 
@@ -57,7 +74,7 @@ pub fn name_error(error: &io::Error, path: &Path) -> String {
 #[cold]
 fn cannot_write(error: &io::Error, path: &Path) -> Fault {
     let words = format!("the review files could not be written ({})", name_error(error, path));
-    Fault { status: 503, words, is_taken: error.kind() == io::ErrorKind::AlreadyExists }
+    Fault::new(503, words, error.kind() == io::ErrorKind::AlreadyExists)
 }
 
 impl From<io::Error> for Fault {
@@ -65,7 +82,7 @@ impl From<io::Error> for Fault {
     #[inline(never)]
     fn from(error: io::Error) -> Self {
         let words = format!("the review files could not be written ({error})");
-        Self { status: 503, words, is_taken: error.kind() == io::ErrorKind::AlreadyExists }
+        Self::new(503, words, error.kind() == io::ErrorKind::AlreadyExists)
     }
 }
 
@@ -73,7 +90,7 @@ impl From<io::Error> for Fault {
 #[cold]
 #[inline(never)]
 pub fn refusal(status: u16, words: &str) -> Fault {
-    Fault { status, words: words.to_string(), is_taken: false }
+    Fault::new(status, words.to_string(), false)
 }
 
 /// Whether another program keeps the file from being opened, moved or removed.

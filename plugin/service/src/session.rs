@@ -4,15 +4,15 @@
 //! place of a document in it, and both lanes take it by its mutex.
 #![allow(dead_code)]
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-use crate::fault;
 use crate::pyvalue::{Form, Value, dumps};
+use crate::{fault, order};
 
 /// The start of a SHA-256, by which two texts are told apart without keeping
 /// them.
@@ -149,14 +149,17 @@ pub struct Proposal {
     at: String,
 }
 
-/// The move that each of `notes` proposes.
-pub fn proposals_of(notes: &[Value]) -> BTreeSet<Proposal> {
+/// The moves that `notes` propose, each once and in order.
+pub fn proposals_of(notes: &[Value]) -> Vec<Proposal> {
     let read = |note: &Value| {
         let proposal = note.get("proposal")?;
         let card = proposal.get("card_id")?.as_str()?.to_string();
         Some(Proposal { note: id_of(note)?.to_string(), card, at: dump(proposal.get("at"), Form::Line) })
     };
-    notes.iter().filter_map(read).collect()
+    let mut proposals: Vec<Proposal> = notes.iter().filter_map(read).collect();
+    order::sort(&mut proposals);
+    proposals.dedup();
+    proposals
 }
 
 /// One open page.
@@ -173,7 +176,7 @@ pub struct Page {
     /// The mark of its status, of its tour, and the moves it proposed.
     pub status: Mark,
     pub tour: Mark,
-    pub proposals: BTreeSet<Proposal>,
+    pub proposals: Vec<Proposal>,
     /// The answers of the page and their choices, once they are read.
     pub fields: Option<Arc<Value>>,
 }
@@ -190,7 +193,7 @@ impl Page {
             text: text.map(mark),
             status: mark("null"),
             tour: tour_key(body.filter(|body| body.get("tour").is_some_and(|tour| tour.as_list().is_some()))),
-            proposals: BTreeSet::new(),
+            proposals: Vec::new(),
             fields: None,
         };
         if let Some(body) = body {
@@ -226,8 +229,9 @@ const VIEWS_HELD: usize = 16;
 
 /// The sessions of one document: that of the pages which give no name, and those
 /// of the loads that have one, the newest last.
-#[derive(Default)]
 struct Loads {
+    review: String,
+    position: usize,
     unnamed: Arc<Mutex<Page>>,
     named: Vec<(String, Arc<Mutex<Page>>)>,
 }
@@ -244,14 +248,22 @@ impl Loads {
     }
 }
 
-type Held = HashMap<(String, usize), Loads>;
+/// Those of the document at `position` of the review `id`, begun when it has none.
+fn loads_of<'a>(held: &'a mut Vec<Loads>, id: &str, position: usize) -> &'a mut Loads {
+    let at = held.iter().position(|loads| loads.position == position && loads.review == id);
+    let at = at.unwrap_or_else(|| {
+        held.push(Loads { review: id.to_string(), position, unnamed: Arc::default(), named: Vec::new() });
+        held.len() - 1
+    });
+    &mut held[at]
+}
 
 /// The page sessions of one project, by review and position.
 #[derive(Default)]
-pub struct Sessions(Mutex<Held>);
+pub struct Sessions(Mutex<Vec<Loads>>);
 
 impl Sessions {
-    fn lock(&self) -> MutexGuard<'_, Held> {
+    fn lock(&self) -> MutexGuard<'_, Vec<Loads>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -260,7 +272,7 @@ impl Sessions {
     /// held begins empty, as after the service began anew.
     pub fn get(&self, id: &str, position: usize, view: &str) -> Arc<Mutex<Page>> {
         let mut held = self.lock();
-        let loads = held.entry((id.to_string(), position)).or_default();
+        let loads = loads_of(&mut held, id, position);
         if view.is_empty() {
             return Arc::clone(&loads.unnamed);
         }
@@ -274,7 +286,7 @@ impl Sessions {
     /// that give no name, for a page that was just served.
     pub fn begin(&self, id: &str, position: usize, view: &str, page: Page) {
         let mut held = self.lock();
-        let loads = held.entry((id.to_string(), position)).or_default();
+        let loads = loads_of(&mut held, id, position);
         if view.is_empty() {
             loads.unnamed = Arc::new(Mutex::new(page));
         } else {
@@ -284,12 +296,12 @@ impl Sessions {
 
     /// How many documents of the review `id` have a session.
     pub fn count(&self, id: &str) -> usize {
-        self.lock().keys().filter(|(held, _)| held == id).count()
+        self.lock().iter().filter(|loads| loads.review == id).count()
     }
 
     /// Drops the sessions of the reviews that `is_open` does not name.
     pub fn retain(&self, is_open: impl Fn(&str) -> bool) {
-        self.lock().retain(|(id, _), _| is_open(id));
+        self.lock().retain(|loads| is_open(&loads.review));
     }
 
     /// Drops the sessions of the reviews that a change of the files `names` of
@@ -304,7 +316,7 @@ impl Sessions {
                 matches!(is_there(closed), Ok(true)) || matches!(is_there(request), Ok(false))
             }
         };
-        let ids: HashSet<String> = self.lock().keys().map(|(id, _)| id.clone()).collect();
+        let ids: HashSet<String> = self.lock().iter().map(|loads| loads.review.clone()).collect();
         let over: HashSet<String> = ids.into_iter().filter(|id| is_over(id)).collect();
         if !over.is_empty() {
             self.retain(|id| !over.contains(id));

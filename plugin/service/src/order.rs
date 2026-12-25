@@ -1,7 +1,8 @@
 //! Sorting. The items of every type go through one sort of their places, so
-//! the binary holds one copy of the standard library's sort.
+//! the binary holds one copy of the sort, a merge of ever longer runs.
 
 use std::cmp::Ordering;
+use std::mem;
 
 /// Sorts `items` by `compare`. Items that are equal stay in order.
 pub fn sort_by<T>(items: &mut [T], compare: impl Fn(&T, &T) -> Ordering) {
@@ -23,7 +24,25 @@ pub fn sort<T: Ord>(items: &mut [T]) {
 /// For each of `count` places, the place its item has once sorted.
 fn rank(count: usize, compare: &dyn Fn(usize, usize) -> Ordering) -> Vec<usize> {
     let mut places: Vec<usize> = (0..count).collect();
-    places.sort_by(|&a, &b| compare(a, b));
+    let mut merged = places.clone();
+    let mut run = 1;
+    while run < count {
+        for start in (0..count).step_by(2 * run) {
+            let (middle, end) = (count.min(start + run), count.min(start + 2 * run));
+            // Two runs in order already are one.
+            let is_one = middle == end || compare(places[middle], places[middle - 1]).is_ge();
+            let (mut left, mut right) = (start, middle);
+            for place in &mut merged[start..end] {
+                let is_right =
+                    left == middle || (!is_one && right < end && compare(places[right], places[left]).is_lt());
+                let from = if is_right { &mut right } else { &mut left };
+                *place = places[*from];
+                *from += 1;
+            }
+        }
+        mem::swap(&mut places, &mut merged);
+        run *= 2;
+    }
     let mut ranks = vec![0; count];
     for (rank, place) in places.into_iter().enumerate() {
         ranks[place] = rank;

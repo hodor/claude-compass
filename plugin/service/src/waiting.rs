@@ -1177,14 +1177,11 @@ impl<'a> Reader<'a> {
         key: K,
         path: &Path,
         meta: Option<Meta>,
-        read: impl Fn(&Path) -> io::Result<Option<T>>,
+        read: &dyn Fn(&Path) -> io::Result<Option<T>>,
     ) -> Option<Arc<T>> {
         let held = shelf.lock().get(&key).map(|held| (held.meta, held.reading, Arc::clone(&held.value)));
-        if let Some((_, reading, value)) = held.as_ref().filter(|(held, reading, _)| {
-            meta.is_some() && *held == meta && (*reading == SETTLED || *reading == self.number)
-        }) {
-            self.is_recent |= *reading != SETTLED;
-            return Some(Arc::clone(value));
+        if held.as_ref().is_some_and(|(held, reading, _)| self.is_current(*held, *reading, meta)) {
+            return held.map(|(_, _, value)| value);
         }
         let is_settled = meta.is_some_and(Meta::is_settled);
         self.is_recent |= meta.is_some() && !is_settled;
@@ -1200,16 +1197,26 @@ impl<'a> Reader<'a> {
             return held.map(|(_, _, value)| value);
         }
         let value = value.map(Arc::new);
-        let former = if let Some(value) = &value {
-            let mut held = shelf.lock();
-            let is_settled = is_settled && forgets == self.cache.forgets.load(Relaxed);
-            let reading = if is_settled { SETTLED } else { self.number };
-            held.insert(key, Held { meta, reading, value: Arc::clone(value) })
-        } else {
-            shelf.lock().remove(&key)
+        let mut kept = shelf.lock();
+        let former = match &value {
+            Some(value) => {
+                let is_settled = is_settled && forgets == self.cache.forgets.load(Relaxed);
+                let reading = if is_settled { SETTLED } else { self.number };
+                kept.insert(key, Held { meta, reading, value: Arc::clone(value) })
+            }
+            None => kept.remove(&key),
         };
+        drop(kept);
         shelf.is_replaced.fetch_or(former.is_some(), Relaxed);
         value
+    }
+
+    /// Whether what was read in the reading `reading` of a file that was `held`
+    /// then counts for the file that is `meta` now.
+    fn is_current(&mut self, held: Option<Meta>, reading: u64, meta: Option<Meta>) -> bool {
+        let is_current = meta.is_some() && held == meta && (reading == SETTLED || reading == self.number);
+        self.is_recent |= is_current && reading != SETTLED;
+        is_current
     }
 
     /// Runs `read`, which reads the file at `path` and says whether it found
@@ -1288,7 +1295,7 @@ impl<'a> Reader<'a> {
         let path = self.review.join(to_os(name));
         let meta = self.look_at(name, &path)?;
         let read = |path: &Path| read_object(path).map(|body| body.map(Request::parse));
-        self.keep(&self.cache.requests, fold(name).into_owned(), &path, Some(meta), read)
+        self.keep(&self.cache.requests, fold(name).into_owned(), &path, Some(meta), &read)
     }
 
     /// The JSON object in the file `name`, None for one that is not there or is
@@ -1301,13 +1308,13 @@ impl<'a> Reader<'a> {
         // A notes file that was not whole is read again whatever its time says.
         let is_torn = is_notes && self.cache.objects.lock().get(&key).is_some_and(|held| !holds_notes(&held.value));
         let read = |path: &Path| Ok(read_object(path)?.filter(|body| !is_notes || holds_notes(body)));
-        self.keep(&self.cache.objects, key, &path, Some(meta).filter(|_| !is_torn), read)
+        self.keep(&self.cache.objects, key, &path, Some(meta).filter(|_| !is_torn), &read)
     }
 
     /// The record of the last turn of `session` in the file at `path`, None for one
     /// that is not there or is not whole.
     pub fn turn_record(&mut self, session: &str, path: &Path) -> Option<Arc<Value>> {
-        let record = self.keep(&self.cache.turns, session.to_string(), path, None, read_object);
+        let record = self.keep(&self.cache.turns, session.to_string(), path, None, &read_object);
         if self.cache.turns.len() > TURNS_HELD {
             self.cache.turns.retain(|held| held == session);
         }
@@ -1820,7 +1827,7 @@ impl<'a> Reader<'a> {
             let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n").replace('\r', "\n");
             Ok(Some(list_answer_ids(&text)))
         };
-        self.keep(&self.cache.pages, path.clone(), &path, meta, read)
+        self.keep(&self.cache.pages, path.clone(), &path, meta, &read)
     }
 }
 

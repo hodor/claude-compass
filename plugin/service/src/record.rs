@@ -17,21 +17,28 @@ use crate::routes::Call;
 use crate::server::decode_query;
 use crate::waiting::{Reader, Request, strip};
 use crate::writes::{
-    POSITION, answer_review, find_open, find_review, list_folder, read_digits, read_named, read_object, read_position,
-    refuse, refuse_reading, refuse_unread,
+    POSITION, answer_review, find_review, list_folder, open_answered, read_digits, read_named, read_object,
+    read_position, refuse, refuse_unread,
 };
 
 /// The files that a save of this process has the turn for, each by its volume
 /// and number.
 static SAVING: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
-/// The refusals of a record `path` that `error` keeps from being read, or written.
+/// The refusal of a record `path` that `error` keeps from being `done`, read or
+/// written.
+#[cold]
+#[inline(never)]
+fn refuse_error(done: &str, path: &Path, error: &io::Error) -> Fault {
+    refusal(503, &format!("the record could not be {done} ({})", name_error(error, path)))
+}
+
 fn cannot_read(path: &Path) -> impl Fn(io::Error) -> Fault {
-    move |error| refusal(503, &format!("the record could not be read ({})", name_error(&error, path)))
+    move |error| refuse_error("read", path, &error)
 }
 
 fn cannot_write(path: &Path) -> impl Fn(io::Error) -> Fault {
-    move |error| refusal(503, &format!("the record could not be written ({})", name_error(&error, path)))
+    move |error| refuse_error("written", path, &error)
 }
 
 fn is_changed() -> Fault {
@@ -101,10 +108,8 @@ pub fn load(call: &mut Call<'_>) -> Result<String, Fault> {
 /// `POST /r/<id>/<token>/record`: replaces the record by a text, when it still
 /// has the hash `base`.
 pub fn save(call: &mut Call<'_>) -> Result<String, Fault> {
-    let files = &mut call.ground.memory.files;
-    let (name, request) = find_open(files, &call.address.id)?;
-    refuse_reading(&request)?;
-    let body = read_object(std::mem::take(&mut call.request.body), &["base", "document", "text"], true)?;
+    let (name, request, body) = open_answered(call)?;
+    let body = read_object(body, &["base", "document", "text"], true)?;
     let position = read_position(&body, &request)?;
     let (Some(text), Some(base)) = (read_named(&body, "text"), read_named(&body, "base")) else {
         return refuse(400, "text and base are strings");
@@ -119,7 +124,7 @@ pub fn save(call: &mut Call<'_>) -> Result<String, Fault> {
         return refuse(400, "the text is not valid Unicode");
     };
     let mut saving = None;
-    answer_review(files, &name, false, &mut |reader| {
+    answer_review(&mut call.ground.memory.files, &name, false, &mut |reader| {
         let record = find_record(reader, &request, position)?;
         if saving.is_none() {
             let begun = Instant::now();
@@ -209,20 +214,17 @@ fn look_at(path: &Path) -> io::Result<((u64, u64), u64)> {
 /// its old bytes beside it until the disk has the new ones.
 fn replace(path: &Path, data: &[u8], base: &str) -> Result<String, Fault> {
     let (_, names) = identify(path).map_err(cannot_read(path))?;
-    let beside = |end: &str| {
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        unique_end(end).map(|end| path.with_file_name(format!(".{name}{end}")))
-    };
     let old = read_whole(path).map_err(cannot_read(path))?;
     if digest(&old) != base {
         return Err(is_changed());
     }
+    let (end, held) = if names > 1 { (".compass-backup", &*old) } else { (".compass-save", data) };
+    let beside = unique_end(end).map(|end| path.with_file_name(format!(".{}{end}", name_of(path))));
+    let beside = beside.and_then(|beside| Draft::write(beside, held, true)).map_err(cannot_write(path))?;
     if names > 1 {
-        let backup = beside(".compass-backup").and_then(|backup| Draft::write(backup, &old, true));
-        let backup = backup.map_err(cannot_write(path))?;
         let mut file = open_unchanged(path, base)?;
         // It stays when this process ends or fails before the disk has the new text.
-        let backup = backup.keep();
+        let backup = beside.keep();
         if let Err(error) = write_over(path, &mut file, data) {
             let kept = name_of(&backup);
             let why = name_error(&error, path);
@@ -230,15 +232,13 @@ fn replace(path: &Path, data: &[u8], base: &str) -> Result<String, Fault> {
             return Err(refusal(503, &format!("the record could not be written ({words})")));
         }
         drop(file);
-        let _ = persist(&mut || fs::remove_file(&backup));
+        drop(Draft(backup));
     } else {
-        let staged = beside(".compass-save").and_then(|staged| Draft::write(staged, data, true));
-        let staged = staged.map_err(cannot_write(path))?;
         let mut is_stale = false;
         let moved = persist(&mut || {
             // Another program that held the file may have written to it.
             is_stale = digest(&fs::read(path)?) != base;
-            if is_stale { Ok(()) } else { fs::rename(&staged.0, path) }
+            if is_stale { Ok(()) } else { fs::rename(&beside.0, path) }
         });
         moved.map_err(cannot_write(path))?;
         if is_stale {
@@ -261,14 +261,20 @@ fn read_whole(path: &Path) -> io::Result<Vec<u8>> {
 /// The file `path`, opened to be written in place, whose bytes still have the
 /// hash `base`.
 fn open_unchanged(path: &Path, base: &str) -> Result<File, Fault> {
-    let (mut opened, mut held) = (None, Vec::new());
+    let (mut opened, mut hash) = (None, Sha256::new());
     let read = persist(&mut || {
-        held.clear();
+        hash.reset();
         let file = opened.insert(OpenOptions::new().read(true).write(true).open(path)?);
-        file.read_to_end(&mut held).map(drop)
+        let mut part = [0; 4096];
+        loop {
+            match file.read(&mut part)? {
+                0 => return Ok(()),
+                count => hash.update(&part[..count]),
+            }
+        }
     });
     read.map_err(cannot_write(path))?;
-    opened.filter(|_| digest(&held) == base).ok_or_else(is_changed)
+    opened.filter(|_| hex(&hash.finalize()) == base).ok_or_else(is_changed)
 }
 
 /// Puts `data` in place of the bytes of `file`, opened from `path`, and has the

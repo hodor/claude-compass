@@ -4,7 +4,7 @@
 //! that is slow to read hears the newest state and not each one before it.
 
 use std::cell::{Cell, OnceCell};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
@@ -506,7 +506,7 @@ struct Told {
     /// The mark of the status that the page was served with.
     served: Mark,
     tour: Mark,
-    proposals: BTreeSet<Proposal>,
+    proposals: Vec<Proposal>,
     /// The notes sent, beside those the session knows.
     sent: Known,
     /// The notes file as it was last read, and the hash of what it says.
@@ -562,7 +562,7 @@ impl Told {
     /// before.
     fn tell_moves(&mut self, out: &mut Vec<u8>, notes: &[Value]) {
         let current = proposals_of(notes);
-        for proposal in current.difference(&self.proposals) {
+        for proposal in current.iter().filter(|proposal| !self.proposals.contains(proposal)) {
             let (note, card) = (quote_json(&proposal.note), quote_json(&proposal.card));
             say(out, &format!("{{\"type\": \"move-proposal\", \"note\": {note}, \"card_id\": {card}}}"));
         }

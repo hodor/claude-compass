@@ -74,6 +74,18 @@ fn set(members: &mut Members, key: &str, value: Value) {
     members.insert(key.to_string(), value);
 }
 
+/// `set` of a text.
+#[inline(never)]
+fn set_text(members: &mut Members, key: &str, text: &str) {
+    set(members, key, as_text(text));
+}
+
+/// The items of the list that the member `key` of `value` is.
+#[inline(never)]
+fn list_of<'a>(value: &'a Value, key: &str) -> &'a [Value] {
+    value.get(key).and_then(Value::as_list).unwrap_or_default()
+}
+
 /// The members of the object that `json`, a text of this module, writes.
 fn make_members(json: &str) -> Members {
     match pyvalue::loads(json) {
@@ -117,13 +129,21 @@ pub fn find_open(files: &mut Project, id: &str) -> Result<(String, Arc<Request>)
     found.ok_or_else(|| refusal(404, "no such review"))
 }
 
-fn refuse_ended(reader: &mut Reader<'_>, name: &str) -> Result<(), Fault> {
-    if reader.has_ended(name) { refuse(410, "the review is closed") } else { Ok(()) }
+/// `find_open` of the review that a page or the bar answers, which is no page to
+/// read; its request with the name of its file, and the body that was sent.
+pub fn open_answered(call: &mut Call<'_>) -> Result<(String, Arc<Request>, Vec<u8>), Fault> {
+    let (name, request) = find_open(&mut call.ground.memory.files, &call.address.id)?;
+    refuse_reading(&request)?;
+    Ok((name, request, mem::take(&mut call.request.body)))
 }
 
 /// Refuses a write to a page to read.
-pub fn refuse_reading(request: &Request) -> Result<(), Fault> {
+fn refuse_reading(request: &Request) -> Result<(), Fault> {
     if request.read_only { refuse(409, "This page is for reading; there is nothing to answer.") } else { Ok(()) }
+}
+
+fn refuse_ended(reader: &mut Reader<'_>, name: &str) -> Result<(), Fault> {
+    if reader.has_ended(name) { refuse(410, "the review is closed") } else { Ok(()) }
 }
 
 /// How often a decision looks at the folder when each look had to wait for a file.
@@ -257,9 +277,9 @@ impl Document<'_> {
 
     /// Names this document in a file about it.
     fn mark(&self, body: &mut Members) {
-        set(body, "id", as_text(self.id));
+        set_text(body, "id", self.id);
         set(body, "index", as_number(self.position as u64));
-        set(body, "file", as_text(self.file));
+        set_text(body, "file", self.file);
     }
 }
 
@@ -299,7 +319,9 @@ fn change_notes(
         r#"{"id": null, "index": null, "file": null, "notes": [], "draft": "", "status": null, "tour": []}"#,
     );
     if let Some(Value::Dict(held)) = &mut read_notes(&path)? {
-        move_members(held, &mut body);
+        for (key, value) in held.take() {
+            body.insert(key, value);
+        }
     }
     document.mark(&mut body);
     change(&mut body)?;
@@ -310,15 +332,6 @@ fn change_notes(
         return Ok(());
     }
     read_notes(&path)?.map(drop).ok_or_else(|| refuse_not_whole(&path))
-}
-
-/// Moves the members of `from` to `to`.
-fn move_members(from: &mut Members, to: &mut Members) {
-    let keys: Vec<String> = from.iter().map(|(key, _)| key.clone()).collect();
-    for key in keys {
-        let value = take_out(from, &key);
-        to.insert(key, value);
-    }
 }
 
 /// `value` as a review file holds it.
@@ -335,11 +348,6 @@ fn write_members(members: &mut Members) -> Result<String, Fault> {
         *members = mem::take(held);
     }
     text
-}
-
-/// The member `key` of an object, which is `null` from then on.
-fn take_out(members: &mut Members, key: &str) -> Value {
-    members.get_mut(key).map_or(Value::Null, |value| mem::replace(value, Value::Null))
 }
 
 /// The list that the member `key` is, empty when it is none.
@@ -405,54 +413,70 @@ fn copy(value: &Value) -> Value {
     dumps(value, Form::Line).and_then(|text| pyvalue::loads(&text)).unwrap_or(Value::Null)
 }
 
-/// Adds to `messages` those of `others` that it does not hold, and puts all in
-/// the order of their times.
-fn merge_messages(messages: &mut Vec<Value>, others: &[Value]) {
-    let held = messages.iter().filter(|message| matches!(message, Value::Dict(_)));
-    let mut seen: HashSet<Mark> = held.map(message_key).collect();
+/// Adds to `messages` those of `others` that it does not hold, and puts all but
+/// the ones that `removed` names in the order of their times.
+fn merge_messages(messages: &mut Vec<Value>, others: &[Value], removed: &HashSet<Mark>) {
+    let mut seen = HashSet::new();
+    for message in mem::take(messages) {
+        if matches!(message, Value::Dict(_)) {
+            let key = message_key(&message);
+            if removed.contains(&key) {
+                continue;
+            }
+            seen.insert(key);
+        }
+        messages.push(message);
+    }
     for message in others {
-        if matches!(message, Value::Dict(_)) && seen.insert(message_key(message)) {
-            messages.push(copy(message));
+        if matches!(message, Value::Dict(_)) {
+            let key = message_key(message);
+            if !removed.contains(&key) && seen.insert(key) {
+                messages.push(copy(message));
+            }
         }
     }
-    let mut timed: Vec<_> = messages.drain(..).map(|message| (read_time(&message), message)).collect();
-    order::sort_by(&mut timed, |(a, _), (b, _)| a.cmp(b));
-    messages.extend(timed.into_iter().map(|(_, message)| message));
+    order::sort_by(messages, |one, other| read_time(one).cmp(&read_time(other)));
 }
 
 /// The messages that the notes name as removed, each once as its author and its
 /// time, with their keys.
 fn read_removed(notes: [&Value; 2]) -> (Vec<Value>, HashSet<Mark>) {
     let (mut found, mut keys) = (Vec::new(), HashSet::new());
-    for entry in notes.iter().filter_map(|note| note.get("removed")?.as_list()).flatten() {
-        let part = |key| read_named(entry, key).filter(|part| !part.is_empty());
-        if let (Some(author), Some(at)) = (part("author"), part("at"))
-            && keys.insert(message_key(entry))
-        {
-            let mut one = Members::default();
-            set(&mut one, "author", as_text(author));
-            set(&mut one, "at", as_text(at));
-            found.push(Value::Dict(one));
+    for note in notes {
+        for entry in list_of(note, "removed") {
+            let author = read_named(entry, "author").unwrap_or_default();
+            let at = read_named(entry, "at").unwrap_or_default();
+            if !author.is_empty() && !at.is_empty() && keys.insert(message_key(entry)) {
+                let mut one = Members::default();
+                set_text(&mut one, "author", author);
+                set_text(&mut one, "at", at);
+                found.push(Value::Dict(one));
+            }
         }
     }
     (found, keys)
 }
 
-/// Whether `message` has an author and a time that `removed` names.
-fn is_removed(message: &Value, removed: &HashSet<Mark>) -> bool {
-    let has = |key| message.get(key).is_some_and(is_true);
-    has("author") && has("at") && removed.contains(&message_key(message))
+/// The key of the first message of `note` that `removed` does not name, None for
+/// a note with none.
+fn find_first(note: &Value, removed: &HashSet<Mark>) -> Option<Mark> {
+    let mut first = None;
+    for message in list_of(note, "messages") {
+        if matches!(message, Value::Dict(_)) {
+            let (time, key) = (read_time(message), message_key(message));
+            if !removed.contains(&key) && first.as_ref().is_none_or(|(held, _)| time < *held) {
+                first = Some((time, key));
+            }
+        }
+    }
+    first.map(|(_, key)| key)
 }
 
-/// The key of the first message of a note of the file and of one of a page that
-/// neither removed, None for a note with none.
+/// `find_first` of a note of the file and of one of a page, without the messages
+/// that either says are removed.
 fn find_firsts(have: &Value, note: &Value) -> [Option<Mark>; 2] {
     let (_, removed) = read_removed([have, note]);
-    [have, note].map(|note| {
-        let messages = note.get("messages").and_then(Value::as_list).unwrap_or_default().iter();
-        let left = messages.filter(|message| matches!(message, Value::Dict(_)) && !is_removed(message, &removed));
-        left.min_by_key(|message| read_time(message)).map(message_key)
-    })
+    [find_first(have, &removed), find_first(note, &removed)]
 }
 
 /// Whether two notes have the same first message.
@@ -518,10 +542,29 @@ fn is_deleted(note: &Value) -> bool {
     matches!(note.get("deleted"), Some(Value::Bool(true)))
 }
 
-/// The place of each note by its id.
+/// Texts, each with a number.
+type Places = HashMap<String, usize>;
+
+/// Adds `text` to `places`; whether it was not there.
 #[inline(never)]
-fn index(notes: &[Value]) -> HashMap<String, usize> {
-    notes.iter().enumerate().filter_map(|(at, note)| Some((id_of(note)?.to_string(), at))).collect()
+fn add(places: &mut Places, text: &str, at: usize) -> bool {
+    places.insert(text.to_string(), at).is_none()
+}
+
+#[inline(never)]
+fn holds(places: &Places, text: &str) -> bool {
+    places.contains_key(text)
+}
+
+/// The place of each note by its id, that of the last one with the id.
+fn index(notes: &[Value]) -> Places {
+    let mut places = Places::new();
+    for (at, note) in notes.iter().enumerate() {
+        if let Some(id) = id_of(note) {
+            add(&mut places, id, at);
+        }
+    }
+    places
 }
 
 /// How many page loads `page_ids` of a notes file holds, beside each other one
@@ -538,7 +581,7 @@ struct Origin<'a> {
     view: &'a str,
     /// The ids of the notes that the page was loaded with, None when it does not
     /// say.
-    loaded: Option<HashSet<&'a str>>,
+    loaded: Option<Places>,
     /// The notes that the message names, as the page last sent them.
     copies: &'a [Value],
     /// The names of the members that the person changed on the page, by the page's
@@ -549,10 +592,13 @@ struct Origin<'a> {
 impl<'a> Origin<'a> {
     fn read(message: &'a Value) -> Self {
         let view = read_view(message);
-        let list = |key| message.get(key).and_then(Value::as_list).filter(|_| !view.is_empty());
-        let loaded = list("loaded").map(|ids| ids.iter().filter_map(Value::as_str).collect());
-        let changed = message.get("changed").filter(|_| !view.is_empty());
-        Self { view, loaded, copies: list("of").unwrap_or_default(), changed }
+        let told = |key| message.get(key).filter(|_| !view.is_empty());
+        let loaded = told("loaded").and_then(Value::as_list).map(|ids| {
+            let mut loaded = Places::new();
+            ids.iter().filter_map(Value::as_str).for_each(|id| _ = add(&mut loaded, id, 0));
+            loaded
+        });
+        Self { view, loaded, copies: told("of").and_then(Value::as_list).unwrap_or_default(), changed: told("changed") }
     }
 }
 
@@ -562,53 +608,61 @@ impl<'a> Origin<'a> {
 struct Names<'a> {
     origin: &'a Origin<'a>,
     ids: Members,
+    /// Whether `ids` are other ones than the file holds.
+    is_changed: bool,
     /// The ids in the file of the notes that the other loads made, for a page that
     /// does not say what it was loaded with.
-    made: HashSet<String>,
+    made: Places,
 }
 
 impl<'a> Names<'a> {
     fn read(body: &Members, origin: &'a Origin<'a>) -> Self {
-        let mut ids = Members::default();
-        for (id, file_id) in page_ids(body.get("page_ids"), origin.view) {
-            set(&mut ids, id, as_text(file_id));
-        }
-        let mut made = HashSet::new();
-        if let (None, Some(Value::Dict(pages))) = (&origin.loaded, body.get("page_ids")) {
-            for (view, _) in pages.iter().filter(|(view, _)| !view.is_empty() && *view != origin.view) {
-                made.extend(page_ids(body.get("page_ids"), view).into_iter().map(|(_, file_id)| file_id.to_string()));
+        let mut names = Self { origin, ids: Members::default(), is_changed: false, made: Places::new() };
+        if let Some(Value::Dict(pages)) = body.get("page_ids") {
+            for (view, _) in pages.iter() {
+                for (id, file_id) in page_ids(body.get("page_ids"), view) {
+                    if *view == origin.view {
+                        set_text(&mut names.ids, id, file_id);
+                    } else if origin.loaded.is_none() && !view.is_empty() {
+                        add(&mut names.made, file_id, 0);
+                    }
+                }
             }
         }
-        Self { origin, ids, made }
+        names
+    }
+
+    fn give(&mut self, id: &str, file_id: &str) {
+        self.is_changed = true;
+        set_text(&mut self.ids, id, file_id);
     }
 
     /// Puts the ids in `body` when they changed. The load that they changed for
     /// is the last of those held. Of the ones before the last `PAGES_KEPT` those
     /// with a note that holds no message stay: nothing else tells whose it is.
     fn keep(self, body: &mut Members) {
-        let old = Self::read(body, self.origin).ids;
-        if old.len() == self.ids.len()
-            && old.iter().all(|(id, held)| self.ids.get(id).is_some_and(|new| new.equals(held)))
-        {
+        if !self.is_changed {
             return;
         }
         let mut pages = take_object(body, "page_ids");
         pages.remove(self.origin.view);
         set(&mut pages, self.origin.view, Value::Dict(self.ids));
-        let extra = pages.len().saturating_sub(PAGES_KEPT);
-        let pages = Value::Dict(pages);
-        let mut oldest: Vec<String> = Vec::new();
-        if let (Value::Dict(held), true) = (&pages, extra > 0) {
-            let notes = body.get("notes").and_then(Value::as_list).unwrap_or_default().iter();
-            let bare = notes.filter(|note| !is_deleted(note) && find_firsts(note, note)[0].is_none());
-            let bare: HashSet<&str> = bare.filter_map(id_of).collect();
-            let is_bare = |view: &str| page_ids(Some(&pages), view).iter().any(|(_, file_id)| bare.contains(file_id));
-            oldest.extend(held.iter().take(extra).map(|(view, _)| view).filter(|view| !is_bare(view)).cloned());
+        let mut extra = pages.len().saturating_sub(PAGES_KEPT);
+        if extra > 0 {
+            let mut bare = Places::new();
+            for note in body.get("notes").and_then(Value::as_list).unwrap_or_default() {
+                if let (Some(id), false, None) = (id_of(note), is_deleted(note), find_firsts(note, note)[0]) {
+                    add(&mut bare, id, 0);
+                }
+            }
+            retain(&mut pages, &mut |_, ids| {
+                let is_new = extra == 0;
+                extra = extra.saturating_sub(1);
+                let is_bare = |file_id: &Value| file_id.as_str().is_some_and(|file_id| holds(&bare, file_id));
+                is_new || matches!(ids, Value::Dict(ids) if ids.iter().any(|(_, file_id)| is_bare(file_id)))
+            });
         }
-        set(body, "page_ids", pages);
-        if let (Some(Value::Dict(pages)), false) = (body.get_mut("page_ids"), oldest.is_empty()) {
-            oldest.iter().for_each(|view| drop(pages.remove(view)));
-        }
+        set(body, "page_ids", Value::Dict(pages));
     }
 
     fn get(&self, id: &str) -> Option<&str> {
@@ -621,18 +675,19 @@ impl<'a> Names<'a> {
     }
 
     fn is_loaded(&self, id: &str) -> bool {
-        self.origin.loaded.as_ref().is_some_and(|loaded| loaded.contains(id))
+        self.origin.loaded.as_ref().is_some_and(|loaded| holds(loaded, id))
     }
 
     /// Drops the id of each note of `sent` whose words are not those of the note
     /// that has it in the file: the pages that give no name share one map.
-    fn drop_others(&mut self, notes: &[Value], sent: &[Value]) {
+    fn drop_others(&mut self, notes: &[Value], sent: &[&Value]) {
         for note in sent {
             let id = id_of(note).unwrap_or_default();
-            let have = self.get(id).and_then(|file_id| notes.iter().find(|have| id_of(have) == Some(file_id)));
+            let have = self.get(id).and_then(|file_id| find_note(notes, file_id));
             if let Some([Some(one), Some(other)]) = have.map(|have| find_firsts(have, note))
                 && one != other
             {
+                self.is_changed = true;
                 self.ids.remove(id);
             }
         }
@@ -644,77 +699,115 @@ impl<'a> Names<'a> {
     /// file only under its first message, and each such note gets its id here.
     /// Else a note is told by its words and its place, one that another load made
     /// by its words alone, and only one stored under another id gets it here.
-    fn claim(&mut self, notes: &[Value], sent: &[Value]) {
+    fn claim(&mut self, notes: &[Value], sent: &[&Value]) {
         if self.origin.view.is_empty() {
             self.drop_others(notes, sent);
         }
-        let (held, given) = (index(notes), index(sent));
-        let mut used: HashSet<&str> = self.ids.iter().filter_map(|(_, file_id)| file_id.as_str()).collect();
-        let mut taken: HashSet<String> = used.iter().map(|id| id.to_string()).collect();
-        taken.extend(held.keys().chain(given.keys()).cloned());
-        let numbers = taken.iter().filter_map(|id| read_number(id.strip_prefix('n')?)?.1.parse::<u64>().ok());
-        let mut number = numbers.max().unwrap_or(0);
+        // Each note of the page once that has no id here, the last under its id.
+        let mut unnamed: Vec<(&str, Vec<&Value>)> = Vec::new();
+        let mut places = Places::new();
+        let (mut used, mut taken) = (Places::new(), Places::new());
+        for note in sent {
+            let id = id_of(note).unwrap_or_default();
+            add(&mut taken, id, 0);
+            if self.get(id).is_none() {
+                let at = places.get(id).copied().unwrap_or(unnamed.len());
+                if at == unnamed.len() {
+                    add(&mut places, id, at);
+                    unnamed.push((id, Vec::new()));
+                }
+                unnamed[at].1.push(note);
+            }
+        }
+        if unnamed.is_empty() {
+            return;
+        }
+        for (_, file_id) in self.ids.iter() {
+            let file_id = file_id.as_str().unwrap_or_default();
+            add(&mut used, file_id, 0);
+            add(&mut taken, file_id, 0);
+        }
         // The notes of the file by their ids, in the order the ids first come. Of
         // notes with one id the last counts, the one that a merge changes.
-        let mut listed = HashSet::new();
-        let ids = notes.iter().filter_map(id_of).filter(|id| !id.is_empty() && listed.insert(*id));
-        let named: Vec<(&str, &Value)> = ids.filter_map(|id| Some((id, &notes[*held.get(id)?]))).collect();
-        // The id of the first of them that is `note` by `is_one`.
-        let nowhere = HashSet::new();
-        let find = |note: &Value, used: &HashSet<&str>, made: &HashSet<String>, is_one: fn(&Value, &Value) -> bool| {
-            let mut free = named.iter().filter(|(id, _)| !used.contains(id) && !made.contains(*id));
-            free.find(|(_, have)| is_one(have, note)).map(|(id, _)| *id)
-        };
-        let is_told = self.origin.loaded.is_some();
-        let keeps = |id: &str, note: &Value| {
-            !used.contains(id)
-                && held.get(id).is_none_or(|&at| {
-                    share_words(&notes[at], note)
-                        || self.is_loaded(id)
-                        // A note that is this one by its place alone gives way to one with its words.
-                        || (!is_told
-                            && !self.made.contains(id)
-                            && is_same_note(&notes[at], note)
-                            && find(note, &used, &nowhere, share_words).is_none())
-                })
-        };
-        let unnamed: Vec<(&str, &Value)> = sent
-            .iter()
-            .filter_map(|note| Some((id_of(note)?, note)))
-            .filter(|(id, _)| self.get(id).is_none())
-            .collect();
-        let own: HashSet<&str> = unnamed.iter().filter(|(id, note)| keeps(id, note)).map(|(id, _)| *id).collect();
-        used.extend(&own);
-        let mut added = Members::default();
-        for (id, note) in unnamed {
-            if added.get(id).is_some() {
-                continue;
+        let held = index(notes);
+        let mut listed = Places::new();
+        let mut named: Vec<&Value> = Vec::new();
+        for id in notes.iter().filter_map(id_of) {
+            add(&mut taken, id, 0);
+            if !id.is_empty() && add(&mut listed, id, 0) {
+                named.push(&notes[held[id]]);
             }
-            if own.contains(id) {
-                if is_told && !self.is_loaded(id) {
-                    set(&mut added, id, as_text(id));
-                }
-                continue;
-            }
-            let by_mark = || find(note, &used, &self.made, is_same_empty_mark).filter(|_| !is_told);
-            let found = find(note, &used, &nowhere, share_words).or_else(by_mark);
-            let file_id = found.map(str::to_string).unwrap_or_else(|| {
-                loop {
-                    // Past the last number the free ones come.
-                    number = number.wrapping_add(1);
-                    let id = format!("n{number}");
-                    if taken.insert(id.clone()) {
-                        break id;
-                    }
-                }
-            });
-            used.extend(found);
-            set(&mut added, id, Value::Str(file_id));
         }
-        for (id, file_id) in added.iter() {
-            set(&mut self.ids, id, as_text(file_id.as_str().unwrap_or_default()));
+        let numbers = taken.keys().filter_map(|id| read_number(id.strip_prefix('n')?)?.1.parse::<u64>().ok());
+        let mut number = numbers.max().unwrap_or(0);
+        let is_told = self.origin.loaded.is_some();
+        let mut own = vec![false; unnamed.len()];
+        for (at, (id, copies)) in unnamed.iter().enumerate() {
+            let have = held.get(*id).map(|&at| &notes[at]);
+            own[at] = !holds(&used, id)
+                && copies.iter().any(|note| {
+                    have.is_none_or(|have| {
+                        share_words(have, note)
+                            || self.is_loaded(id)
+                            // A note that is this one by its place alone gives way to one with its words.
+                            || (!is_told
+                                && !holds(&self.made, id)
+                                && is_same_note(have, note)
+                                && find_free(&named, &used, None, note, share_words).is_none())
+                    })
+                });
+        }
+        for (at, (id, _)) in unnamed.iter().enumerate() {
+            if own[at] {
+                add(&mut used, id, 0);
+            }
+        }
+        for (at, (id, copies)) in unnamed.iter().enumerate() {
+            if own[at] {
+                if is_told && !self.is_loaded(id) {
+                    self.give(id, id);
+                }
+                continue;
+            }
+            let note = copies[0];
+            let by_words = find_free(&named, &used, None, note, share_words);
+            let by_mark = || find_free(&named, &used, Some(&self.made), note, is_same_empty_mark);
+            if let Some(file_id) = by_words.or_else(|| if is_told { None } else { by_mark() }) {
+                add(&mut used, file_id, 0);
+                self.give(id, file_id);
+                continue;
+            }
+            loop {
+                // Past the last number the free ones come.
+                number = number.wrapping_add(1);
+                let file_id = format!("n{number}");
+                if add(&mut taken, &file_id, 0) {
+                    self.give(id, &file_id);
+                    break;
+                }
+            }
         }
     }
+}
+
+/// The id of the first of `named`, notes of the file, that is `note` by `is_one`
+/// and whose id is neither `used` nor among those that other loads `made`.
+fn find_free<'a>(
+    named: &[&'a Value],
+    used: &Places,
+    made: Option<&Places>,
+    note: &Value,
+    is_one: fn(&Value, &Value) -> bool,
+) -> Option<&'a str> {
+    named.iter().find_map(|have| {
+        let id = id_of(have)?;
+        (!holds(used, id) && !made.is_some_and(|made| holds(made, id)) && is_one(have, note)).then_some(id)
+    })
+}
+
+/// The first of `notes` with the id `id`.
+fn find_note<'a>(notes: &'a [Value], id: &str) -> Option<&'a Value> {
+    notes.iter().find(|note| id_of(note) == Some(id))
 }
 
 /// The id in the file of the note that a message calls `id`. A note that the page
@@ -727,12 +820,12 @@ fn name_note(body: &mut Members, origin: &Origin<'_>, id: &str) -> String {
         return names.file_id(id).to_string();
     };
     let mut notes = take_list(body, "notes");
-    names.claim(&notes, std::slice::from_ref(mine));
+    names.claim(&notes, &[mine]);
     let file_id = names.file_id(id).to_string();
-    if !notes.iter().any(|note| id_of(note) == Some(&file_id)) {
+    if find_note(&notes, &file_id).is_none() {
         let mut note = copy(mine);
         if let Value::Dict(members) = &mut note {
-            set(members, "id", as_text(&file_id));
+            set_text(members, "id", &file_id);
         }
         notes.push(note);
     }
@@ -754,8 +847,7 @@ fn merge_note(have: &mut Value, note: &Value, base: Option<&Value>, changed: Opt
         return;
     };
     let mut messages = take_list(have, "messages");
-    merge_messages(&mut messages, note.get("messages").and_then(Value::as_list).unwrap_or_default());
-    messages.retain(|message| !is_removed(message, &keys));
+    merge_messages(&mut messages, list_of(note, "messages"), &keys);
     for (key, value) in members.iter() {
         let is_named = changed.is_none_or(|names| names.iter().any(|name| name.as_str() == Some(key)));
         let is_old = base.and_then(|base| base.get(key)).is_some_and(|base| is_same_value(key, base, value));
@@ -773,7 +865,7 @@ fn merge_note(have: &mut Value, note: &Value, base: Option<&Value>, changed: Opt
 }
 
 /// Merges the notes that a page sends into those of the file.
-fn merge_notes(notes: &mut Vec<Value>, sent: &[Value], page: &Page, names: &Names<'_>) {
+fn merge_notes(notes: &mut Vec<Value>, sent: &[&Value], page: &Page, names: &Names<'_>) {
     let mut places = index(notes);
     for note in sent {
         let id = id_of(note).unwrap_or_default();
@@ -784,38 +876,39 @@ fn merge_notes(notes: &mut Vec<Value>, sent: &[Value], page: &Page, names: &Name
             let changed = names.origin.changed.and_then(|changed| changed.get(id)?.as_list());
             merge_note(&mut notes[at], note, base.as_ref(), changed);
         } else {
-            places.insert(file_id.to_string(), at);
+            add(&mut places, file_id, at);
             notes.push(copy(note));
         }
         if let (Value::Dict(members), true) = (&mut notes[at], file_id != id) {
-            set(members, "id", as_text(file_id));
+            set_text(members, "id", file_id);
         }
     }
 }
 
-/// Saves the notes that a page sends, each with an id, and takes them as the
-/// page's last copies.
+/// Saves those of the notes `sent` by a page that have an id, and takes them as
+/// the page's last copies.
 #[inline(never)]
 fn save_notes(document: &Document<'_>, page: &mut Page, origin: &Origin<'_>, sent: &[Value]) -> Result<(), Fault> {
+    let sent: Vec<&Value> = sent.iter().filter(|note| id_of(note).is_some_and(|id| !id.is_empty())).collect();
     change_notes(document, &mut |body| {
         let mut names = Names::read(body, origin);
         let mut notes = take_list(body, "notes");
-        names.claim(&notes, sent);
-        merge_notes(&mut notes, sent, page, &names);
+        names.claim(&notes, &sent);
+        merge_notes(&mut notes, &sent, page, &names);
         set(body, "notes", Value::List(notes));
         names.keep(body);
         Ok(())
     })?;
-    page.keep(sent);
+    sent.into_iter().for_each(|note| page.keep(std::slice::from_ref(note)));
     Ok(())
 }
 
 /// Removes the members that `is_kept` does not name.
-fn retain(members: &mut Members, is_kept: &dyn Fn(&str, &Value) -> bool) {
-    let gone: Vec<String> =
-        members.iter().filter(|(key, value)| !is_kept(key, value)).map(|(key, _)| key.clone()).collect();
-    for key in gone {
-        members.remove(&key);
+fn retain(members: &mut Members, is_kept: &mut dyn FnMut(&str, &Value) -> bool) {
+    for (key, value) in members.take() {
+        if is_kept(&key, &value) {
+            members.insert(key, value);
+        }
     }
 }
 
@@ -825,16 +918,16 @@ fn retain(members: &mut Members, is_kept: &dyn Fn(&str, &Value) -> bool) {
 /// wrote.
 fn put_draft(body: &mut Members, id: &str, text: &str, view: &str, clears: Option<&[Value]>) {
     let mut drafts = take_object(body, "drafts");
-    retain(&mut drafts, &|_, value| value.as_str().is_some_and(|text| !text.is_empty()));
+    retain(&mut drafts, &mut |_, value| value.as_str().is_some_and(|text| !text.is_empty()));
     let last = |key: &str| body.get(key).and_then(Value::as_str);
     if let (Some(note), Some(text)) = (last("draft_note"), last("draft"))
         && !text.is_empty()
         && drafts.get(note).is_none()
     {
-        set(&mut drafts, note, as_text(text));
+        set_text(&mut drafts, note, text);
     }
     let mut writers = take_object(body, "drafts_by");
-    retain(&mut writers, &|note, writer| drafts.get(note).is_some() && writer.as_str().is_some());
+    retain(&mut writers, &mut |note, writer| drafts.get(note).is_some() && writer.as_str().is_some());
     let is_kept = text.is_empty()
         && writers.get(id).and_then(Value::as_str) != Some(view)
         && drafts
@@ -846,9 +939,9 @@ fn put_draft(body: &mut Members, id: &str, text: &str, view: &str, clears: Optio
         if text.is_empty() {
             drafts.remove(id);
         } else {
-            set(&mut drafts, id, as_text(text));
+            set_text(&mut drafts, id, text);
             if !view.is_empty() {
-                set(&mut writers, id, as_text(view));
+                set_text(&mut writers, id, view);
             }
         }
     }
@@ -858,10 +951,10 @@ fn put_draft(body: &mut Members, id: &str, text: &str, view: &str, clears: Optio
         set(body, "drafts_by", Value::Dict(writers));
     }
     if !text.is_empty() {
-        set(body, "draft", as_text(text));
-        set(body, "draft_note", as_text(id));
+        set_text(body, "draft", text);
+        set_text(body, "draft_note", id);
     } else if !is_kept && body.get("draft_note").is_none_or(|note| !is_true(note) || note.as_str() == Some(id)) {
-        set(body, "draft", as_text(""));
+        set_text(body, "draft", "");
         body.remove("draft_note");
     }
 }
@@ -905,8 +998,8 @@ fn check_answer(
     }
     let mut given = Members::default();
     set(&mut given, "choice", if choice.is_empty() { Value::Null } else { as_text(choice) });
-    set(&mut given, "text", as_text(text));
-    set(&mut given, "about", as_text(read_named(field, "about").unwrap_or_default()));
+    set_text(&mut given, "text", text);
+    set_text(&mut given, "about", read_named(field, "about").unwrap_or_default());
     set(&mut given, "at", Value::Str(format_now()));
     Ok(given)
 }
@@ -1015,13 +1108,10 @@ fn holds_words(have: Option<&Value>, note: Option<&Value>) -> bool {
     let (Some(have), Some(note)) = (have, note) else {
         return have.is_some();
     };
-    let messages = |note| {
-        let messages = Value::get(note, "messages").and_then(Value::as_list).unwrap_or_default();
-        messages.iter().filter(|message| matches!(message, Value::Dict(_))).map(message_key)
-    };
     let (_, mut held) = read_removed([have, &Value::Null]);
-    held.extend(messages(have));
-    messages(note).all(|key| held.contains(&key))
+    held.extend(list_of(have, "messages").iter().filter(|message| matches!(message, Value::Dict(_))).map(message_key));
+    let mut messages = list_of(note, "messages").iter();
+    messages.all(|message| !matches!(message, Value::Dict(_)) || held.contains(&message_key(message)))
 }
 
 /// Writes the next send of the review, once the notes file holds each note that
@@ -1045,7 +1135,7 @@ fn write_send(
     let names = Names::read(&held, origin);
     let notes = held.get("notes").and_then(Value::as_list).unwrap_or_default();
     let is_saved = |id: &str| {
-        let have = notes.iter().find(|note| id_of(note) == Some(names.file_id(id)));
+        let have = find_note(notes, names.file_id(id));
         // The last copy of a note counts.
         let copy = origin.copies.iter().rev().find(|note| id_of(note) == Some(id));
         (origin.loaded.is_none() || names.get(id).is_some() || names.is_loaded(id)) && holds_words(have, copy)
@@ -1074,7 +1164,7 @@ fn mark_tour(body: &mut Members, round: &str, page: Option<&str>) {
     }
     set(body, "tour_seen", Value::Int(round.into()));
     match page {
-        Some(page) => set(body, "tour_seen_page", as_text(page)),
+        Some(page) => set_text(body, "tour_seen_page", page),
         None => _ = body.remove("tour_seen_page"),
     }
 }
@@ -1089,7 +1179,7 @@ fn accept_move(body: &mut Members, origin: &Origin<'_>, id: &str, card: &str) ->
         return Err(Fault::refused(format!("no note {} in the notes of this review", quote(id))));
     };
     let mut anchor = take_object(note, "anchor");
-    set(&mut anchor, "card_id", as_text(card));
+    set_text(&mut anchor, "card_id", card);
     set(note, "anchor", Value::Dict(anchor));
     if note.get("proposal").and_then(|proposal| read_named(proposal, "card_id")) == Some(card) {
         note.remove("proposal");
@@ -1111,28 +1201,22 @@ fn take_message(call: &mut Call<'_>) -> Result<String, Fault> {
         return refuse(404, "the review has no such page");
     }
     refuse_reading(&request)?;
-    let mut message = read_body(mem::take(&mut call.request.body))?;
-    let kind = read_named(&message, "type").unwrap_or_default().to_string();
-    if let ("notes", Value::Dict(members)) = (kind.as_str(), &mut message)
-        && let Some(Value::List(sent)) = members.get_mut("notes")
-    {
-        sent.retain(|note| id_of(note).is_some_and(|id| !id.is_empty()));
-    }
-    let message = message;
+    let message = read_body(mem::take(&mut call.request.body))?;
+    let kind = read_named(&message, "type").unwrap_or_default();
     call.ground.wakes = true;
     answer_review(files, &name, false, &mut |reader| {
         let session = call.ground.project.sessions.get(id, position, read_view(&message));
         let Some(mut page) = hold_within(&session, LOCK_TIME) else {
             return refuse(503, "another message of the page is being saved");
         };
-        if matches!(kind.as_str(), "answer" | "widget") && page.fields.is_none() {
+        if matches!(kind, "answer" | "widget") && page.fields.is_none() {
             let path = reader.locate(&request, position);
             fault::tick();
             let text = path.and_then(|path| fs::read(path).ok());
             page.fields = text.map(|text| Arc::new(page_fields(&String::from_utf8_lossy(&text))));
         }
         let document = Document { review: reader.review, id, position, file: &request.files[position] };
-        let rev = save_message(&document, reader, &mut page, &kind, &message)?;
+        let rev = save_message(&document, reader, &mut page, kind, &message)?;
         Ok(format!("{{\"type\": \"saved\", \"rev\": {}}}", rev.as_deref().unwrap_or("null")))
     })
 }
@@ -1280,8 +1364,8 @@ impl Reply<'_> {
         let (note, is_alone) = (strip(self.note), request.files.len() == 1);
         let mut body =
             make_members(r#"{"id": null, "file": null, "verdict": null, "notes": null, "comments": [], "edited": []}"#);
-        set(&mut body, "id", as_text(request.id.as_ref().and_then(Value::as_str).unwrap_or_default()));
-        set(&mut body, "file", as_text(&request.files[positions[0]]));
+        set_text(&mut body, "id", request.id.as_ref().and_then(Value::as_str).unwrap_or_default());
+        set_text(&mut body, "file", &request.files[positions[0]]);
         set(&mut body, "verdict", word());
         let mut lines = String::new();
         if is_whole && is_alone {
@@ -1291,13 +1375,13 @@ impl Reply<'_> {
             for &position in positions {
                 let file = &request.files[position];
                 let mut entry = make_members(r#"{"file": null, "read": true}"#);
-                set(&mut entry, "file", as_text(file));
+                set_text(&mut entry, "file", file);
                 set(&mut entry, "verdict", word());
                 if !is_whole {
                     set(&mut entry, "index", as_number(position as u64));
                 }
                 if !note.is_empty() {
-                    set(&mut entry, "note", as_text(note));
+                    set_text(&mut entry, "note", note);
                     if !lines.is_empty() {
                         lines.push('\n');
                     }
@@ -1351,10 +1435,8 @@ fn refuse_reply<T>(fault: Fault, status: u16, words: &str) -> Result<T, Fault> {
 /// `POST /r/<id>/<token>/verdict`: the human's answer to one document, and to
 /// the page or record paired with it.
 fn take_verdict(call: &mut Call<'_>) -> Result<String, Fault> {
-    let files = &mut call.ground.memory.files;
-    let (name, request) = find_open(files, &call.address.id)?;
-    refuse_reading(&request)?;
-    let body = read_object(mem::take(&mut call.request.body), &["document", "note", "verdict"], false)?;
+    let (name, request, body) = open_answered(call)?;
+    let body = read_object(body, &["document", "note", "verdict"], false)?;
     let position = read_position(&body, &request)?;
     let word = match read_named(&body, "verdict") {
         Some("approved") => Verdict::Approved,
@@ -1370,7 +1452,7 @@ fn take_verdict(call: &mut Call<'_>) -> Result<String, Fault> {
         return refuse(400, "a request for changes carries a note");
     }
     call.ground.wakes = true;
-    answer_review(files, &name, true, &mut |reader| {
+    answer_review(&mut call.ground.memory.files, &name, true, &mut |reader| {
         let wanted = request.unit_positions(position);
         if word == Verdict::Approved {
             refuse_open_questions(reader, &name, &request, &call.ground.project.assets, &wanted)?;
@@ -1402,12 +1484,10 @@ fn take_verdict(call: &mut Call<'_>) -> Result<String, Fault> {
 /// `POST /r/<id>/<token>/done`: approves what is not approved and closes the
 /// review. A document that a newer review took over is left as it is.
 fn take_done(call: &mut Call<'_>) -> Result<String, Fault> {
-    let files = &mut call.ground.memory.files;
-    let (name, request) = find_open(files, &call.address.id)?;
-    refuse_reading(&request)?;
-    read_object(mem::take(&mut call.request.body), &[], false)?;
+    let (name, request, body) = open_answered(call)?;
+    read_object(body, &[], false)?;
     call.ground.wakes = true;
-    answer_review(files, &name, true, &mut |reader| {
+    answer_review(&mut call.ground.memory.files, &name, true, &mut |reader| {
         let held = reader.read_answers(&name, &request).verdicts;
         let mut open: Vec<usize> = (0..held.len()).filter(|&at| held[at] != Some(Verdict::Approved)).collect();
         let taken_over = reader.taken_over(&name, &request);
@@ -1475,15 +1555,15 @@ mod tests {
     ) -> Vec<(String, String)> {
         let origin = Origin {
             view: if loaded.is_some() { "loadnumber1" } else { "" },
-            loaded: loaded.map(|ids| ids.iter().copied().collect()),
+            loaded: loaded.map(|ids| ids.iter().map(|id| (id.to_string(), 0)).collect()),
             copies: &[],
             changed: None,
         };
-        let mut names = Names { origin: &origin, ids: Members::default(), made: HashSet::new() };
+        let mut names = Names { origin: &origin, ids: Members::default(), is_changed: false, made: Places::new() };
         for (id, file_id) in ids {
-            set(&mut names.ids, id, as_text(file_id));
+            set_text(&mut names.ids, id, file_id);
         }
-        names.claim(held, sent);
+        names.claim(held, &sent.iter().collect::<Vec<_>>());
         names.ids.iter().map(|(id, file_id)| pair(id, file_id.as_str().unwrap())).collect()
     }
 
@@ -1564,7 +1644,9 @@ mod tests {
         let note = |body: &mut Members, view: &str, id: &str| {
             let origin = Origin { view, loaded: None, copies: &[], changed: None };
             let mut names = Names::read(body, &origin);
-            set(&mut names.ids, id, as_text("n9"));
+            if names.get(id) != Some("n9") {
+                names.give(id, "n9");
+            }
             names.keep(body);
         };
         let views = |body: &Members| match body.get("page_ids") {
@@ -1627,11 +1709,11 @@ mod tests {
     fn a_held_value_that_is_no_message_hides_none() {
         let mut messages = vec![read(r#"["human", "T"]"#)];
         let sent = [read(r#"{"author": "human", "at": "T", "text": "x"}"#)];
-        merge_messages(&mut messages, &sent);
-        merge_messages(&mut messages, &sent);
+        merge_messages(&mut messages, &sent, &HashSet::new());
+        merge_messages(&mut messages, &sent, &HashSet::new());
         assert_eq!(messages.len(), 2);
         let mut messages = vec![read(r#"{"author": {"a": 1, "b": 2}, "at": "T"}"#)];
-        merge_messages(&mut messages, &[read(r#"{"author": {"b": 2, "a": 1}, "at": "T"}"#)]);
+        merge_messages(&mut messages, &[read(r#"{"author": {"b": 2, "a": 1}, "at": "T"}"#)], &HashSet::new());
         assert_eq!(messages.len(), 1);
     }
 
