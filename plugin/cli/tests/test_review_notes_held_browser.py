@@ -119,7 +119,7 @@ STEERED = """(function(){
   window.addEventListener('message', function (e) { if (e.data && e.data.type === 'go-now') at.go(); });
   var leave = window.compassLeave;
   window.compassLeave = function (frame, written, go, stay) {
-    leave(frame, written, function () { at.left.push('goes'); go(); }, function () { at.left.push('stays'); stay(); });
+    leave(frame, written, function (field) { at.left.push('goes'); go(field); }, function () { at.left.push('stays'); stay(); });
   };
   return true;
 })()"""

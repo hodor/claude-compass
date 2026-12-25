@@ -2017,6 +2017,11 @@ const MACHINE_FILE = "machine.js";
 const MACHINE_TABLE = /\/\/ MACHINE begin\s*const MACHINE = ([\s\S]*?);\s*\/\/ MACHINE end/;
 const PAGE_BACKGROUND = "#12161c";
 const PAGE_SANDBOX = "allow-scripts";
+// How long a page is waited for to tell the field that has the cursor.
+const FIELD_WAIT_MS = 500;
+// How long a write of a page that failed waits before it is made again: twice as long each time, up to a limit.
+const WRITE_WAIT_MS = 1000;
+const WRITE_LONGEST_WAIT_MS = 30000;
 const NOTES_LOCK_WAIT_MS = 30000;
 const NOTES_LOCK_STALE_MS = 30000;
 const NOTES_LOCK_POLL_MS = 20;
@@ -2287,9 +2292,18 @@ function keepsId(note, held, given, loaded) {
 
 // What the add-on knows of one load of a page: the ids of the notes it was loaded with
 // (`loaded`), the frame's id -> the file's id of each note made in it (`idMap`), the copy
-// of each note last saved (`base`) and its notes as last posted (`posted`).
+// of each note last saved (`base`), its notes as last posted (`posted`) and the half typed
+// texts it was loaded with or posted (`drafts`, the frame's id -> a set of texts). `writes`
+// holds, for each thing the page writes, its newest write until that is stored:
+// { work, tries, failed, timer }.
 function newLoad() {
-  return { loaded: new Set(), idMap: new Map(), base: new Map(), posted: [] };
+  return { loaded: new Set(), idMap: new Map(), base: new Map(), posted: [], drafts: new Map(), writes: new Map() };
+}
+
+function keepDraft(load, note, text) {
+  if (typeof text !== "string" || text === "") return;
+  if (!load.drafts.has(note)) load.drafts.set(note, new Set());
+  load.drafts.get(note).add(text);
 }
 
 // Notes a frame sends under the file's ids. A note that does not keep its id (two
@@ -2371,6 +2385,14 @@ function sameValue(key, one, other) {
   return sameJson(place(one), place(other));
 }
 
+// Whether two values of one part of a notes file are one to the person: a missing or
+// empty one is as good as none, and an anchor is the same as in `sameValue`.
+function samePart(one, other) {
+  const plain = (value) => (value === undefined || value === "" || value === false ? null
+    : isPlain(value) && "card_id" in value ? { ...value, slide_id: null, spot: null } : value);
+  return sameJson(plain(one), plain(other));
+}
+
 function mergeNotes(fileNotes, pageNotes, bases) {
   const out = Array.isArray(fileNotes) ? fileNotes.slice() : [];
   const at = new Map();
@@ -2438,21 +2460,50 @@ function scriptSafe(source) {
 // Runs in the frame as its own source text (`toString()`), so it reads nothing from this file's scope.
 function bootInFrame() {
   if (!window.CompassNotes || typeof window.CompassNotes.boot !== "function") return;
-  CompassNotes.boot({
+  let endTyping = null;
+  let leaving = null;
+  const tell = function (message) {
+    try {
+      parent.postMessage(message, "*");
+    } catch (e) {
+      /* a frame with no parent has no host to tell */
+    }
+  };
+  // Once the page has told its field it is about to go: it takes no input for a moment, which would go with it.
+  const tellField = function () {
+    clearTimeout(leaving);
+    leaving = setTimeout(function () { leaving = null; }, 1000);
+    tell({ type: "field", field: layer && layer.heldField ? layer.heldField() : null });
+  };
+  const layer = CompassNotes.boot({
     ackFinished: true,
     post: function (message) {
-      try {
-        parent.postMessage(message, "*");
-      } catch (e) {
-        /* a frame with no parent has no host to tell */
-      }
+      tell(message);
+      if (message && message.type === "send" && endTyping) endTyping();
     },
     listen: function (handler) {
       window.addEventListener("message", function (event) {
-        if (event.source === parent && event.data && typeof event.data === "object") handler(event.data);
+        if (event.source !== parent || !event.data || typeof event.data !== "object") return;
+        if (event.data.type === "field-ask") tellField();
+        else if (event.data.type === "field-stay") {
+          clearTimeout(leaving);
+          leaving = null;
+        }
+        else handler(event.data);
       });
     },
   });
+  if (!window.CompassNotes.watchTyping) return;
+  endTyping = CompassNotes.watchTyping(document, function (on) {
+    tell({ type: "typing", on: on });
+  });
+  for (const type of ["keydown", "beforeinput", "paste", "drop", "pointerdown", "mousedown", "click"]) {
+    window.addEventListener(type, function (event) {
+      if (leaving === null) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }, true);
+  }
 }
 
 // `text` with every comment and every script, style, textarea and title element
@@ -2595,6 +2646,12 @@ class CompassReview extends Plugin {
     // file, which follow one another.
     this.pages = new Set();
     this.noteQueues = new Map();
+    // The writes of pages that failed and wait to be made again.
+    this.heldWrites = new Set();
+    // The place of each write of a page among all of them, and what the pages last
+    // wrote in each part of a notes file: its path -> part -> `{ n, value }`.
+    this.writeCount = 0;
+    this.wrote = new Map();
     for (const [id, svg] of Object.entries(COMPASS_ICONS)) {
       try {
         addIcon(id, svg);
@@ -2626,6 +2683,10 @@ class CompassReview extends Plugin {
     this.registerEvent(this.app.vault.on("modify", (file) => this.onModify(file)));
     this.registerEvent(this.app.workspace.on("editor-change", (editor, info) => this.onEditorChange(info)));
     this.registerDomEvent(window, "message", (event) => this.onPageMessage(event));
+    // A page is not told that its field was left for another part of the window.
+    this.registerDomEvent(window, "focusin", (event) => {
+      for (const rec of this.pages) if (rec.typing && event.target !== rec.frame) this.setTyping(rec, false);
+    });
     this.registerInterval(
       window.setInterval(() => this.recheck().catch((e) => console.error("[compass-review] recheck failed", e)), RECHECK_MS)
     );
@@ -2647,6 +2708,7 @@ class CompassReview extends Plugin {
 
   onunload() {
     this.unloaded = true;
+    for (const write of this.heldWrites) clearTimeout(write.timer);
     document.querySelectorAll(".compass-review-bar").forEach((el) => el.remove());
   }
 
@@ -3162,6 +3224,7 @@ class CompassReview extends Plugin {
   async finishReviewWrites() {
     while (this.reviewWrites.size) await Promise.all([...this.reviewWrites]);
     if (this.reviewWriteErrors.size) throw this.reviewWriteErrors.values().next().value;
+    if (this.heldWrites.size) throw new Error("words of a page are not saved yet");
   }
 
   showReloadRecovery(problem) {
@@ -3516,6 +3579,11 @@ class CompassReview extends Plugin {
       lastTour: tourKey(null),
       tourAt: null,
       questionGo: null,
+      typing: false,
+      stale: false,
+      toldStale: null,
+      toldField: null,
+      field: null,
       pushTurn: 0,
       deliveredTurn: 0,
       load: newLoad(),
@@ -3614,6 +3682,8 @@ class CompassReview extends Plugin {
           answers: isPlain(body.answers) ? body.answers : {},
           widgets: heldWidgets(body),
         };
+        for (const [note, text] of Object.entries(saved.drafts)) keepDraft(load, note, text);
+        if (saved.draft_note) keepDraft(load, saved.draft_note, saved.draft);
         seenRound = Number.isInteger(body.tour_seen) ? body.tour_seen : 0;
         rec.lastText = text;
         rec.ownStatus = saved.status;
@@ -3763,6 +3833,9 @@ class CompassReview extends Plugin {
       return;
     }
     rec.loaded = true;
+    rec.typing = false;
+    rec.stale = false;
+    rec.toldStale = null;
     if (!rec.again) {
       this.deliverWaiting(rec);
       return;
@@ -3777,6 +3850,14 @@ class CompassReview extends Plugin {
 
   // Sends a page that became ready what was held for it.
   deliverWaiting(rec) {
+    if (rec.field) {
+      // The focus goes back to the page unless the person took it elsewhere meanwhile.
+      const { activeElement, body } = rec.frame.ownerDocument || document;
+      const focus = !activeElement || activeElement === body || activeElement === rec.frame;
+      if (focus) rec.frame.focus();
+      this.post(rec, { type: "field-go", field: rec.field, focus });
+      rec.field = null;
+    }
     if (rec.tourAt !== null) {
       this.post(rec, { type: "tour-at", order: rec.tourAt });
       rec.tourAt = null;
@@ -3803,6 +3884,8 @@ class CompassReview extends Plugin {
       if (rec.frame) rec.frame.setAttribute("srcdoc", rec.doc);
     } catch (e) {
       rec.loaded = true;
+      rec.field = null;
+      this.post(rec, { type: "field-stay" });
       if (rec.questionGo) this.sendQuestionGo(rec);
       console.warn("[compass-review] the page could not be redrawn", e);
     } finally {
@@ -3811,10 +3894,83 @@ class CompassReview extends Plugin {
   }
 
   // Loads the frame of `rec` again when the page's file no longer holds the
-  // text the frame was built from.
+  // text the frame was built from. A page on which the person types, or that
+  // wrote something not yet stored, stays until neither is so (`readStale`).
+  // The new page is given the field that had the cursor.
   async rereadPage(rec) {
-    const text = await this.app.vault.adapter.read(rec.file);
-    if (rec.frame && text !== rec.pageText) await this.reloadPage(rec);
+    const isOld = async () => (await this.app.vault.adapter.read(rec.file)) !== rec.pageText;
+    const lastWrite = () => (rec.entry ? this.noteQueues.get(rec.entry.path) : null);
+    if (!rec.frame) return;
+    if (!(await isOld())) {
+      if (rec.toldStale !== null) this.post(rec, { type: "page", state: "idle" });
+      rec.toldStale = null;
+      return;
+    }
+    await lastWrite();
+    // A page that is asked for its field takes no keys until it goes or is told to stay.
+    const asked = rec.loaded && this.mayGo(rec);
+    let field = null;
+    let old = false;
+    let stays = true;
+    try {
+      field = asked ? await this.askField(rec) : null;
+      await lastWrite();
+      old = await isOld();
+      stays = rec.loaded && !this.mayGo(rec);
+    } finally {
+      if (asked && (stays || !old)) this.post(rec, { type: "field-stay" });
+    }
+    if (!rec.frame || !old) return;
+    if (stays) {
+      rec.stale = true;
+      rec.toldStale = null;
+      this.tellStale(rec);
+      return;
+    }
+    if (rec.loaded) rec.field = field;
+    await this.reloadPage(rec);
+  }
+
+  // The field of the page that has the cursor, as the page tells it, or null: a
+  // page without the focus has none, and one that does not answer is not waited for.
+  askField(rec) {
+    if (rec.frame.ownerDocument ? rec.frame.ownerDocument.activeElement !== rec.frame : document.activeElement !== rec.frame) return null;
+    return new Promise((resolve) => {
+      const told = (field) => {
+        clearTimeout(timer);
+        resolve(isPlain(field) ? field : null);
+      };
+      const timer = setTimeout(told, FIELD_WAIT_MS);
+      rec.toldField = told;
+      this.post(rec, { type: "field-ask" });
+    });
+  }
+
+  // Whether the page in the frame of `rec` can give way to a new one: the person
+  // does not type on it, and all it wrote is stored.
+  mayGo(rec) {
+    return !rec.typing && rec.load.writes.size === 0;
+  }
+
+  // Tells a page that is kept that its file changed, and whether words of it that
+  // could not be stored hold the new version back.
+  tellStale(rec) {
+    const unsaved = [...rec.load.writes.values()].some((write) => write.tries > 0);
+    if (!rec.stale || rec.toldStale === unsaved) return;
+    rec.toldStale = unsaved;
+    this.post(rec, { type: "page", state: "stale", ...(unsaved ? { unsaved } : {}) });
+  }
+
+  setTyping(rec, on) {
+    rec.typing = on;
+    this.readStale(rec);
+  }
+
+  // Loads a page that was kept though its file changed, once it can go.
+  readStale(rec) {
+    if (!rec.stale || !this.mayGo(rec)) return;
+    rec.stale = false;
+    this.rereadPage(rec).catch((e) => console.warn("[compass-review] the page could not be read again", e));
   }
 
   // Moves the tour to step `order` on the review's document at `position`: the walk shows that
@@ -3931,6 +4087,14 @@ class CompassReview extends Plugin {
       const rec = [...this.pages].find((r) => r.frame && r.frame.contentWindow === source);
       if (!rec || !rec.entry) return;
       const { load } = rec;
+      if (data.type === "typing") {
+        this.setTyping(rec, data.on === true);
+        return;
+      }
+      if (data.type === "field") {
+        if (rec.toldField) rec.toldField(data.field);
+        return;
+      }
       if (data.type === "finished-seen") {
         if (rec.entry.holdUntil !== undefined) {
           rec.finishedSeen = true;
@@ -3955,32 +4119,45 @@ class CompassReview extends Plugin {
         const notes = data.notes.filter((n) => isPlain(n) && typeof n.id === "string" && n.id !== "");
         const rev = Number.isInteger(data.rev) ? data.rev : null;
         load.posted = notes;
-        this.enqueueNotes(rec, async () => {
+        this.keepWriting(rec, load, "notes", async (write) => {
           let claimed = notes;
           const whole = await this.writeNamed(rec, load, (body) => {
             const claim = claimNoteIds(load, notes, body.notes);
-            claimed = claim.claimed;
+            claimed = claim.claimed.map((n) => this.withoutTaken(rec, write, n, body.notes, claim.bases.get(n.id)));
             body.notes = mergeNotes(body.notes, claimed, claim.bases);
           }, (read) => holdsNotes(read, claimed));
-          if (!whole) return;
+          if (!whole) return false;
           for (const n of notes) load.base.set(n.id, cloneJson(n));
-          if (rec.load !== load) return;
+          if (rec.load !== load) return true;
           if (rev !== null) this.post(rec, { type: "saved", rev });
           const shown = notesForFrame(load.idMap, whole.notes);
           if (holdsMoreThan(shown, notes)) this.post(rec, { type: "replies", notes: shown });
+          return true;
         });
       } else if (data.type === "draft") {
         if (typeof data.note !== "string" || typeof data.text !== "string") return;
         const text = data.text;
         const sent = load.posted;
+        keepDraft(load, data.note, text);
+        const own = load.drafts.get(data.note) || new Set();
         let note;
         let kept;
-        this.enqueueNotes(rec, () =>
+        let isLeft = false;
+        const hadNone = text === "" && own.size === 0;
+        const known = hadNone || isUnsaved(load, data.note, sent) ? [] : [`draft ${load.idMap.get(data.note) || data.note}`];
+        this.keepWriting(rec, load, `draft ${data.note}`, (write) =>
           this.writeNamed(rec, load, (body) => {
-            note = nameNote(load, body, data.note, sent);
+            note = this.nameNote(rec, load, write, body, data.note, sent);
             const drafts = isPlain(body.drafts) ? { ...body.drafts } : {};
             if (typeof body.draft_note === "string" && typeof body.draft === "string" && body.draft !== "" &&
                 !(body.draft_note in drafts)) drafts[body.draft_note] = body.draft;
+            // An emptied draft clears no text that another page wrote, and a page that is gone writes over none.
+            const held = note in drafts ? drafts[note] : "";
+            isLeft = this.isTaken(rec, write, `draft ${note}`, held, own.has(held) ? held : "") ||
+              ((text === "" || rec.load !== load || !rec.frame) && held !== "" && !own.has(held) &&
+                !(write.tries > 0 && this.isOurs(rec, write.n, `draft ${note}`, held)));
+            if (isLeft) return false;
+            if (!hadNone) this.markWrite(rec, write, `draft ${note}`, text);
             if (text === "") delete drafts[note];
             else drafts[note] = text;
             body.drafts = drafts;
@@ -4000,7 +4177,10 @@ class CompassReview extends Plugin {
             kept = body.draft;
             return true;
           }, (read) => read.draft === kept && (text === "" ? !(isPlain(read.drafts) && note in read.drafts)
-            : isPlain(read.drafts) && read.drafts[note] === text))
+            : isPlain(read.drafts) && read.drafts[note] === text)).then((whole) => {
+            if ((whole || (isLeft && text === "")) && rec.load === load) this.post(rec, { type: "draft-saved", note: data.note, rev: data.rev });
+            return !!whole || isLeft;
+          }), known
         );
       } else if (data.type === "send") {
         const at = data.at;
@@ -4023,14 +4203,19 @@ class CompassReview extends Plugin {
         if (fields && (!field || (choice !== null && ![...fields.values()].some((held) => held.choices.includes(choice))))) return;
         const about = field ? field.about : "";
         const at = new Date().toISOString();
-        this.enqueueNotes(rec, async () => {
+        let isLeft = false;
+        this.keepWriting(rec, load, `answer ${id}`, async (write) => {
           const whole = await this.writeNotes(rec, (body) => {
             if (!isPlain(body.answers)) body.answers = {};
+            isLeft = this.isTaken(rec, write, `answer ${id}`, body.answers[id]) || (isPlain(body.answers[id]) && body.answers[id].at > at);
+            if (isLeft) return false;
             body.answers[id] = { choice, text, about, at };
+            this.markWrite(rec, write, `answer ${id}`, body.answers[id]);
             return true;
           }, (read) => isPlain(read.answers) && isPlain(read.answers[id]) && read.answers[id].text === text && read.answers[id].choice === choice);
-          if (whole && rev !== null) this.post(rec, { type: "saved", rev });
-        });
+          if (whole && rev !== null && rec.load === load) this.post(rec, { type: "saved", rev });
+          return !!whole || isLeft;
+        }, [`answer ${id}`]);
       } else if (data.type === "widget") {
         const record = data.record;
         if (!isPlain(record) || typeof record.type !== "string" || record.type.trim() === "" ||
@@ -4047,27 +4232,36 @@ class CompassReview extends Plugin {
         }
         const at = new Date().toISOString();
         const key = widgetKey(record);
-        this.enqueueNotes(rec, async () => {
+        const about = asAnswer ? rec.answerFields.get(record.id).about : "";
+        let isLeft = false;
+        this.keepWriting(rec, load, `pick ${key}`, async (write) => {
           const whole = await this.writeNotes(rec, (body) => {
             if (!isPlain(body.widgets)) body.widgets = {};
+            isLeft = this.isTaken(rec, write, `pick ${key}`, body.widgets[key]) || (isPlain(body.widgets[key]) && body.widgets[key].at > at);
+            if (isLeft) return false;
             const legacy = body.widgets[`${record.type}:${record.id}`];
             if (isPlain(legacy) && isPlain(legacy.record) && legacy.record.type === record.type && legacy.record.id === record.id) {
               delete body.widgets[`${record.type}:${record.id}`];
             }
             body.widgets[key] = { record: cloneJson(record), at };
+            this.markWrite(rec, write, `pick ${key}`, body.widgets[key]);
             if (asAnswer) {
               if (!isPlain(body.answers)) body.answers = {};
-              body.answers[record.id] = { choice, text: record.text, about: rec.answerFields.get(record.id).about, at };
+              if (!this.isTaken(rec, write, `answer ${record.id}`, body.answers[record.id])) {
+                body.answers[record.id] = { choice, text: record.text, about, at };
+                this.markWrite(rec, write, `answer ${record.id}`, body.answers[record.id]);
+              }
             }
             return true;
           }, (read) => isPlain(read.widgets) && isPlain(read.widgets[key]) &&
             JSON.stringify(read.widgets[key].record) === JSON.stringify(record));
-          if (whole && rev !== null) this.post(rec, { type: "saved", rev });
-        });
+          if (whole && rev !== null && rec.load === load) this.post(rec, { type: "saved", rev });
+          return !!whole || isLeft;
+        }, asAnswer ? [`pick ${key}`, `answer ${record.id}`] : [`pick ${key}`]);
       } else if (data.type === "tour") {
         if (data.seen !== true || !Number.isInteger(data.round) || data.round < 1) return;
         const round = data.round;
-        this.enqueueNotes(rec, () =>
+        this.keepWriting(rec, load, "tour", () =>
           this.writeNotes(rec, (body) => {
             const seen = Number.isInteger(body.tour_seen) ? body.tour_seen : 0;
             body.tour_seen = Math.max(seen, round);
@@ -4080,18 +4274,28 @@ class CompassReview extends Plugin {
         const { card_id: cardId } = data;
         const sent = load.posted;
         let note;
-        this.enqueueNotes(rec, () =>
+        let isLeft = false;
+        let isDone = false;
+        const answers = (n) => isPlain(n.proposal) && n.proposal.card_id === cardId;
+        this.keepWriting(rec, load, `move ${data.note}`, (write) =>
           this.writeNamed(rec, load, (body) => {
-            note = nameNote(load, body, data.note, sent);
+            note = this.nameNote(rec, load, write, body, data.note, sent);
             const held = body.notes.find((n) => isPlain(n) && n.id === note);
-            if (!held) return false;
-            held.anchor = { ...(isPlain(held.anchor) ? held.anchor : {}), card_id: cardId };
-            if (isPlain(held.proposal) && held.proposal.card_id === cardId) delete held.proposal;
+            const base = load.base.get(data.note);
+            isLeft = !held || this.isTaken(rec, write, `note ${note} anchor`, held.anchor, base ? base.anchor : held.anchor);
+            // The proposal is answered also where the note went on to another card.
+            isDone = !held || (isLeft && !answers(held));
+            if (isDone) return false;
+            if (!isLeft) {
+              held.anchor = { ...(isPlain(held.anchor) ? held.anchor : {}), card_id: cardId };
+              this.markWrite(rec, write, `note ${note} anchor`, held.anchor);
+            }
+            if (answers(held)) delete held.proposal;
             return true;
           }, (read) => {
             const held = read.notes.find((n) => isPlain(n) && n.id === note);
-            return !!held && isPlain(held.anchor) && held.anchor.card_id === cardId;
-          })
+            return !!held && !answers(held) && (isLeft || (isPlain(held.anchor) && held.anchor.card_id === cardId));
+          }).then((whole) => !!whole || isDone)
         );
       }
     } catch (e) {
@@ -4108,6 +4312,128 @@ class CompassReview extends Plugin {
       .catch((e) => this.fail("saving notes", e));
     this.noteQueues.set(key, next);
     return next;
+  }
+
+  // Makes the write `work` of the page load `load`, and one that failed again
+  // until it is stored or the page writes something newer in its `place`. `work`,
+  // given the write, answers false, or throws, when it did not store; one that is
+  // made again leaves what `isTaken` names as it is. `parts` are the parts of the
+  // notes file it is known to write before it reads the file. `found` holds what
+  // the first try found in each part, and `before` the same of the writes in its
+  // place that were not stored. A write is told as failed the first time only.
+  keepWriting(rec, load, place, work, parts = []) {
+    const older = load.writes.get(place);
+    if (older) {
+      clearTimeout(older.timer);
+      this.heldWrites.delete(older);
+    }
+    const write = { work, tries: 0, timer: null, n: ++this.writeCount, found: new Map(), before: new Map(older ? [...older.before, ...older.found] : []) };
+    for (const part of parts) this.lastWrote(rec, part).n = write.n;
+    load.writes.set(place, write);
+    this.makeWrite(rec, load, place, write);
+  }
+
+  makeWrite(rec, load, place, write) {
+    this.enqueueNotes(rec, async () => {
+      if (write.tries > 0 && load.writes.get(place) !== write) return;
+      let stored = false;
+      let problem = null;
+      try {
+        // A review that is gone takes no words any more.
+        stored = (write.tries > 0 && !(await this.app.vault.adapter.exists(rec.entry.path))) || (await write.work(write)) !== false;
+      } catch (e) {
+        problem = e;
+      }
+      if (load.writes.get(place) !== write) {
+        if (problem) throw problem;
+        return;
+      }
+      if (stored) {
+        load.writes.delete(place);
+        this.heldWrites.delete(write);
+        this.tellStale(rec);
+        // The page is read again after this write has left the queue.
+        Promise.resolve().then(() => this.readStale(rec));
+        return;
+      }
+      this.heldWrites.add(write);
+      if (!this.unloaded) {
+        write.timer = setTimeout(() => this.makeWrite(rec, load, place, write), Math.min(WRITE_LONGEST_WAIT_MS, WRITE_WAIT_MS * 2 ** write.tries));
+        if (typeof write.timer.unref === "function") write.timer.unref();
+      }
+      write.tries += 1;
+      this.tellStale(rec);
+      if (write.tries === 1) throw problem || new Error("the notes file does not hold what was written");
+      console.warn("[compass-review] a write of the page failed again", problem);
+    });
+  }
+
+  // What the pages last wrote in `part` of the notes file of `rec`, and by which write.
+  lastWrote(rec, part) {
+    if (!this.wrote.has(rec.notesPath)) this.wrote.set(rec.notesPath, new Map());
+    const parts = this.wrote.get(rec.notesPath);
+    if (!parts.has(part)) parts.set(part, { n: 0, value: undefined });
+    return parts.get(part);
+  }
+
+  markWrite(rec, write, part, value) {
+    const last = this.lastWrote(rec, part);
+    last.n = Math.max(last.n, write.n);
+    last.value = value === undefined ? undefined : cloneJson(value);
+  }
+
+  // Whether `held`, which `part` of the notes file holds, is what a page wrote there up to write `n`.
+  isOurs(rec, n, part, held) {
+    const last = this.lastWrote(rec, part);
+    return last.n <= n && last.value !== undefined && samePart(held, last.value);
+  }
+
+  // Whether `write`, made again, leaves `part` of the notes file as it is: a page wrote
+  // something newer there, or it holds something no page wrote since the first try. A
+  // first try that could not read the file is taken to have found `known` there. A
+  // write that repeats the value of one in its place that was not stored (`again`)
+  // goes by the first try of that one.
+  isTaken(rec, write, part, held, known = held) {
+    if (!write.found.has(part)) write.found.set(part, cloneJson({ value: write.tries > 0 ? known : held, n: write.n }));
+    const { value, n, again } = write.found.get(part);
+    if (write.tries === 0 && !again) return false;
+    if (this.lastWrote(rec, part).n > n) return true;
+    return !samePart(held, value) && !this.isOurs(rec, n, part, held);
+  }
+
+  // The page's copy `note` for `write`, each field that `isTaken` names as the note of that id in
+  // `fileNotes` has it. `base` is the copy the page last loaded or stored; only what differs from it counts.
+  withoutTaken(rec, write, note, fileNotes, base) {
+    const held = fileNotes.find((n) => isPlain(n) && n.id === note.id);
+    const one = { ...note };
+    let isChanged = !base || !holdsWords(base, note);
+    for (const key of Object.keys(note)) {
+      if (["id", "messages", "removed"].includes(key) || (base && sameValue(key, note[key], base[key]))) continue;
+      isChanged = true;
+      const part = `note ${note.id} ${key}`;
+      const before = write.before.get(part);
+      if (before && !write.found.has(part) && sameValue(key, note[key], before.wanted)) write.found.set(part, { ...before, again: true });
+      const isGone = key === "deleted" && this.lastWrote(rec, `note ${note.id}`).n > write.n;
+      const isTaken = this.isTaken(rec, write, part, held ? held[key] : undefined, base ? base[key] : held && held[key]);
+      write.found.get(part).wanted = note[key];
+      if (held && (isTaken || (write.tries > 0 && isGone))) {
+        if (held[key] === undefined) delete one[key];
+        else one[key] = held[key];
+        continue;
+      }
+      write.found.get(part).n = write.n;
+      this.markWrite(rec, write, part, note[key]);
+    }
+    if (isChanged) this.markWrite(rec, write, `note ${note.id}`);
+    return one;
+  }
+
+  // The file's id of the note the page load `load` calls `id`, for `write` (`nameNote`).
+  nameNote(rec, load, write, body, id, posted) {
+    const before = body.notes;
+    const name = nameNote(load, body, id, posted);
+    if (body.notes !== before) this.withoutTaken(rec, write, body.notes.at(-1), before);
+    return name;
   }
 
   // Takes the turn on a notes file: the lock file `compass review` also takes,

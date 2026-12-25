@@ -6,7 +6,8 @@ The walk is that of `test_review_notes_model.py`, with a tracer field on every n
 is stored, refused, lost on the way, stored with its answer lost, or held for some steps; the
 service goes away and comes back; a page's file changes, so the bar loads a new copy of the page
 when nothing waits and, some steps later, puts it in the page's place or keeps the page. After each step no word may be in two notes or in another one, and a note that
-the page calls Saved has its words in the file. At the end, once the bar made its posts again,
+the page calls Saved has its words in the file. The cursor that a page hands to its new copy
+comes to the same note or to none. At the end, once the bar made its posts again,
 every word that was written is in the file, on every page that shows its note, and, unless the
 service went away in between, each note is where it was last put.
 """
@@ -105,6 +106,18 @@ const ops = {
     // A bar of an older version puts the new copy in the page's place without asking.
     if (!p.bar.barWindow.compassLeave) return "goes";
     return new Promise((done) => p.bar.barWindow.compassLeave(p.bar.frame, written, () => done("goes"), () => done("stays")));
+  },
+  // The field of a note that has the cursor, as the page hands it to its new copy, and the note of
+  // the new copy that gets the cursor.
+  hold(a, p) {
+    if (!thread(p, a.id) || !p.layer.layer.heldField) return null;
+    field(p, a.id).focus();
+    return p.layer.layer.heldField();
+  },
+  give(a, p) {
+    p.layer.layer.receive({ type: "field-go", field: a.field, focus: true });
+    const at = p.layer.doc.activeElement;
+    return threads(p).filter((e) => kit.descendants(e).includes(at)).map((e) => e.getAttribute("data-note-id"))[0] || null;
   },
   look() {},
 };
@@ -217,6 +230,8 @@ class Tab:
         self.typed, self.waiting, self.stale, self.copy = {}, None, False, None
         # The half typed texts the page was loaded with and those typed on it.
         self.had = {*(saved.get("drafts") or {}).values(), saved.get("draft") or ""}
+        # The half typed texts that the file held for a note since then.
+        self.had_stored = set(self.had)
         state = {"saved": {k: saved.get(k) for k in ("notes", "drafts", "draft", "draft_note", "status")}, "page": "b" * 64}
         if kind == 0:
             state["view"] = self.view
@@ -280,6 +295,10 @@ class Tab:
                 walk.put.setdefault(note["uid"], {}).update({k: v for k, v in now.items() if before.get(k) != v})
         elif status == 200 and message["type"] == "draft":
             walk.take_draft(self, message)
+            body = walk.host.body()
+            held = body.get("drafts", {}).get({n["uid"]: n["id"] for n in body["notes"]}.get(self.uids[message["note"]]))
+            if held is not None:
+                self.had_stored.add(held)
         elif status == 200 and message["type"] == "send":
             missing = {m["text"] for n in message.get("of", []) for m in n["messages"] if m["author"] == "human"} - walk.gone
             if missing - set(walk.texts()):
@@ -295,6 +314,8 @@ class ScriptWalk(model.Walk):
         self.stored, self.gone, self.said, self.text_at = set(), set(), set(), {}
         self.forgets, self.forgot = forgets, False
         self.drafts_by = {}
+        # What became of the cursor at each load of a page.
+        self.cursors = Counter()
         self.put, self.drafts, self.bare, self.at_once = {}, {}, True, False
         self.pages = [Tab(self) for _ in range(pages or self.rng.randint(1, 3))]
         if older:
@@ -367,8 +388,25 @@ class ScriptWalk(model.Walk):
             typed = page.typed.get(note_id)
             if typed and uid in ids and self.last_typist.get(uid) is page and body.get("drafts", {}).get(ids.get(uid)) != typed:
                 raise model.Broken(f"after {self.log[-1]!r}: the half typed {typed!r} is on no page and in no file")
+        cursor = self.rng.choice(page.live() or [None])
+        held = page.do("hold", id=cursor)
         page.do("leave")
-        self.pages[self.pages.index(page)] = page.copy or Tab(self, page.kind)
+        fresh = self.pages[self.pages.index(page)] = page.copy or Tab(self, page.kind)
+        if held:
+            # A closed note does not take the cursor, which stays where it was.
+            given, uid = fresh.do("give", field=held), page.uids[held["note"]["id"]]
+            self.cursors["kept" if given else "gone"] += 1
+            # Nothing tells two empty marks at one place apart.
+            shown = fresh.look["notes"].get(given) or {}
+            alike = given and not (held["text"] or held["note"]["words"] or shown["typed"] or shown["words"])
+            if alike and fresh.uids[given] != uid:
+                self.cursors["in another empty mark at the same place"] += 1
+            elif given and fresh.uids[given] != uid:
+                raise model.Broken(f"after {self.log[-1]!r}: the cursor went from {uid} with {held} to {fresh.uids[given]}")
+            if given and held["text"] and shown["typed"] != held["text"]:
+                self.cursors["other text"] += 1
+            if not given and any(fresh.uids[i] == uid for i in fresh.look["notes"]):
+                self.cursors["gone though the note is there"] += 1
 
     last_typist = None
 
@@ -519,6 +557,8 @@ class ScriptWalk(model.Walk):
                 missing = set(note["words"]) - texts - self.gone
                 if note["save"] == "saved" and missing:
                     raise model.Broken(f"after {step!r}: page {number} calls {note_id} Saved and no file holds {missing}")
+                if note["save"] == "saved" and note["typed"] and note["typed"] not in page.had_stored:
+                    raise model.Broken(f"after {step!r}: page {number} calls {note_id} Saved and {note['typed']!r} was never stored")
 
     def settle(self, places=True):
         """The service answers again, and the bars make their posts again."""

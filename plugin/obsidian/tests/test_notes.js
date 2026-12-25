@@ -2236,6 +2236,39 @@ describe("layer: Send to Compass", () => {
     assert.ok(kit.isHidden(statusLine()));
   });
 
+  it("shows saved only once the half typed text of the note is stored too", () => {
+    /** Adversarial where: the text typed last is refused and the note says Saved, an answer for an
+     *  earlier letter or for another note is taken for it, or a stored text never says Saved. */
+    const ctx = startLayer();
+    const [id, other] = [AREA.first, AREA.far].map((area) => ctx.layer.draw({ cardId: "c1", area }));
+    ctx.layer.receive({ type: "saved", rev: ctx.host.last("notes").rev });
+    const thread = (of) => everything(ctx).find((e) => e.getAttribute("role") === "comment" && e.getAttribute("data-note-id") === of);
+    const field = (of) => kit.descendants(thread(of)).find((e) => e.localName === "textarea");
+    const states = () => [id, other].map((of) => thread(of).getAttribute("data-save"));
+    const typed = (text, of = id) => { kit.type(field(of), text); return ctx.host.last("draft"); };
+    const stored = (draft) => ctx.layer.receive({ type: "draft-saved", note: draft.note, rev: draft.rev });
+    assert.deepEqual(states(), ["saved", "saved"]);
+    const first = typed("wa");
+    assert.deepEqual(states(), ["unsaved", "saved"]);
+    stored(first);
+    assert.deepEqual(states(), ["saved", "saved"]);
+    const second = typed("wat");
+    const third = typed("wa");
+    stored(second);
+    assert.deepEqual(states(), ["unsaved", "saved"], "an earlier text");
+    ctx.layer.receive({ type: "saved", rev: ctx.host.last("notes").rev });
+    assert.deepEqual(states(), ["unsaved", "saved"], "an answer for the notes");
+    const theirs = typed("x", other);
+    stored(theirs);
+    assert.deepEqual(states(), ["unsaved", "saved"], "the text of another note");
+    for (const wrong of [{}, { note: id }, { note: id, rev: "3" }, { note: "none", rev: third.rev }]) ctx.layer.receive({ type: "draft-saved", ...wrong });
+    assert.deepEqual(states(), ["unsaved", "saved"]);
+    stored(third);
+    assert.deepEqual(states(), ["saved", "saved"]);
+    stored(typed(""));
+    assert.deepEqual(states(), ["saved", "saved"]);
+  });
+
   it("shows saved only after the host answers that it read the file back", () => {
     /** Adversarial where: saved shows as soon as the change is posted, an answer for an earlier
      *  revision marks a newer change saved, or a later change leaves the old saved sign up. */
@@ -3144,6 +3177,22 @@ describe("layer adversarial: nothing the human wrote is lost", () => {
       const placed = open([note("n1", [], "there"), note("n2", [], "here")], {});
       go(placed, empty);
       assert.equal(placed.doc.activeElement, textareaOf(placed, "n2"));
+    });
+
+    it("takes no note that holds a reply or half typed text for an empty mark at the same place", () => {
+      /** Adversarial where: only the person's own messages are looked at, and the next letters go into
+       *  the half typed text of a note that Compass answered. */
+      const reply = [msg("compass", "a reply", 5)];
+      const mark = held(open([note("n4", [], "here")], {}), "n4", 0, 0);
+      const ctx = open([note("n1", reply, "here"), note("n2", [], "here"), note("n8", [], "here")], { n1: "another text", n2: "one more" });
+      go(ctx, mark);
+      assert.equal(ctx.doc.activeElement, textareaOf(ctx, "n8"));
+      const none = open([note("n1", reply, "here"), note("n2", [], "here")], { n2: "one more" });
+      go(none, mark);
+      for (const id of ["n1", "n2"]) assert.notEqual(none.doc.activeElement, textareaOf(none, id));
+      const answered = open([note("n1", [], "here"), note("n2", reply, "here")], {});
+      go(answered, held(open([note("n4", reply, "here")], {}), "n4", 0, 0));
+      assert.equal(answered.doc.activeElement, textareaOf(answered, "n2"), "a note with only a reply is known by it");
     });
 
     it("keeps the cursor inside a shorter text and takes no field that is not one", () => {
@@ -7416,6 +7465,27 @@ describe("layer: Send carries unsaved note text and changed answers", () => {
     assert.equal(sends[1].n, 1, "the retry reuses the number of the send that did not go");
     assert.deepEqual(sends[1].notes, [id]);
     assert.ok(ctx.host.of("notes").length > notesBefore, "the retry did not save the notes again");
+  });
+
+  it("names the unsaved text that holds a new version back, and takes the words away once it is stored", () => {
+    /** Adversarial where: the person waits for a page that does not come and nothing says why, or the
+     *  words stay after the text is stored or show for a page that only waits for the typing. */
+    const ctx = startLayer();
+    const line = () => {
+      const held = kit.descendants(ctx.doc.body).find((e) => e.getAttribute("class") === "cn-held-back");
+      assert.equal(held.getAttribute("role"), "status");
+      return kit.isHidden(held) ? null : held.textContent;
+    };
+    assert.equal(line(), null);
+    ctx.layer.receive({ type: "page", state: "stale" });
+    assert.equal(line(), null);
+    ctx.layer.receive({ type: "page", state: "stale", unsaved: true });
+    assert.equal(line(), "A new version waits until your text is stored.");
+    ctx.layer.receive({ type: "page", state: "stale" });
+    assert.equal(line(), null);
+    ctx.layer.receive({ type: "page", state: "stale", unsaved: true });
+    ctx.layer.receive({ type: "page", state: "idle" });
+    assert.equal(line(), null);
   });
 
   it("sends when only an answer changed, and not again until an answer changes", () => {

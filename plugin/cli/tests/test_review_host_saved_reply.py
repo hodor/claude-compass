@@ -50,16 +50,17 @@ class HostDeliversSaved(unittest.TestCase):
     def test_the_saved_reply_reaches_the_layer_for_each_message_that_carries_a_rev(self):
         """Adversarial where: a widget message is posted but its `saved { rev }`
         reply is not handed to the layer, so the layer shows Saving for a widget
-        save for good; or a draft (which the layer does not wait on) is delivered a reply."""
+        save for good; or the reply to a draft is delivered as `saved`, whose rev counts the saves of notes."""
         record = {"type": "choice", "id": "q1", "picked": "a", "text": "t"}
         sent = run_host([
             {"type": "widget", "record": record, "rev": 7},
             {"type": "answer", "id": "q1", "choice": "yes", "text": "t", "rev": 8},
             {"type": "notes", "notes": [], "rev": 9},
-            {"type": "draft", "note": "n1", "text": "x"},
+            {"type": "draft", "note": "n1", "text": "x", "rev": 4},
         ])
         self.assertEqual([m["type"] for m in sent["posted"]], ["widget", "answer", "notes", "draft"])
-        self.assertEqual(sent["replies"], [{"type": "saved", "rev": 7}, {"type": "saved", "rev": 8}, {"type": "saved", "rev": 9}])
+        self.assertEqual(sent["replies"], [{"type": "saved", "rev": 7}, {"type": "saved", "rev": 8}, {"type": "saved", "rev": 9},
+                                           {"type": "draft-saved", "note": "n1", "rev": 4}])
 
     def test_a_refused_widget_message_is_not_reported_saved(self):
         """Adversarial where: a 400 for a widget message is delivered as saved,

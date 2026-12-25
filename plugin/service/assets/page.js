@@ -949,17 +949,21 @@
 // "Got it: 6 marked Good. Chosen: <label>." It keeps off the toolbar, the open notes, the notes list,
 // the tour bar and the elements `options.avoid()` lists.
 //
+// The label of a note says Saved once the last save of the notes and the last draft of the note are stored.
+//
 // Messages to the host: questions { total, open, ids, first } (sent when the open questions change),
 // notes { rev, notes }, send { n, at, notes }, draft
-// { note, text }, widget { record, rev }, tour { seen, round },
+// { note, text, rev }, widget { record, rev }, tour { seen, round },
 // tour-hand { position, order } (the next step of the tour is on another document),
 // move-accepted { note, card_id }.
 // Messages from the host: question-go { id } (bring that question into view), field-go { field, focus }
 // (open the note or answer of `field`, which `heldField()` of another copy of the page gave, with the
-// cursor where it was), saved { rev }, replies { notes },
+// cursor where it was), saved { rev }, draft-saved { note, rev } (that draft is stored), replies { notes },
 // status { status }, send-saved { n } (the host
 // wrote send n), connection { state: "reconnecting" | "connected" } and page { state: "stale" |
-// "reloading" } (the web host's stream and page file)
+// "reloading" | "idle", unsaved? } (the web host's stream and page file; idle: the file is again as the
+// page shows it; `unsaved` true: words of the page that could not be stored hold the new version back,
+// which a line over the bar says)
 // (a done whose after_send is below the latest send is of an earlier round),
 // tour { steps, plan }, tour-at { order } (play the tour from that step), move-proposal { note, card_id },
 // send-failed { n, error } (the host could not save send n: Send turns back on, the page says the
@@ -1542,6 +1546,7 @@
     "@keyframes cn-spin{to{transform:rotate(360deg)}}",
     "@keyframes cn-settle{0%{transform:scale(.6);opacity:.4}60%{transform:scale(1.2);opacity:1}100%{transform:scale(1)}}",
     ".cn-band{position:fixed;top:0;left:0;right:0;height:5px;overflow:hidden;pointer-events:none;background-color:var(--cn-accent);background-color:color-mix(in srgb,var(--cn-accent) 30%,transparent);background-image:linear-gradient(90deg,transparent 0,var(--cn-accent) 35%,#fff 50%,var(--cn-accent) 65%,transparent 100%);background-size:40% 100%;background-repeat:no-repeat;background-position:50% 0;box-shadow:0 0 10px var(--cn-accent);animation:cn-sweep 1.8s ease-in-out infinite}",
+    ".cn-held-back{margin:0;padding:6px 12px;border-radius:8px;background:#1d2a44;color:#9dc0ff;font-size:13px;pointer-events:none}",
     ".cn-band-words{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}",
     "@keyframes cn-sweep{from{background-position:-100% 0}to{background-position:200% 0}}",
     ".cn-finished{font-weight:600}",
@@ -1920,6 +1925,8 @@
       // Whether the page was loaded with the note, and whether a save that held it is known to be stored.
       loaded: false,
       stored: false,
+      // The number of the last text typed in the note and not said, until the host stored it.
+      draftUnsaved: null,
       // The half typed words the page was loaded with, until something is typed in the note here.
       takenDraft: null,
     };
@@ -1943,6 +1950,7 @@
     // The rev of the last save of notes, and that of the newest one known to be stored.
     let notesRev = 0;
     let storedRev = 0;
+    let draftRev = 0;
     let slide = nonEmptyString(options.slide) ? options.slide : null;
     let marksHidden = false;
     let mode = null;
@@ -2096,6 +2104,9 @@
     hintEl.setAttribute("role", "status");
     hintEl.setAttribute("aria-live", "polite");
     hintEl.hidden = true;
+    const heldBackEl = el("p", "cn-held-back");
+    heldBackEl.setAttribute("role", "status");
+    heldBackEl.hidden = true;
     const bandEl = el("div", "cn-band");
     bandEl.setAttribute("role", "status");
     bandEl.appendChild(el("span", "cn-band-words", "Compass is working"));
@@ -2186,6 +2197,7 @@
     const dock = el("div", "cn-dock");
     dock.appendChild(bar);
     dock.appendChild(notesPanel);
+    dock.appendChild(heldBackEl);
 
     const tourLabel = el("span", "cn-tour-label");
     const tourText = el("span", "cn-tour-text");
@@ -2524,9 +2536,22 @@
       updateSaveState();
     }
 
+    function postDraft(n, text) {
+      draftRev += 1;
+      n.draftUnsaved = draftRev;
+      post({ type: "draft", note: n.id, text, rev: draftRev });
+      updateSaveState();
+    }
+
+    // Empties the draft of a note whose words were said, or that was deleted: the save of the notes holds that.
+    function clearDraft(n) {
+      postDraft(n, "");
+      n.draftUnsaved = null;
+    }
+
     function updateSaveState() {
-      const isSaved = storedRev >= notesRev;
       for (const n of live()) {
+        const isSaved = storedRev >= notesRev && n.draftUnsaved === null;
         n.view.thread.setAttribute("data-save", isSaved ? "saved" : "unsaved");
         n.view.save.textContent = isSaved ? "Saved" : "Saving";
       }
@@ -3432,7 +3457,7 @@
         n.takenDraft = null;
         if (ta.value !== text) ta.value = text;
         sizeField(ta);
-        post({ type: "draft", note: n.id, text });
+        postDraft(n, text);
         startTourIfReady();
       };
       ta.addEventListener("keydown", (ev) => {
@@ -3572,7 +3597,7 @@
     function deleteNote(n) {
       n.deleted = true;
       n.open = false;
-      post({ type: "draft", note: n.id, text: "" });
+      clearDraft(n);
       for (const part of [n.view.mark, n.view.thread]) part.remove();
       n.view = null;
       refreshView();
@@ -3789,7 +3814,7 @@
       n.messages = n.messages.concat([{ author: "human", at: stampFor(n), text }]);
       n.view.ta.value = "";
       sizeField(n.view.ta);
-      post({ type: "draft", note: n.id, text: "" });
+      clearDraft(n);
       renderMessages(n);
       refreshView();
       commit();
@@ -4197,6 +4222,11 @@
           for (const view of answerViews.values()) if (view.rev === message.rev) view.storedRev = message.rev;
           updateSaveState();
         }
+      } else if (message.type === "draft-saved") {
+        const n = nonEmptyString(message.note) ? find(message.note) : null;
+        if (!n || n.draftUnsaved !== message.rev) return;
+        n.draftUnsaved = null;
+        updateSaveState();
       } else if (message.type === "replies") {
         if (!Array.isArray(message.notes)) return;
         for (const entry of message.notes) mergeReplies(entry);
@@ -4258,9 +4288,11 @@
         eventHint = message.state === "connected" ? "stream_back" : "stream_lost";
         refreshCharacter();
       } else if (message.type === "page") {
-        if (message.state !== "stale" && message.state !== "reloading") return;
+        if (!["stale", "reloading", "idle"].includes(message.state)) return;
         heldStates.page = message.state;
-        eventHint = message.state === "stale" ? "page_file_changed" : "reload_when_quiet";
+        if (message.state !== "idle") eventHint = message.state === "stale" ? "page_file_changed" : "reload_when_quiet";
+        heldBackEl.textContent = message.state === "stale" && message.unsaved === true ? "A new version waits until your text is stored." : "";
+        heldBackEl.hidden = heldBackEl.textContent === "";
         refreshCharacter();
       } else if (message.type === "answer-state") {
         receiveAnswerState(message);
@@ -4283,19 +4315,21 @@
       if (!n && !answer) return null;
       const field = { text: at.value, start: at.selectionStart, end: at.selectionEnd };
       if (!n) return { ...field, answer: answer.id };
-      return { ...field, note: { id: n.id, anchor: n.anchor, words: humanKeys(n.messages) } };
+      return { ...field, note: { id: n.id, anchor: n.anchor, words: n.messages.map(messageKey) } };
     }
 
     // The note that a field of another copy of the page was in. Two copies may name one note by two ids, so
-    // it is known by a message of the person, or, for a note with none, by its half typed text or its place.
+    // it is known by one of its messages. A note with none is known by its half typed text, or, when nothing
+    // is typed in it either, by its place, and is only taken for another note with no message.
     function noteOfField(field) {
       const was = field.note;
       if (!isObject(was) || !Array.isArray(was.words) || !isObject(was.anchor)) return null;
       const place = (anchor) => JSON.stringify(recordOf(anchorFields({ ...recordOf(anchor), slideId: null })));
       const found = live().filter((n) => {
-        const words = humanKeys(n.messages);
+        const words = n.messages.map(messageKey);
         if (was.words.length > 0) return words.some((key) => was.words.includes(key));
-        return words.length === 0 && (field.text !== "" ? n.view.ta.value === field.text : place(n.anchor) === place(was.anchor));
+        return words.length === 0 && n.view.ta.value === field.text &&
+          (field.text !== "" || place(n.anchor) === place(was.anchor));
       });
       return found.find((n) => n.id === was.id) || found[0] || null;
     }

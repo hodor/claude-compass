@@ -1143,6 +1143,7 @@ RELAY_SCRIPT = r"""
         return response.json().then(function (answer) {
           settle(link, post, response.status);
           if (message.type === "send") tell(link, { type: "send-saved", n: message.n });
+          if (message.type === "draft") tell(link, { type: "draft-saved", note: message.note, rev: message.rev });
           if (answer && answer.type === "saved" && ANSWERED.indexOf(message.type) >= 0) tell(link, answer);
         });
       }).catch(function () {

@@ -77,6 +77,7 @@ page.startBar();
     await settle();
     seen.push({ went: went.splice(0), during, input: page.input("keydown"), line: page.line && page.line.textContent, posted: posted.slice(from), box: page.box(), waits: page.barTimers.map((t) => t.ms),
       reloads: page.toBar.filter((m) => m.type === "compass-reload").length,
+      drafts: page.delivered.filter((m) => m.type === "draft-saved").map((m) => [m.note, m.rev]),
       saved: page.delivered.filter((m) => m.type === "saved").map((m) => m.rev) });
   }
   console.log(JSON.stringify(seen));
@@ -269,6 +270,14 @@ class SaveAgain(unittest.TestCase):
         send = {"post": {"type": "send", "n": 1, "notes": []}}
         *_, gone, later = run_steps(refuse(send, send=0, ping=0), {"wait": True, "drop_page": True}, WAIT)
         self.assertEqual((gone["waits"], later["waits"]), ([], []))
+
+    def test_a_page_is_told_which_text_of_a_note_is_stored(self):
+        """Adversarial where: a refused text is told as stored, or its number is taken for that of a save of notes."""
+        def draft(text, rev):
+            return {"post": {"type": "draft", "note": "n1", "text": text, "rev": rev}}
+        stored, refused, again = run_steps(draft("wa", 1), refuse(draft("water", 2), draft=503), refuse(WAIT))
+        self.assertEqual([s["drafts"] for s in (stored, refused, again)], [[["n1", 1]], [["n1", 1]], [["n1", 1], ["n1", 2]]])
+        self.assertEqual(again["saved"], [])
 
     def test_a_send_is_not_pressed_again_by_itself_and_a_closed_review_is_not_asked_again(self):
         """Adversarial where: the send the page told as failed goes out later, beside
