@@ -56,7 +56,7 @@ import reviewprojects  # noqa: E402
 import tmplib  # noqa: E402
 from test_bugs_public_path import PublicPathFixture, write_text  # noqa: E402
 
-BASELINE = "184d2719ee41f725d0fe190419b5820e6f2d4d44"
+BASELINE = "e6c1a23391e763b135b67f58753d60eded40eea0"
 VERSION = "7.8.9"
 SENTENCE = "the plum row is gone"
 FAULT = "the shed door is stuck"
