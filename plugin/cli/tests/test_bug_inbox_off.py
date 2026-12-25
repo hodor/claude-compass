@@ -9,7 +9,7 @@ same processes and leave the same files. The third leaves a copy in the inbox,
 which shows that the comparison can see one; each test asks for that first.
 
 Adversarial themes: a copy, a project list or an empty folder made on the
-machine of a person who only uses Compass, one more line after his crash, a
+machine of a person who only uses Compass, one more line after their crash, a
 process that starts and finds out that it has nothing to do, and a broken
 switch file that reads as on for one of the paths.
 

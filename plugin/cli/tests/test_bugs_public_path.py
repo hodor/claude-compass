@@ -274,7 +274,7 @@ class SwitchCommandTests(PublicPathFixture):
         return vault is not None and os.path.samefile(vault, self.vault)
 
     def test_the_change_is_on_the_screen_when_the_question_comes(self):
-        """Adversarial where: the person is asked for a yes before he can see
+        """Adversarial where: the person is asked for a yes before they can see
         which vault and which file it is about."""
         _code, _out, _err, stdin = self.run_compass("capture-bug", "--developer", "on", typed="no\n")
         self.assertEqual(len(stdin.shown), 1)

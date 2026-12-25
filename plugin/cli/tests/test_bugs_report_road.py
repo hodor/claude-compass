@@ -266,7 +266,7 @@ class ShownTextTests(RoadFixture):
     def test_a_character_the_terminal_acts_on_or_hides_is_written_out(self):
         """Adversarial where: an escape sequence clears the screen, a carriage
         return overwrites the line, or a direction mark turns the words round,
-        and the person approves a text he cannot see."""
+        and the person approves a text they cannot see."""
         self.switch_on()
         rows = {"escape": "\x1b[2J", "return": "\r", "direction": "\u202e", "no width": "\u200b"}
         for name, mark in rows.items():

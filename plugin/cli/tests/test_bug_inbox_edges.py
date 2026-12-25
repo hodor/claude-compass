@@ -159,7 +159,7 @@ class LedgerTests(test_bug_inbox.InboxFixture):
         self.assertIn(" 1 projects or bug records could not be copied", err)
 
     def test_a_hidden_project_is_swept(self):
-        """Adversarial where: a project the person took off the page of his
+        """Adversarial where: a project the person took off the page of their
         projects keeps its bugs to itself."""
         shed = self.add_project("shed")
         self.write_older(shed)
@@ -483,7 +483,7 @@ class ListedWordsTests(test_bug_inbox.InboxFixture):
     def test_a_sentence_is_never_listed_as_a_crash(self):
         """Adversarial where: a person's sentence has the form of a crash and
         comes a second time in other capitals or spaces, which is the same bug,
-        and the listing shows his words."""
+        and the listing shows their words."""
         first = "Timeout at acme-client in checkout"
         rows = {
             "once": [first],
@@ -710,7 +710,7 @@ class SettingsTests(test_bug_inbox.InboxFixture):
     def test_what_the_person_chose_for_the_skill_since_stays(self):
         """Adversarial where: the person gives the skill another setting while
         the switch is on, or takes it out, and `off` writes the one from before
-        over his choice."""
+        over their choice."""
         for name, chosen in {"another setting": {"report-bug": "on"}, "none": {}}.items():
             with self.subTest(name):
                 self.settings.write_bytes(b'{"skillOverrides": {"report-bug": "off"}}')
@@ -774,7 +774,7 @@ class SettingsTests(test_bug_inbox.InboxFixture):
         self.assertFalse(self.switch_file.exists())
 
     def test_a_settings_file_behind_a_link_is_written_where_it_lies(self):
-        """Adversarial where: the person keeps the file in a repository of his
+        """Adversarial where: the person keeps the file in a repository of their
         own and a link in its place; the link is replaced by a file."""
         kept = write_text(self.tmp / "kept" / "settings.json", '{"model": "opus"}')
         try:

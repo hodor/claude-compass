@@ -316,7 +316,7 @@ class RecordPrivacyTests(unittest.TestCase):
 
     def test_an_address_is_replaced_and_what_only_looks_like_one_stays(self):
         """Adversarial where: the address of the person who runs the command
-        is let through as his own, or a git remote is taken for an address."""
+        is let through as their own, or a git remote is taken for an address."""
         root = make_vault(self)
         kept = "git@github.com:plumtree/orchard.git and logo@2x.png"
         own = "keeper" + "@" + "orchard-mail.io"

@@ -958,8 +958,8 @@ class SkillEntryTests(InboxFixture):
 
     def test_the_question_names_the_settings_file_and_a_no_leaves_it(self):
         """Adversarial where: the person says yes to the switch and does not
-        know that his Claude Code settings change too, or they change before he
-        answers or when nobody can."""
+        know that their Claude Code settings change too, or they change before they
+        answer or when nobody can."""
         self.write_settings(b'{"model": "opus"}')
         for word, setting in (("on", None), ("off", "name-only")):
             with self.subTest(word):
