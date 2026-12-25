@@ -230,6 +230,8 @@ class Tab:
         self.typed, self.waiting, self.stale, self.copy = {}, None, False, None
         # The half typed texts the page was loaded with and those typed on it.
         self.had = {*(saved.get("drafts") or {}).values(), saved.get("draft") or ""}
+        # The half typed texts that the file held for a note since then.
+        self.had_stored = set(self.had)
         state = {"saved": {k: saved.get(k) for k in ("notes", "drafts", "draft", "draft_note", "status")}, "page": "b" * 64}
         if kind == 0:
             state["view"] = self.view
@@ -293,6 +295,10 @@ class Tab:
                 walk.put.setdefault(note["uid"], {}).update({k: v for k, v in now.items() if before.get(k) != v})
         elif status == 200 and message["type"] == "draft":
             walk.take_draft(self, message)
+            body = walk.host.body()
+            held = body.get("drafts", {}).get({n["uid"]: n["id"] for n in body["notes"]}.get(self.uids[message["note"]]))
+            if held is not None:
+                self.had_stored.add(held)
         elif status == 200 and message["type"] == "send":
             missing = {m["text"] for n in message.get("of", []) for m in n["messages"] if m["author"] == "human"} - walk.gone
             if missing - set(walk.texts()):
@@ -391,12 +397,12 @@ class ScriptWalk(model.Walk):
             given, uid = fresh.do("give", field=held), page.uids[held["note"]["id"]]
             self.cursors["kept" if given else "gone"] += 1
             # Nothing tells two empty marks at one place apart.
-            alike = not held["text"] and not held["note"]["words"] and given and not fresh.look["notes"][given]["typed"]
+            shown = fresh.look["notes"].get(given) or {}
+            alike = given and not (held["text"] or held["note"]["words"] or shown["typed"] or shown["words"])
             if alike and fresh.uids[given] != uid:
                 self.cursors["in another empty mark at the same place"] += 1
             elif given and fresh.uids[given] != uid:
                 raise model.Broken(f"after {self.log[-1]!r}: the cursor went from {uid} with {held} to {fresh.uids[given]}")
-            shown = fresh.look["notes"].get(given) or {}
             if given and held["text"] and shown["typed"] != held["text"]:
                 self.cursors["other text"] += 1
             if not given and any(fresh.uids[i] == uid for i in fresh.look["notes"]):
@@ -551,6 +557,8 @@ class ScriptWalk(model.Walk):
                 missing = set(note["words"]) - texts - self.gone
                 if note["save"] == "saved" and missing:
                     raise model.Broken(f"after {step!r}: page {number} calls {note_id} Saved and no file holds {missing}")
+                if note["save"] == "saved" and note["typed"] and note["typed"] not in page.had_stored:
+                    raise model.Broken(f"after {step!r}: page {number} calls {note_id} Saved and {note['typed']!r} was never stored")
 
     def settle(self, places=True):
         """The service answers again, and the bars make their posts again."""
