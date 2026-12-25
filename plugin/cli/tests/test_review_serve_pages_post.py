@@ -251,18 +251,31 @@ def test_a_thousand_pages_leave_no_handle_and_no_memory_behind(world):
     assert project.answers()
 
 
+def connect_again(world, project, stream):
+    """`stream`, or the one that follows it when the service has ended it, as a
+    browser connects again."""
+    stream.read_until(b"\0", 0.1)
+    if not stream.closed_by_service:
+        return stream
+    stream.leave()
+    return connect_page(world, project)
+
+
 @WINDOWS_ONLY
-def test_folders_removed_and_made_over_and_over_end_up_watched_once(world):
+@pytest.mark.parametrize("with_review", [True, False], ids=["both folders", "the page folder"])
+def test_folders_removed_and_made_over_and_over_end_up_watched_once(world, with_review):
     """Adversarial where: a folder that goes and comes back inside the 1 s retry
     is left unwatched, each lost watch leaves its handle or a second retry
-    behind, or the retry spins."""
+    behind, or the retry spins. A review whose request file is gone is withdrawn,
+    which ends the stream of its page; a page folder that goes ends no stream."""
     world.start(world.project(), *times(2, 60))
     project = world.attach(world.project())
     move_documents(project, project.rid, "deep/nest")
     review = reviewlib.review_dir(project.vault)
     nest = project.vault / "specs" / "deep" / "nest"
-    pages = [connect_page(world, project), connect_page(world, project, "live")]
-    backups = {folder: world.base / f"backup-{number}" for number, folder in enumerate((review, nest))}
+    stream, bar = connect_page(world, project), connect_page(world, project, "live")
+    folders = (review, nest) if with_review else (nest,)
+    backups = {folder: world.base / f"backup-{number}" for number, folder in enumerate(folders)}
     for folder, backup in backups.items():
         shutil.copytree(folder, backup)
     pid = world.read_record()["pid"]
@@ -276,6 +289,8 @@ def test_folders_removed_and_made_over_and_over_end_up_watched_once(world):
         for folder, backup in backups.items():
             restore_folder(backup, folder)
         time.sleep(pause / 2)
+        if with_review:
+            stream = connect_again(world, project, stream)
 
     assert project.answers()
     assert held_within(project.vault / "tmp", 3), "the review folder is left unwatched"
@@ -285,7 +300,9 @@ def test_folders_removed_and_made_over_and_over_end_up_watched_once(world):
     assert read_cpu_seconds(pid) - before <= 0.25, "the retry spins"
     handles_after, _ = read_handle_and_memory(pid)
     assert handles_after - handles <= 4, (handles, handles_after)
-    for page in pages:
+    stream.read_until(b"\0", 0.1)
+    assert not stream.closed_by_service, "the stream of an open review ended"
+    for page in (stream, bar):
         page.leave()
     assert renames_within(project.folder, 2 + 4), "a handle of a lost watch outlives its page"
 
