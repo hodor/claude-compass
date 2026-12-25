@@ -102,7 +102,8 @@ def test_a_page_that_waits_long_for_the_typing_loads_in_the_end_with_all_that_ha
     session.wait_layer()
     assert "They do until noon." in session.frame_eval(SHOWN)
     session.frame_wait("D.activeElement.localName==='textarea'", what="the cursor in the new copy")
-    assert session.frame_eval(CURSOR) == [text, len(text), True]
+    in_the_new_copy = session.frame_eval(CURSOR)
+    assert in_the_new_copy == [text, len(text), True], "the text and the cursor go on in the new copy"
     wait_for(lambda: list(read_notes(session)["drafts"].values()) == [text], 35, "the text in the file")
     assert bar.eval(LINE) == "" and session.frame_eval(ALERTS) == ""
 
