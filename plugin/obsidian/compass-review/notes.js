@@ -139,7 +139,9 @@
 // cursor where it was), saved { rev }, draft-saved { note, rev } (that draft is stored), replies { notes },
 // status { status }, send-saved { n } (the host
 // wrote send n), connection { state: "reconnecting" | "connected" } and page { state: "stale" |
-// "reloading" } (the web host's stream and page file)
+// "reloading" | "idle", unsaved? } (the web host's stream and page file; idle: the file is again as the
+// page shows it; `unsaved` true: words of the page that could not be stored hold the new version back,
+// which a line over the bar says)
 // (a done whose after_send is below the latest send is of an earlier round),
 // tour { steps, plan }, tour-at { order } (play the tour from that step), move-proposal { note, card_id },
 // send-failed { n, error } (the host could not save send n: Send turns back on, the page says the
@@ -722,6 +724,7 @@
     "@keyframes cn-spin{to{transform:rotate(360deg)}}",
     "@keyframes cn-settle{0%{transform:scale(.6);opacity:.4}60%{transform:scale(1.2);opacity:1}100%{transform:scale(1)}}",
     ".cn-band{position:fixed;top:0;left:0;right:0;height:5px;overflow:hidden;pointer-events:none;background-color:var(--cn-accent);background-color:color-mix(in srgb,var(--cn-accent) 30%,transparent);background-image:linear-gradient(90deg,transparent 0,var(--cn-accent) 35%,#fff 50%,var(--cn-accent) 65%,transparent 100%);background-size:40% 100%;background-repeat:no-repeat;background-position:50% 0;box-shadow:0 0 10px var(--cn-accent);animation:cn-sweep 1.8s ease-in-out infinite}",
+    ".cn-held-back{margin:0;padding:6px 12px;border-radius:8px;background:#1d2a44;color:#9dc0ff;font-size:13px;pointer-events:none}",
     ".cn-band-words{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}",
     "@keyframes cn-sweep{from{background-position:-100% 0}to{background-position:200% 0}}",
     ".cn-finished{font-weight:600}",
@@ -1279,6 +1282,9 @@
     hintEl.setAttribute("role", "status");
     hintEl.setAttribute("aria-live", "polite");
     hintEl.hidden = true;
+    const heldBackEl = el("p", "cn-held-back");
+    heldBackEl.setAttribute("role", "status");
+    heldBackEl.hidden = true;
     const bandEl = el("div", "cn-band");
     bandEl.setAttribute("role", "status");
     bandEl.appendChild(el("span", "cn-band-words", "Compass is working"));
@@ -1369,6 +1375,7 @@
     const dock = el("div", "cn-dock");
     dock.appendChild(bar);
     dock.appendChild(notesPanel);
+    dock.appendChild(heldBackEl);
 
     const tourLabel = el("span", "cn-tour-label");
     const tourText = el("span", "cn-tour-text");
@@ -3459,9 +3466,11 @@
         eventHint = message.state === "connected" ? "stream_back" : "stream_lost";
         refreshCharacter();
       } else if (message.type === "page") {
-        if (message.state !== "stale" && message.state !== "reloading") return;
+        if (!["stale", "reloading", "idle"].includes(message.state)) return;
         heldStates.page = message.state;
-        eventHint = message.state === "stale" ? "page_file_changed" : "reload_when_quiet";
+        if (message.state !== "idle") eventHint = message.state === "stale" ? "page_file_changed" : "reload_when_quiet";
+        heldBackEl.textContent = message.state === "stale" && message.unsaved === true ? "A new version waits until your text is stored." : "";
+        heldBackEl.hidden = heldBackEl.textContent === "";
         refreshCharacter();
       } else if (message.type === "answer-state") {
         receiveAnswerState(message);

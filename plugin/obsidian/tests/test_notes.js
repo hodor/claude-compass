@@ -7467,6 +7467,27 @@ describe("layer: Send carries unsaved note text and changed answers", () => {
     assert.ok(ctx.host.of("notes").length > notesBefore, "the retry did not save the notes again");
   });
 
+  it("names the unsaved text that holds a new version back, and takes the words away once it is stored", () => {
+    /** Adversarial where: the person waits for a page that does not come and nothing says why, or the
+     *  words stay after the text is stored or show for a page that only waits for the typing. */
+    const ctx = startLayer();
+    const line = () => {
+      const held = kit.descendants(ctx.doc.body).find((e) => e.getAttribute("class") === "cn-held-back");
+      assert.equal(held.getAttribute("role"), "status");
+      return kit.isHidden(held) ? null : held.textContent;
+    };
+    assert.equal(line(), null);
+    ctx.layer.receive({ type: "page", state: "stale" });
+    assert.equal(line(), null);
+    ctx.layer.receive({ type: "page", state: "stale", unsaved: true });
+    assert.equal(line(), "A new version waits until your text is stored.");
+    ctx.layer.receive({ type: "page", state: "stale" });
+    assert.equal(line(), null);
+    ctx.layer.receive({ type: "page", state: "stale", unsaved: true });
+    ctx.layer.receive({ type: "page", state: "idle" });
+    assert.equal(line(), null);
+  });
+
   it("sends when only an answer changed, and not again until an answer changes", () => {
     /** Adversarial where: a page whose only input is a written answer refuses Send with "no open
      *  notes", or the same unchanged answers are sent again and use up a round. */
