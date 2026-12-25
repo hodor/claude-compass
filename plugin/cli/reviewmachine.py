@@ -15,8 +15,9 @@ A client replaces the running service when its own install is later: a higher
 protocol number, or the same with a later code stamp, as the install's
 `manifest.json` and the machine record give them. It asks the service to hand
 its projects over (`/handover`), waits for the process to end, and starts its
-own copy, which serves each of them again on its port. A process is stopped by
-its recorded id alone, and only once it is seen to run a service binary of the
+own copy, which serves each of them again on its port. A process that has handed
+them over and still writes a save is left to end by itself. A process is stopped
+by its recorded id alone, and only once it is seen to run a service binary of the
 code home. A service has ended once its process is gone or no longer runs that
 binary. A copy takes over only after its binary ran `--version`, and a failure
 note that names it holds further automatic replacements back for
@@ -733,11 +734,20 @@ def _hand_on(service, projects):
             _write_record({**held, "handover": projects})
 
 
+def _has_handed_over(service):
+    """Whether the service `service` has given its projects and its main port away:
+    its machine record says that it ends, and the port is free."""
+    record = _read_record()
+    return (record is not None and record["pid"] == service["pid"] and record["handing_over"]
+            and not _is_taken(service["port"]))
+
+
 def _end_service(service, challenge):
     """Have the service `service`, which gave `challenge` with its proof, hand
-    its projects over and end; whether its process has ended. One that knows no
-    handover (404) is stopped, and its projects are handed on for it. One that
-    accepts it and does not end within `HANDOVER_SECONDS` is stopped. One that
+    its projects over and end; whether another can take its place. One that knows
+    no handover (404) is stopped, and its projects are handed on for it. One that
+    accepts it and does not end within `HANDOVER_SECONDS` is stopped, unless it has
+    handed over and stays for a save it writes (`_has_handed_over`). One that
     gives no other answer is waited for and left running."""
     import reviewserve
 
@@ -747,6 +757,9 @@ def _end_service(service, challenge):
     status = None if answer is None else answer[0]
     served = _list_served(service) if status == 404 else []
     ended = status != 404 and wait_for_end(pid, was_service, HANDOVER_SECONDS)
+    if not ended and status == 200 and _has_handed_over(service):
+        log(f"the review service, process {pid}, handed its projects over and ends once its last save is written")
+        return True
     if not ended and status in (200, 404):
         ended = (_kill_service(pid) and wait_for_end(pid, was_service, HANDOVER_SECONDS)) or _has_ended(pid, was_service)
     if ended:

@@ -35,6 +35,11 @@ struct Post {
 }
 
 impl Post {
+    /// Whether the process stays for the end of the post.
+    fn is_waited_for(&self) -> bool {
+        self.token.is_some() && (!self.stalled || !self.wait_left().is_zero())
+    }
+
     /// How long the end of the process still waits for a post over its limit, zero
     /// for one that nobody waits for.
     fn wait_left(&self) -> Duration {
@@ -150,6 +155,22 @@ impl Posts {
     /// Whether a post is at work, or waits for its turn. One whose folder does
     /// not answer is waited for while it writes, for `WRITE_WAIT` at most.
     pub fn is_busy(&self) -> bool {
-        !self.queue.is_empty() || self.running.iter().any(|post| !post.stalled || !post.wait_left().is_zero())
+        !self.queue.is_empty() || self.running.iter().any(Post::is_waited_for)
+    }
+
+    /// Gives up every post that has not begun to write, and returns their
+    /// connections. None of them stores anything.
+    pub fn give_up(&mut self) -> Vec<Token> {
+        let mut tokens: Vec<Token> = self.queue.drain(..).map(|(_, asked)| asked.token).collect();
+        for post in self.running.iter_mut().filter(|post| post.progress.give_up()) {
+            post.stalled = true;
+            tokens.extend(post.token.take());
+        }
+        tokens
+    }
+
+    /// Whether the connection `token` waits for a post.
+    pub fn is_awaited_by(&self, token: Token) -> bool {
+        self.running.iter().any(|post| post.token == Some(token))
     }
 }

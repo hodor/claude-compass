@@ -30,10 +30,12 @@
 //! attach of it is answered 409, and its release or age timer releases it.
 //! `/handover` on the main port ends the process for a successor: it takes no
 //! further attach, waits for the answers it is making, names its projects in the
-//! machine record, and releases them all. The service that starts next attaches
-//! each project the record names. The record names the projects a service serves
-//! and those it has yet to attach; the latter keep the process, for at most the
-//! release time while no project is attached.
+//! machine record, and releases them all. A post that has begun to write by then
+//! keeps the process until it is answered; any other is given up and stores
+//! nothing. The service that starts next attaches each project the record names.
+//! The record names the projects a service serves and those it has yet to attach;
+//! the latter keep the process, for at most the release time while no project is
+//! attached.
 
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -597,10 +599,16 @@ impl Server {
 
     /// Ends the connections that `ends` picks: one with an answer on its way
     /// closes once it is sent, one with a request that is not yet whole is told
-    /// `reason` as a text, and an idle one closes at once.
+    /// `reason` as a text, and an idle one closes at once. One that waits for a post
+    /// stays for its answer.
     fn retire(&mut self, ends: impl Fn(&Connection) -> bool, reason: &str) {
-        let picked: Vec<Token> =
-            self.connections.iter().filter(|(_, connection)| ends(connection)).map(|(&token, _)| token).collect();
+        let is_picked = |token: Token, connection: &Connection| ends(connection) && !self.posts.is_awaited_by(token);
+        let picked: Vec<Token> = self
+            .connections
+            .iter()
+            .filter(|&(&token, connection)| is_picked(token, connection))
+            .map(|(&token, _)| token)
+            .collect();
         for token in picked {
             let Some(connection) = self.connections.get_mut(&token) else {
                 continue;
@@ -1761,7 +1769,8 @@ impl Server {
 
     /// Names the projects in the machine record and releases them all. A
     /// connection of a project is closed with no answer, which its client takes
-    /// as a reason to connect again, to the successor.
+    /// as a reason to connect again, to the successor. One whose post has begun to
+    /// write stays for its answer.
     fn hand_over(&mut self) {
         self.keep_record();
         let ports: Vec<u16> = self.projects.keys().copied().collect();
@@ -1771,12 +1780,11 @@ impl Server {
             for token in queued {
                 self.accept(token);
             }
-            let unanswered: Vec<Token> = self
-                .connections
-                .iter()
-                .filter(|(_, held)| held.port == port && !held.has_unsent())
-                .map(|(&token, _)| token)
-                .collect();
+            let mut unanswered = self.posts.give_up();
+            let idle =
+                |token, held: &Connection| held.port == port && !held.has_unsent() && !self.posts.is_awaited_by(token);
+            unanswered
+                .extend(self.connections.iter().filter(|&(&token, held)| idle(token, held)).map(|(&token, _)| token));
             for token in unanswered {
                 self.close(token);
             }
@@ -1982,6 +1990,10 @@ impl Server {
     /// Does what is due, and returns how long the loop may sleep: forever when
     /// nothing is pending.
     fn run_due(&mut self) -> Option<Duration> {
+        // The answer of a post that ends now has its time to be read.
+        if self.end_by.is_some() && self.posts.is_busy() {
+            self.end_by = Some(Instant::now() + END_WAIT);
+        }
         // What is done already is taken before anything is called late.
         self.take_outcomes();
         self.take_replies();
@@ -2111,7 +2123,7 @@ impl Server {
     }
 
     fn has_ended(&self) -> bool {
-        self.end_by.is_some_and(|by| self.connections.is_empty() || by <= Instant::now())
+        !self.posts.is_busy() && self.end_by.is_some_and(|by| self.connections.is_empty() || by <= Instant::now())
     }
 }
 
