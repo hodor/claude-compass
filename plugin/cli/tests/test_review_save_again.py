@@ -26,22 +26,27 @@ from tests.test_review_serve import PAGE_INDEX, ServeProject  # noqa: E402
 NODE = shutil.which("node")
 NOT_SAVED = "Your notes are not saved yet. Compass keeps trying. Leave this tab open."
 ANSWER_NOT_SAVED = "Your answer is not saved yet. Compass keeps trying. Leave this tab open."
+NEW_VERSION = "New version ready. It loads when you stop typing."
 NO_SERVICE = "not saved: run compass review --serve"
 
 HARNESS = PAGE_IN_BAR + r"""
 let refused = {};
 const posted = [];
-const page = pageInBar({ host: process.env.HOST_SCRIPT, relay: process.env.RELAY_SCRIPT, state: { page: "" },
+let barTypes = null;
+const page = pageInBar({ barLate: true, host: process.env.HOST_SCRIPT, relay: process.env.RELAY_SCRIPT, state: { page: "" },
   fetch: (url, init) => {
     if (url === "/ping") return "ping" in refused ? Promise.reject(new TypeError("Failed to fetch")) : Promise.resolve({ ok: true });
     const message = JSON.parse(init.body);
     posted.push(message);
     const status = message.type in refused ? refused[message.type] : 200;
     if (status === "cut") return Promise.resolve({ status: 200, ok: true, json: () => Promise.reject(new SyntaxError("cut off")) });
+    if (status === "slow") return new Promise((r) => setTimeout(r, 20)).then(() => ({ status: 200, ok: true, json: () => Promise.resolve({}) }));
     if (status === 0) return Promise.reject(new TypeError("Failed to fetch"));
     const answer = status === 200 ? { type: "saved", rev: "rev" in message ? message.rev : null } : { error: "refused" };
     return Promise.resolve({ status, ok: status === 200, json: () => Promise.resolve(answer) });
   } });
+page.barWindow.CompassNotes = { watchTyping(document, tell) { barTypes = tell; } };
+page.startBar();
 (async () => {
   await settle();
   const seen = [];
@@ -56,17 +61,21 @@ const page = pageInBar({ host: process.env.HOST_SCRIPT, relay: process.env.RELAY
     if (step.drop) page.sources[0].onerror();
     if (step.back) page.sources[0].onopen();
     if (step.leave) page.leave();
+    if (step.sleep) await new Promise((r) => setTimeout(r, step.sleep));
     if (step.asked) written = page.barWindow.compassWritten(page.frame);
     if (step.swap) {
-      page.barWindow.compassLeave(page.frame, written, () => went.push("goes"), () => went.push("stays"));
+      page.barWindow.compassLeave(page.frame, written, (field) => went.push("goes", ...(field ? [field] : [])), () => went.push("stays"));
       if (step.late) page.layer.post(step.late);
       await new Promise((r) => setImmediate(() => setImmediate(r)));
       during = page.input("keydown");
     }
+    if ("types" in step) page.types(step.types);
+    if ("barTypes" in step) barTypes(step.barTypes);
+    if (step.focusBar) page.barListeners.focusin({ target: { localName: step.focusBar } });
     if (step.wait) for (const timer of page.barTimers.splice(0)) timer.fn();
     if (step.drop_page) page.barWindow.compassDrop(page.frame);
     await settle();
-    seen.push({ went: went.splice(0), during, input: page.input("keydown"), posted: posted.slice(from), box: page.box(), waits: page.barTimers.map((t) => t.ms),
+    seen.push({ went: went.splice(0), during, input: page.input("keydown"), line: page.line && page.line.textContent, posted: posted.slice(from), box: page.box(), waits: page.barTimers.map((t) => t.ms),
       reloads: page.toBar.filter((m) => m.type === "compass-reload").length,
       saved: page.delivered.filter((m) => m.type === "saved").map((m) => m.rev) });
   }
@@ -127,10 +136,57 @@ class TakenAway(unittest.TestCase):
         *_, swap = run_steps({"asked": True}, {"swap": True, "late": notes(1)["post"]})
         self.assertEqual((swap["went"], swap["input"], swap["saved"], swap["reloads"]), (["stays"], True, [1], 1))
 
+    def test_a_copy_asked_for_while_a_save_is_on_its_way_does_not_take_the_page_away(self):
+        """Adversarial where: the copy is made before the words are stored, and they are stored
+        by the time it has loaded, so they are in the file and not on the page."""
+        *_, swap = run_steps(refuse(notes(1), notes="slow"), {"asked": True}, {"sleep": 40}, {"swap": True})
+        self.assertEqual(swap["went"], ["stays"])
+
+    def test_a_page_on_which_the_person_types_stays_until_that_stops(self):
+        """Adversarial where: all is stored, so the copy takes the place between two letters."""
+        *_, swap, stopped = run_steps({"asked": True}, {"types": True}, {"swap": True}, {"types": False})
+        self.assertEqual((swap["went"], swap["reloads"], swap["line"]), (["stays"], 0, NEW_VERSION))
+        self.assertEqual((stopped["reloads"], stopped["line"]), (1, None))
+
+    def test_a_page_kept_while_the_service_is_away_goes_once_it_is_back(self):
+        *_, swap, back = run_steps({"asked": True}, {"drop": True}, {"swap": True}, {"back": True})
+        self.assertEqual((swap["went"], swap["reloads"], back["reloads"]), (["stays"], 0, 1))
+
     def test_a_page_that_does_not_answer_is_judged_after_a_moment(self):
         """Adversarial where: a page of an older version never says it is ready, so it never goes."""
         *_, gone, swap = run_steps({"asked": True}, {"leave": True}, {"swap": True})
         self.assertEqual(swap["went"], ["goes"])
+
+
+@unittest.skipUnless(NODE, "node is needed to run the bar's script")
+class NotUnderTheHands(unittest.TestCase):
+    """A changed page waits for as long as the person types, on it or in the bar."""
+
+    def test_a_changed_page_waits_while_the_person_types_and_the_bar_says_so(self):
+        """Adversarial where: the page is asked to load again as soon as all is stored."""
+        types, changed, saved, stopped = run_steps({"types": True}, CHANGED, notes(1), {"types": False})
+        self.assertIsNone(types["line"], "nothing waits yet")
+        self.assertEqual([(s["reloads"], s["line"]) for s in (changed, saved, stopped)],
+                         [(0, NEW_VERSION), (0, NEW_VERSION), (1, None)])
+
+    def test_words_that_are_not_stored_still_hold_the_page_once_the_typing_stops(self):
+        steps = run_steps({"types": True}, refuse(notes(1), notes=503), CHANGED, {"types": False}, refuse(WAIT))
+        self.assertEqual([s["reloads"] for s in steps], [0, 0, 0, 0, 1])
+        self.assertEqual({s["line"] for s in steps}, {None}, "the line promises no load that the save holds back")
+
+    def test_typing_in_the_box_of_the_bar_holds_the_page_too(self):
+        steps = run_steps({"barTypes": True}, CHANGED, {"types": True}, {"types": False}, {"barTypes": False})
+        self.assertEqual([s["reloads"] for s in steps], [0, 0, 0, 0, 1])
+        self.assertEqual([s["line"] for s in steps], [None, NEW_VERSION, NEW_VERSION, NEW_VERSION, None])
+
+    def test_a_field_of_the_page_is_left_when_a_control_of_the_bar_takes_the_focus(self):
+        """Adversarial where: the field keeps the focus inside its frame, so the page never says it was left."""
+        *_, frame, button = run_steps({"types": True}, CHANGED, {"focusBar": "iframe"}, {"focusBar": "button"})
+        self.assertEqual((frame["reloads"], button["reloads"]), (0, 1))
+
+    def test_a_page_that_is_gone_leaves_no_line(self):
+        *_, gone = run_steps({"types": True}, CHANGED, {"leave": True})
+        self.assertIsNone(gone["line"])
 
 
 @unittest.skipUnless(NODE, "node is needed to run the bar's script")

@@ -10,9 +10,10 @@ to), `toBar` (what the page posted), `sources`, `pageTimers`, `reloads` and
 relay starts at `startBar()`, and what the page posts before it is heard by no
 one. `alerts` holds the words of each notice as the page puts it up, and `box()` the
 words of the one it shows now, or null. `leave()` tells the bar the page is gone.
-`barWindow` is the window of the bar and `frame` the frame of the page in it, and
-`input(type)` says whether the page takes an input of that type. The timers of the bar wait in `barTimers`,
-each `{fn, ms}`, until a test runs them, or run by the clock with
+`types(on)` tells the bar that the person types in the page, or stopped, and `line` is the line the
+bar shows over the page. `barWindow` is the window of the bar, `barListeners` holds what listens on its
+document and `frame` is the frame of the page in it. `input(type)` says whether the page takes an
+input of that type. The timers of the bar wait in `barTimers`, each `{fn, ms}`, until a test runs them, or run by the clock with
 `options.barClock`. `settle()` waits for the messages and replies in flight.
 """
 
@@ -51,9 +52,15 @@ function pageInBar(options) {
   }
   held.barWindow = { addEventListener(t, f) { if (t === "message") barHandlers.push(f); } };
   held.frame = frame;
+  held.barListeners = {};
+  held.line = null;
+  held.makeLine = () => ({ setAttribute() {}, remove() { held.line = null; } });
+  // The person types in the page, or stops, as the page's own watch tells the bar.
+  held.types = (on) => bar.postMessage({ type: "compass-typing", channel: state.channel, on });
   held.startBar = () => vm.runInNewContext(options.relay, {
     window: held.barWindow,
-    document: { querySelectorAll: (s) => (s === ".stage iframe" ? [frame] : []) },
+    document: { addEventListener(t, f) { held.barListeners[t] = f; }, createElement: () => held.makeLine(),
+      body: { appendChild(line) { held.line = line; } }, querySelectorAll: (s) => (s === ".stage iframe" ? [frame] : []) },
     EventSource: options.EventSource || EventSource, fetch: options.fetch, ...barClock,
   });
   if (!options.barLate) held.startBar();

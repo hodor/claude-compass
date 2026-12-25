@@ -3984,7 +3984,10 @@ class CompassReview extends Plugin {
             if (text === "") delete drafts[note];
             else drafts[note] = text;
             body.drafts = drafts;
-            if (isPlain(body.drafts_by)) delete body.drafts_by[note];
+            if (isPlain(body.drafts_by)) {
+              delete body.drafts_by[note];
+              if (Object.keys(body.drafts_by).length === 0) delete body.drafts_by;
+            }
             if (text === "") {
               if (!(body.draft_note && body.draft_note !== note)) {
                 body.draft = "";

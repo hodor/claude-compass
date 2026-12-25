@@ -171,8 +171,8 @@ class PageIds(ServeProject):
         def empty(page, *texts):
             self.assertEqual(page.post({"type": "draft", "note": "n1", "text": "", "clears": list(texts)}, ["n1"]), 200)
             body = self.notes_body()
-            return body["drafts"], body["draft"], body.get("draft_note"), body["drafts_by"]
-        cleared, kept = ({}, "", None, {}), ({"n1": "two"}, "two", "n1", {"n1": two.view})
+            return body["drafts"], body["draft"], body.get("draft_note"), body.get("drafts_by")
+        cleared, kept = ({}, "", None, None), ({"n1": "two"}, "two", "n1", {"n1": two.view})
         one.draft("n1", "one")
         self.assertEqual(empty(one), cleared, "its own text, whichever of its texts was stored")
         one.draft("n1", "one")
@@ -186,7 +186,7 @@ class PageIds(ServeProject):
         two.draft("n1", "two")
         older = OpenPage(self, older=True)
         older.draft("n1", "older")
-        self.assertEqual(self.notes_body()["drafts_by"], {})
+        self.assertNotIn("drafts_by", self.notes_body())
         self.assertEqual(empty(two, "two")[0], {"n1": "older"})
 
     def test_a_move_accepted_after_a_restart_moves_the_pages_own_note(self):

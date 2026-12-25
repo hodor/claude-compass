@@ -853,7 +853,10 @@ fn put_draft(body: &mut Members, id: &str, text: &str, view: &str, clears: Optio
         }
     }
     set(body, "drafts", Value::Dict(drafts));
-    set(body, "drafts_by", Value::Dict(writers));
+    body.remove("drafts_by");
+    if !writers.is_empty() {
+        set(body, "drafts_by", Value::Dict(writers));
+    }
     if !text.is_empty() {
         set(body, "draft", as_text(text));
         set(body, "draft_note", as_text(id));

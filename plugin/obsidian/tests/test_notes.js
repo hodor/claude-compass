@@ -21,7 +21,7 @@
 // element's box (the card's box when elementId is null) and `byHand` is true
 // once the mark was placed by hand.
 
-const { describe, it } = require("node:test");
+const { describe, it, mock, afterEach } = require("node:test");
 const assert = require("node:assert/strict");
 const path = require("node:path");
 
@@ -3022,6 +3022,138 @@ describe("layer adversarial: nothing the human wrote is lost", () => {
     ctx.layer.receive({ type: "replies", notes: [replyTo(id, [msg("human", "their words", 3600)], { anchor: { card_id: "c3", quote: "" } })] });
     ctx.layer.say(id, "more");
     assert.deepEqual(savedNote(ctx, id).messages.map((m) => m.text), ["my words", "more"]);
+  });
+
+  describe("typing", () => {
+    const typing = () => {
+      const ctx = startLayer({});
+      const id = ctx.layer.draw({ cardId: "c1", area: cardAreas().first });
+      const field = textareaOf(ctx, id);
+      const told = [];
+      mock.timers.enable({ apis: ["setTimeout"] });
+      const end = notes().watchTyping(ctx.doc, (on) => told.push(on));
+      field.focus();
+      const fire = (type, target = field) => target.dispatchEvent({ type, bubbles: true });
+      return { ctx, field, told, end, fire, pass: (ms) => mock.timers.tick(ms), took: () => told.splice(0) };
+    };
+    afterEach(() => mock.timers.reset());
+
+    it("lasts until five seconds after the last key", () => {
+      const t = typing();
+      assert.deepEqual(t.took(), [], "a field with the focus and no key");
+      t.fire("keydown");
+      t.pass(4900);
+      t.fire("input");
+      t.pass(4900);
+      assert.deepEqual(t.took(), [true, true]);
+      t.pass(200);
+      assert.deepEqual(t.took(), [false]);
+    });
+
+    it("ends at once when the field is left or the typing is ended", () => {
+      const t = typing();
+      t.fire("keydown");
+      // In a browser no field has the focus any more when `focusout` arrives.
+      t.ctx.doc.activeElement = t.ctx.doc.body;
+      t.fire("focusout");
+      assert.deepEqual(t.took(), [true, false]);
+      t.field.focus();
+      t.fire("keydown");
+      t.end();
+      t.end();
+      assert.deepEqual(t.took(), [true, false]);
+      t.pass(9000);
+      assert.deepEqual(t.took(), []);
+    });
+
+    it("goes on when only the window loses the focus", () => {
+      const t = typing();
+      t.fire("keydown");
+      t.fire("focusout");
+      assert.deepEqual(t.took(), [true]);
+    });
+
+    it("lasts for as long as a composition is open in the field", () => {
+      const t = typing();
+      t.fire("compositionstart");
+      t.fire("input");
+      t.pass(60000);
+      assert.deepEqual(t.took(), [true, true]);
+      t.fire("compositionend");
+      t.pass(5100);
+      assert.deepEqual(t.took(), [true, false]);
+      t.fire("compositionstart");
+      t.ctx.doc.activeElement = t.ctx.doc.body;
+      t.pass(5100);
+      assert.deepEqual(t.took(), [true, false], "the field was taken off the page");
+    });
+
+    it("is no key on a button", () => {
+      const t = typing();
+      const button = kit.descendants(t.ctx.doc.body).find((e) => e.localName === "button");
+      button.focus();
+      t.took();
+      t.fire("keydown", button);
+      assert.deepEqual(t.took(), []);
+    });
+  });
+
+  describe("a field handed to a new copy of the page", () => {
+    const words = (...texts) => texts.map((text, i) => msg("human", text, i));
+    const open = (list, drafts) => startLayer({ options: { saved: { drafts, status: null, tour: [], notes: list } } });
+    const note = (id, messages, quote = "") => ({ id, kind: "note", anchor: { card_id: "c1", quote }, resolved: false, deleted: false, messages });
+    const held = (ctx, id, start, end) => {
+      openNote(ctx, id);
+      const field = textareaOf(ctx, id);
+      field.focus();
+      field.setSelectionRange(start, end);
+      return JSON.parse(JSON.stringify(ctx.layer.heldField()));
+    };
+    const go = (ctx, field, focus = true) => ctx.layer.receive({ type: "field-go", field, focus });
+
+    it("opens its note with the text, the focus and the cursor", () => {
+      const saved = [[note("n1", words("one")), note("n2", words("two"))], { n1: "half typed" }];
+      const field = held(open(...saved), "n1", 2, 4);
+      const ctx = open(...saved);
+      go(ctx, field);
+      const area = textareaOf(ctx, "n1");
+      assert.equal(ctx.doc.activeElement, area);
+      assert.deepEqual([area.value, area.selectionStart, area.selectionEnd], ["half typed", 2, 4]);
+      const quiet = open(...saved);
+      go(quiet, field, false);
+      assert.notEqual(quiet.doc.activeElement, textareaOf(quiet, "n1"));
+    });
+
+    it("finds its note under another id and never opens another note that has the old id", () => {
+      /** Adversarial where: the next letters go to a note of another page that is called n1 in the file. */
+      const field = held(open([note("n1", words("mine"))], { n1: "half typed" }), "n1", 1, 1);
+      const moved = open([note("n1", [msg("human", "theirs", 50)]), note("n2", words("mine"))], { n2: "half typed" });
+      go(moved, field);
+      assert.equal(moved.doc.activeElement, textareaOf(moved, "n2"));
+      const gone = open([note("n1", [msg("human", "theirs", 50)])], {});
+      go(gone, field);
+      assert.notEqual(gone.doc.activeElement, textareaOf(gone, "n1"));
+    });
+
+    it("knows a note with no message by its half typed text, or by its place when it has none", () => {
+      const field = held(open([note("n1", [])], { n1: "half typed" }), "n1", 9, 9);
+      const typed = open([note("n1", []), note("n2", [])], { n2: "half typed" });
+      go(typed, field);
+      assert.equal(typed.doc.activeElement, textareaOf(typed, "n2"));
+      const empty = held(open([note("n1", [], "here")], {}), "n1", 0, 0);
+      const placed = open([note("n1", [], "there"), note("n2", [], "here")], {});
+      go(placed, empty);
+      assert.equal(placed.doc.activeElement, textareaOf(placed, "n2"));
+    });
+
+    it("keeps the cursor inside a shorter text and takes no field that is not one", () => {
+      const field = held(open([note("n1", words("one"))], { n1: "half typed" }), "n1", 9, 9);
+      const ctx = open([note("n1", words("one"))], { n1: "half" });
+      go(ctx, field);
+      assert.equal(textareaOf(ctx, "n1").selectionStart, 4);
+      for (const wrong of [null, 5, {}, { note: 5 }, { note: { words: 1 } }, { answer: "none" }]) go(ctx, wrong);
+      assert.equal(open([note("n1", words("one"))], {}).layer.heldField(), null, "nothing has the focus");
+    });
   });
 
   it("clears a draft it took over when another tab said it, and never text typed here", () => {

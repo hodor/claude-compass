@@ -154,13 +154,18 @@
       // The message crosses as its JSON text would read, the form the service takes.
       var carried = { type: "compass-post", channel: channel, message: JSON.parse(JSON.stringify(body)) };
       if (relayed) tellBar(carried); else held.push(carried);
+      if (body && body.type === "send" && endTyping) endTyping();
     },
     listen: function (handler) {
       listeners.push(handler);
     }
   };
-  CompassNotes.boot(host);
+  var endTyping = null;
+  var layer = CompassNotes.boot(host);
   if (!bar) return;
+  if (CompassNotes.watchTyping) endTyping = CompassNotes.watchTyping(document, function (on) {
+    tellBar({ type: "compass-typing", channel: channel, on: on });
+  });
   // A page inside the review bar asks the bar to load its new copy out of sight and swap it in; one
   // the bar does not answer reloads itself.
   function reloadPage() {
@@ -189,13 +194,14 @@
     if (event.source !== window.parent || !data || typeof data.type !== "string") return;
     if (data.type === "compass-tour-at") deliver({ type: "tour-at", order: data.order });
     else if (data.type === "compass-answered") deliver({ type: "answer-state", state: "saved_waiting", local: true });
+    else if (data.type === "compass-field") deliver({ type: "field-go", field: data.field, focus: data.focus === true });
     else if (data.type === "compass-question-go") deliver({ type: "question-go", id: data.id });
     else if (data.type === "compass-hello") announce();
     else if (data.type === "compass-relay") relayBegan();
     else if (data.type === "compass-notice") showNotice(data.show === true, typeof data.words === "string" ? data.words : "");
     else if (data.type === "compass-leave") {
       setLeaving(true);
-      tellBar({ type: "compass-left", channel: channel });
+      tellBar({ type: "compass-left", channel: channel, field: layer && layer.heldField ? layer.heldField() : null });
     } else if (data.type === "compass-stay") setLeaving(false);
     else if (data.type === "compass-reload-now") {
       deliver({ type: "page", state: "reloading" });
