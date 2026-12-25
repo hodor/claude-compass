@@ -821,6 +821,10 @@ impl FilePart {
         Ok(part)
     }
 
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// How many bytes are still to be sent.
     pub fn len(&self) -> u64 {
         self.left + self.ready.len() as u64
@@ -961,8 +965,11 @@ pub struct Worker {
     running: Option<Running>,
     /// Whether a read of the job that runs is over its limit.
     pub unreachable: bool,
-    /// The pages refused since the last one that came.
+    /// How often pages were refused since the last one that came, those refused
+    /// together counted once.
     pub refused: u32,
+    /// When the last of them was counted.
+    refused_at: Option<Instant>,
     /// Whether the process is about to end, so that no page waits long.
     pub is_ending: bool,
 }
@@ -1062,7 +1069,7 @@ impl Worker {
         }
         self.unreachable = false;
         if self.running.as_ref().is_some_and(|running| running.is_page && running.token.is_some()) {
-            self.refused = 0;
+            (self.refused, self.refused_at) = (0, None);
         }
         self.running.take()
     }
@@ -1082,6 +1089,16 @@ impl Worker {
             _ => None,
         });
         own.into_iter().chain(behind).max().map(|waited| self.page_limit().saturating_sub(waited))
+    }
+
+    /// Counts the refusal of a page, and tells how often pages were refused. One
+    /// asked for before the last count was refused with those counted then.
+    pub fn count_refusal(&mut self) -> u32 {
+        if self.refused_at.is_none_or(|at| at.elapsed() >= PAGE_LIMIT) {
+            self.refused = self.refused.saturating_add(1);
+            self.refused_at = Some(Instant::now());
+        }
+        self.refused
     }
 
     /// How long a request for a page may wait.
@@ -1318,6 +1335,54 @@ mod tests {
         assert_eq!(changed, [""]);
     }
 
+    fn make_project(folder: &Path) -> Arc<Shared> {
+        Arc::new(Shared {
+            vault: folder.to_path_buf(),
+            port: 1,
+            secret: String::new(),
+            home: folder.to_path_buf(),
+            assets: Arc::new(Assets::new(folder)),
+            sessions: Sessions::default(),
+            table: Table::default(),
+        })
+    }
+
+    #[test]
+    fn a_route_that_reports_no_read_is_timed_from_its_start() {
+        const ROW: Route = Route {
+            method: "GET",
+            shape: Shape::Static,
+            access: Access::Anyone,
+            lane: Lane::Read,
+            body: Body::None,
+            run: |_| {
+                thread::sleep(Duration::from_millis(30));
+                Ok(Served::Answer(Answer::refusal(200)))
+            },
+        };
+        let folder = std::env::temp_dir();
+        let project = make_project(&folder);
+        let (progress, mut memory) = (Arc::new(Progress::default()), Memory::new(&folder));
+        fault::follow(Arc::clone(&progress));
+        let asked = Asked {
+            token: Token(9),
+            since: Instant::now(),
+            route: &ROW,
+            address: Address::default(),
+            request: Request::default(),
+        };
+        run_route(asked, &project, &mut memory, Some(folder));
+        assert!(progress.read_time() >= Duration::from_millis(20), "{:?}", progress.read_time());
+    }
+
+    #[test]
+    fn pages_refused_together_are_counted_once() {
+        let mut worker = Worker::default();
+        assert_eq!([worker.count_refusal(), worker.count_refusal(), worker.count_refusal()], [1, 1, 1]);
+        worker.refused_at = Instant::now().checked_sub(PAGE_LIMIT);
+        assert_eq!([worker.count_refusal(), worker.count_refusal()], [2, 2]);
+    }
+
     #[test]
     fn the_memory_goes_from_job_to_job_until_one_panics() {
         fn remember(call: &mut Call<'_>) -> Result<Served, Answer> {
@@ -1337,15 +1402,7 @@ mod tests {
             run: remember,
         };
         let folder = std::env::temp_dir();
-        let project = Arc::new(Shared {
-            vault: folder.clone(),
-            port: 1,
-            secret: String::new(),
-            home: folder.clone(),
-            assets: Arc::new(Assets::new(&folder)),
-            sessions: Sessions::default(),
-            table: Table::default(),
-        });
+        let project = make_project(&folder);
         let poll = mio::Poll::new().unwrap();
         let waker = Arc::new(Waker::new(poll.registry(), Token(0)).unwrap());
         let (sender, replies) = std::sync::mpsc::channel();

@@ -130,6 +130,46 @@ def test_a_page_with_no_words_to_show_loads_again_later_each_time(world, start_f
 
 
 @WINDOWS_ONLY
+def test_tabs_refused_one_after_the_other_wait_as_one(world, start_faulty, block):  # noqa: F811
+    """Adversarial where: each of six tabs that were open on the slow folder makes
+    the next one wait longer, so the last is shown only 30 s later."""
+    project = world.project()
+    start_faulty(project)
+    copy_assets(world.home)
+    block(project.vault / "tmp" / "fault-page.html", b"x")
+    path = part_path(project, "fault-page.html")
+    tabs = []
+    for _ in range(6):
+        tabs.append(send(project.port, "GET", path, seconds=30, headers=NAVIGATION))
+        time.sleep(0.3)
+    waits = [find_wait(receive(tab)) for tab in tabs]
+    assert len(set(waits)) == 1, waits
+
+
+@WINDOWS_ONLY
+@pytest.mark.parametrize("words", ["at hand", "that do not come"])
+def test_a_page_that_waits_as_its_project_stops_is_told_to_load_again(world, start_faulty, block, words):  # noqa: F811
+    """Adversarial where: the person who waits for a page is shown JSON because
+    the project was stopped, or nothing because it was the last one and the
+    process ended while the words of the page were read."""
+    project = world.project()
+    process = start_faulty(project)
+    copy_assets(world.home)
+    if words == "that do not come":
+        block(world.home / "service" / "assets.json", b"{}")
+    block(project.vault / "tmp" / "fault-page.html", b"x")
+    path = part_path(project, "fault-page.html")
+    tab = send(project.port, "GET", path, seconds=30, headers=NAVIGATION)
+    picture = send(project.port, "GET", path, seconds=30)
+    time.sleep(0.5)
+    assert world.stop(project) == 200
+    page = receive(tab)
+    assert page.status == 503 and find_wait(page) > 0
+    assert find_refusal_fault(receive(picture), 503) is None
+    assert wait_until(lambda: process.poll() is not None, 10), "the process stayed after its last project"
+
+
+@WINDOWS_ONLY
 def test_a_page_that_waits_as_the_service_hands_over_is_told_to_load_again(world, start_faulty, block):  # noqa: F811
     """Adversarial where: the page holds the handover up to its limit and is then
     closed with no answer, so the person is left with an error of the browser."""
@@ -167,7 +207,7 @@ def test_a_hold_whose_request_was_refused_meanwhile_leaves(world, start_faulty, 
 CLOCK = r"""
 const timers = [];
 const setClock = (work, ms) => timers.push({ work, ms });
-const stopClock = (number) => { timers[number - 1].stopped = true; };
+const stopClock = (number) => { if (number) timers[number - 1].stopped = true; };
 """
 STREAMS = CLOCK + PAGE_IN_BAR.replace(
     "EventSource, fetch: options.fetch,",
@@ -217,3 +257,32 @@ def test_a_refused_stream_is_opened_again_later_each_time_until_its_page_ends():
     assert (found["opened"], found["addresses"], found["next"]) == (9, 1, 1000)
     assert found["told"] == ["reconnecting", *["reconnecting"] * (len(found["told"]) - 2), "connected"], found["told"]
     assert found["stopped"], "a page that has ended is asked for again"
+
+
+GIVEN_UP = STREAMS[:STREAMS.rindex("(async")] + r"""
+(async () => {
+  const status = Number(process.env.STATUS);
+  const page = pageInBar({ host: process.env.HOST_SCRIPT, relay: process.env.RELAY_SCRIPT, state: { finished: false },
+    fetch: async () => ({ ok: false, status, json: async () => ({}) }) });
+  await settle();
+  const [source] = page.sources;
+  source.readyState = 2;
+  source.onerror({ type: "error" });
+  await settle();
+  timers.forEach((timer) => { if (!timer.stopped) timer.work(); });
+  await settle();
+  console.log(page.sources.length);
+})();
+"""
+
+
+@pytest.mark.skipif(NODE is None, reason="node is needed to run the relay script")
+@pytest.mark.parametrize("status, opened", [(403, 1), (404, 1), (410, 1), (503, 2), (500, 2)])
+def test_a_stream_is_asked_for_again_only_where_it_can_still_open(status, opened):
+    """Adversarial where: a tab left open on a review that is over, or on an
+    address that opens nothing, asks for its stream for as long as it is open; or
+    a folder that is slow is taken for one of these."""
+    env = dict(os.environ, HOST_SCRIPT=reviewserve.HOST_SCRIPT, RELAY_SCRIPT=web.RELAY_SCRIPT, STATUS=str(status))
+    done = subprocess.run([NODE, "-e", GIVEN_UP], capture_output=True, text=True, encoding="utf-8", timeout=60, env=env,
+                          creationflags=NO_WINDOW)
+    assert (done.returncode, done.stdout.strip()) == (0, str(opened)), done.stderr[-1500:]
