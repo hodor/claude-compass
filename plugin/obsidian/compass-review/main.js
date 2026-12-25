@@ -3824,8 +3824,11 @@ class CompassReview extends Plugin {
   // Sends a page that became ready what was held for it.
   deliverWaiting(rec) {
     if (rec.field) {
-      rec.frame.focus();
-      this.post(rec, { type: "field-go", field: rec.field, focus: true });
+      // The focus goes back to the page unless the person took it elsewhere meanwhile.
+      const { activeElement, body } = rec.frame.ownerDocument || document;
+      const focus = !activeElement || activeElement === body || activeElement === rec.frame;
+      if (focus) rec.frame.focus();
+      this.post(rec, { type: "field-go", field: rec.field, focus });
       rec.field = null;
     }
     if (rec.tourAt !== null) {

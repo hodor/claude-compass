@@ -11783,6 +11783,28 @@ describe("page: a file that changes while a person types on its page", () => {
     assert.equal(document.activeElement, null);
   });
 
+  // Adversarial where: the person went on to a document while the new page loaded, and it takes the keyboard from it.
+  test("the new page takes the focus back only from the frame or from nothing", async () => {
+    const editor = createDiv();
+    const cases = [["another field", () => editor, false], ["the frame", (r) => r.frame, true], ["nothing", () => null, true]];
+    const { body } = document;
+    document.body = createDiv();
+    try {
+      for (const [name, active, taken] of [...cases, ["the body", () => document.body, true]]) {
+        const r = await open();
+        await r.rewrite("SECOND-TEXT");
+        await pgFromFrame(r.frame, { type: "field", field: FIELD });
+        document.activeElement = active(r);
+        await pgLoad(r.frame);
+        assert.equal(document.activeElement === r.frame, taken, name);
+        assert.deepEqual(pgPosted(r.frame, "field-go").map((p) => p.message), [{ type: "field-go", field: FIELD, focus: taken }], name);
+      }
+    } finally {
+      document.body = body;
+      document.activeElement = null;
+    }
+  });
+
   // Adversarial where: a page of an older version never answers, so its new text never comes.
   test("a page that does not say its field loads all the same, and one on which typing begins stays", async () => {
     const r = await open();
