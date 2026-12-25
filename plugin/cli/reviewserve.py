@@ -353,7 +353,9 @@ SHOWN_TRIES = 5
 HELD_READ_SECONDS = 0.02
 HELD_READ_LIMIT_SECONDS = 1.0
 LOCK_SECONDS = 30
-DETACH_SECONDS = 20
+# How long a started service whose process runs has to answer: a virus scan of a new program and a
+# machine at full load hold a first start for tens of seconds.
+DETACH_SECONDS = 35
 STOP_SECONDS = 8
 # How long a `/stop` that is sent waits for its answer.
 STOP_ANSWER_SECONDS = 10
