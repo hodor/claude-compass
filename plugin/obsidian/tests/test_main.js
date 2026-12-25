@@ -12054,6 +12054,186 @@ describe("page: a write of the page that fails", () => {
     await r.wait();
     assert.deepEqual(pgRead(r.app).drafts || {}, {});
   });
+
+  const other = (r, change) => {
+    const body = pgRead(r.app);
+    change(body);
+    r.app.store.set(PG_NOTES, JSON.stringify(body));
+  };
+
+  // Adversarial where: another page emptied the draft while the write waited, and the text it sent as a message comes back as a draft.
+  test("is not made again over a draft that another page emptied, and the label does not say it is stored", async (t) => {
+    const r = await open(t);
+    await r.type("first", 1);
+    r.disk.full = true;
+    await r.type("first and more", 2);
+    r.disk.full = false;
+    other(r, (body) => { body.drafts = {}; body.draft = ""; delete body.draft_note; });
+    await r.wait();
+    assert.deepEqual(pgRead(r.app).drafts, {});
+    assert.deepEqual(r.told(), [1]);
+    assert.equal(r.held.size, 0);
+  });
+
+  // Adversarial where: the first try could not read the file, so what it held then is not known.
+  test("gives way after a first try that read nothing, and is stored over what the page itself wrote", async (t) => {
+    const r = await open(t);
+    const { adapter } = r.app.vault;
+    const { read } = adapter;
+    const blind = (on) => { adapter.read = on ? async (p) => { if (p === PG_NOTES) throw new Error("locked"); return read.call(adapter, p); } : read; };
+    await r.type("mine", 1);
+    blind(true);
+    await r.type("mine, longer", 2);
+    blind(false);
+    await r.wait();
+    assert.equal(pgRead(r.app).drafts.n1, "mine, longer");
+    blind(true);
+    await r.type("mine, longest", 3);
+    blind(false);
+    other(r, (body) => { body.drafts.n1 = body.draft = "of another page"; });
+    await r.wait();
+    assert.equal(pgRead(r.app).drafts.n1, "of another page");
+  });
+
+  // Adversarial where: the older text of one panel comes back into a field the person filled and emptied in another.
+  test("gives way to what another panel of the page wrote later", async (t) => {
+    const r = await open(t);
+    r.disk.full = true;
+    await r.type("older", 1);
+    r.disk.full = false;
+    await openDoc(r.app, PG_REC);
+    await r.plugin.openViewPanel();
+    await settle();
+    const second = await pgUntil(() => pgFrameIn(viewEl(r.app)), "the page in the view panel");
+    await pgLoad(second);
+    await pgFromFrame(second, { type: "draft", note: "n1", text: "newer", rev: 1 });
+    await pgFromFrame(second, { type: "draft", note: "n1", text: "", rev: 2 });
+    await r.wait();
+    assert.deepEqual(pgRead(r.app).drafts, {});
+  });
+
+  // Adversarial where: an answer or a pick of another page, stored under an earlier clock while the write waited, is written over.
+  test("leaves an answer, a pick and a field of a note that another page stored meanwhile, and stores the rest", async (t) => {
+    const r = await open(t);
+    const mine = { type: "w", id: "q9", picked: "a" };
+    const theirs = { type: "w", id: "q9", picked: "b" };
+    const said = { author: "human", at: "2026-07-01T10:00:00Z", text: "my words" };
+    r.disk.full = true;
+    await pgFromFrame(r.frame, { type: "widget", record: mine, rev: 1 });
+    await pgFromFrame(r.frame, pgNotesMsg(2, [pgNote("n1", { kind: "good", resolved: true, messages: [...pgNote("n1").messages, said] })]));
+    r.disk.full = false;
+    other(r, (body) => {
+      body.widgets = { [JSON.stringify(["w", "q9"])]: { record: theirs, at: "2020-01-01T00:00:00.000Z" } };
+      body.notes[0].kind = "bad";
+    });
+    await r.wait();
+    const body = pgRead(r.app);
+    assert.deepEqual(Object.values(body.widgets).map((w) => w.record.picked), ["b"]);
+    const [note] = body.notes;
+    assert.deepEqual([note.kind, note.resolved, note.messages.at(-1).text], ["bad", true, "my words"]);
+    assert.equal(r.held.size, 0);
+  });
+
+  // Adversarial where: the page posts all its notes again for a new one, and an older mark that failed goes over another page's.
+  test("gives way also as part of the next save of the notes, whose new marks are stored", async (t) => {
+    const r = await open(t);
+    r.disk.full = true;
+    await pgFromFrame(r.frame, pgNotesMsg(1, [pgNote("n1", { kind: "good" })]));
+    r.disk.full = false;
+    other(r, (body) => { body.notes[0].kind = "bad"; });
+    await pgFromFrame(r.frame, pgNotesMsg(2, [pgNote("n1", { kind: "good", resolved: true }), pgNote("n2")]));
+    const [note, added] = pgRead(r.app).notes;
+    assert.deepEqual([note.kind, note.resolved, added.id], ["bad", true, "n2"]);
+    await pgFromFrame(r.frame, pgNotesMsg(3, [pgNote("n1", { kind: "research", resolved: true }), pgNote("n2")]));
+    assert.equal(pgRead(r.app).notes[0].kind, "research");
+  });
+
+  // Adversarial where: two picks of one id and different types take one place, and the first is dropped.
+  test("holds a place for each pick by its type and id", async (t) => {
+    const r = await open(t);
+    r.disk.full = true;
+    await pgFromFrame(r.frame, { type: "widget", record: { type: "scale", id: "q9", value: 3 }, rev: 1 });
+    await pgFromFrame(r.frame, { type: "widget", record: { type: "order", id: "q9", value: [2, 1] }, rev: 2 });
+    r.disk.full = false;
+    await r.wait();
+    assert.deepEqual(Object.values(pgRead(r.app).widgets).map((w) => w.record.type).sort(), ["order", "scale"]);
+  });
+
+  // Adversarial where: the note went on to a third card, and the proposal that was accepted asks again.
+  test("answers the proposal of an accepted move also where the note went on", async (t) => {
+    const r = await open(t);
+    const on = (card_id) => [pgNote("n1", { anchor: { ...pgNote("n1").anchor, card_id } })];
+    other(r, (body) => { body.notes[0].proposal = { card_id: "c2", at: null }; });
+    r.disk.full = true;
+    await pgFromFrame(r.frame, { type: "move-accepted", note: "n1", card_id: "c2" });
+    r.disk.full = false;
+    await pgFromFrame(r.frame, pgNotesMsg(2, on("c3")));
+    await r.wait();
+    const [note] = pgRead(r.app).notes;
+    assert.deepEqual([note.anchor.card_id, note.proposal], ["c3", undefined]);
+  });
+
+  // Adversarial where: the timer of a waiting write, or of one on its way, writes for an add-on that is switched off.
+  test("waits no more once the add-on is unloaded", async (t) => {
+    const r = await open(t);
+    r.disk.full = true;
+    await r.type("waits", 1);
+    assert.equal(r.held.size, 1);
+    const { adapter } = r.app.vault;
+    const { write } = adapter;
+    let fail;
+    adapter.write = async (p, ...rest) => (p.endsWith(".lock") ? write.call(adapter, p, ...rest) : new Promise((_, no) => { fail = no; }));
+    await pgDeliver(r.frame, { type: "draft", note: "n2", text: "on its way", rev: 2 });
+    await pgUntil(() => fail, "the write");
+    r.plugin.onunload();
+    assert.equal(r.held.size, 0);
+    fail(new Error("the disk is full"));
+    await pgQuiet();
+    assert.equal(r.held.size, 0);
+  });
+
+  // Adversarial where: the person waits for a page that does not come and nothing says why, or the words stay after the text is stored.
+  test("is named as what holds the new version back until it is stored", async (t) => {
+    const r = await open(t);
+    const states = () => pgPosted(r.frame, "page").map((p) => p.message);
+    await pgFromFrame(r.frame, { type: "typing", on: true });
+    await r.change("SECOND-TEXT");
+    assert.deepEqual(states(), [{ type: "page", state: "stale" }]);
+    r.disk.full = true;
+    await r.type("water", 1);
+    await r.wait();
+    assert.deepEqual(states().slice(1), [{ type: "page", state: "stale", unsaved: true }]);
+    r.disk.full = false;
+    await r.type("water and light", 2);
+    assert.deepEqual(states().slice(2), [{ type: "page", state: "stale" }]);
+    r.app.store.set(PG_PAGE, PG_DECK);
+    await pgFromFrame(r.frame, { type: "typing", on: false });
+    assert.deepEqual([states().at(-1), r.docs.length], [{ type: "page", state: "idle" }, 0], "the file is again as the page shows it");
+  });
+
+  // Adversarial where: the page's file goes away, or cannot be drawn, while its page tells the field, and the page takes no keys.
+  test("a page that was asked for its field is told to stay when the new one cannot come", async (t) => {
+    const r = await open(t);
+    const [rec] = r.plugin.pages;
+    const field = { type: "field", field: null };
+    document.activeElement = r.frame;
+    t.after(() => { document.activeElement = null; });
+    const stays = () => pgPosted(r.frame, "field-stay").length;
+    r.app.store.set(PG_PAGE, PG_DECK.replace("</body>", "<p>SECOND</p></body>"));
+    let over = r.plugin.rereadPage(rec).catch(() => {});
+    await pgUntil(() => pgPosted(r.frame, "field-ask").length === 1, "the question");
+    r.app.store.delete(PG_PAGE);
+    await pgFromFrame(r.frame, field);
+    await over;
+    assert.equal(stays(), 1);
+    r.app.store.set(PG_PAGE, PG_DECK.replace("</body>", "<p>THIRD</p></body>"));
+    r.plugin.pageSrcdoc = async () => { throw new Error("no layer"); };
+    over = r.plugin.rereadPage(rec);
+    await pgUntil(() => pgPosted(r.frame, "field-ask").length === 2, "the question");
+    await pgFromFrame(r.frame, field);
+    await over;
+    assert.equal(stays(), 2);
+  });
 });
 
 describe("the status of a review no one reports on", () => {
