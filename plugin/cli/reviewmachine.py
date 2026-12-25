@@ -33,7 +33,10 @@ silent past its limit, and the log and one line on stderr say which. A send of a
 project whose Python service does not answer within `SILENT_SECONDS` stays with
 that one. A start that fails is written to `review-service.failure`, so the sends
 that waited for it on the lock, and would start the same binary, start nothing
-themselves. A project held by a live Python service stays with it:
+themselves. A list and a stop, which start no second service beside one that runs,
+wait `SILENT_SECONDS` for it and `SHORT_LOCK_SECONDS` for the lock, say nothing
+meanwhile, and leave no failure note for a service that is silent.
+A project held by a live Python service stays with it:
 the machine's service releases a project for a Python service that took it while
 it was being attached and that answers, and until it confirms the release
 `serve.json` names it. A service is the project's own when its `serve.json` names
@@ -98,13 +101,16 @@ RECORD_NAME = "review-service.json"
 LOCK_NAME = "review-service.lock"
 # `{id, why, build}` of the last start that failed.
 FAILURE_NAME = "review-service.failure"
-# How long a project's Python service that runs and does not answer is asked again.
+# How long a service that runs and does not answer is asked again.
 SILENT_SECONDS = 10
-# The same for the machine's service, which a loaded machine can keep from answering.
+# The same for the machine's service by a send or a start, which would start a second one: a loaded
+# machine can keep it from answering.
 MACHINE_SECONDS = 30
 # The longest a client waits for the starts before its own: longer than one takeover, which asks the
 # service that runs, tries the new binary, ends the service and starts the next.
 LOCK_SECONDS = 120
+# The same for a list and a stop.
+SHORT_LOCK_SECONDS = 60
 # The longest a service takes to answer an attach, which can wait on the port record, and then to
 # answer on the project's port.
 ATTACH_SECONDS = 30
@@ -622,22 +628,21 @@ def runs_service_program(pid):
     return name.lower().startswith("python") or name.startswith(BINARY)
 
 
-def _ask_recorded_service():
+def _ask_recorded_service(seconds=SILENT_SECONDS):
     """`(record, challenge)` of the service the machine record names; the
     challenge is None when no such service runs, or one that has handed over and
     ends. `_Silent` when the recorded process runs the service's binary and does
-    not prove the secret in time."""
+    not prove the secret within `seconds`."""
     import reviewserve
 
     record = _read_record()
     if record is None:
         return None, None
-    state, challenge = reviewserve.wait_for_service(record, MACHINE_SECONDS,
+    state, challenge = reviewserve.wait_for_service(record, seconds,
                                                     lambda info, answered: _is_service_process(info["pid"])
                                                     and not _has_handed_over(info))
     if state == reviewserve.SILENT:
-        raise _Silent(f"the review service, process {record['pid']}, did not answer on port {record['port']} for "
-                      f"{MACHINE_SECONDS} s")
+        raise _Silent(f"the review service, process {record['pid']}, does not answer on port {record['port']}")
     return record, challenge
 
 
@@ -789,7 +794,6 @@ def _check_copy():
     return None if done.returncode == 0 else f"{binary} --version ended with exit code {done.returncode}"
 
 
-@_tell_wait()
 def stop_listed(vault):
     """`--serve --stop` of a project that no service answers for and the machine
     record hands on: a service that runs is given the project and told to stop
@@ -806,7 +810,7 @@ def stop_listed(vault):
         return None
     try:
         # A replacement holds the lock from the handover to the start.
-        with reviewserve.hold_file_lock(find_compass_home() / LOCK_NAME, LOCK_SECONDS):
+        with reviewserve.hold_file_lock(find_compass_home() / LOCK_NAME, SHORT_LOCK_SECONDS):
             held = _read_record_file()
             listed = held.get("handover") if held else None
             if not isinstance(listed, list) or all(map(is_other, listed)):
@@ -855,7 +859,7 @@ def restart():
     why = _check_copy()
     try:
         with reviewserve.hold_file_lock(find_compass_home() / LOCK_NAME, LOCK_SECONDS):
-            service, challenge = _ask_recorded_service()
+            service, challenge = _ask_recorded_service(MACHINE_SECONDS)
             if challenge is not None:
                 if why:
                     raise _NoBuild(why)
@@ -868,7 +872,6 @@ def restart():
     return None
 
 
-@_tell_wait()
 def stop_all():
     """End the machine's service with every project it serves; the next start
     serves them again. `(was running, None)`, or `(True, reason)` when it cannot
@@ -876,7 +879,7 @@ def stop_all():
     import reviewserve
 
     try:
-        with reviewserve.hold_file_lock(find_compass_home() / LOCK_NAME, LOCK_SECONDS):
+        with reviewserve.hold_file_lock(find_compass_home() / LOCK_NAME, SHORT_LOCK_SECONDS):
             service, challenge = _ask_recorded_service()
             if challenge is None:
                 return False, None
@@ -919,14 +922,16 @@ def _name_build(digest):
     return digest or f"no build in {SERVICE_BIN}"
 
 
-def _reach_service():
+def _reach_service(is_list=False):
     """`(record, challenge)` of the machine's service, started when none runs,
     and replaced first when this install is later than it, under the start
     lock. This install's assets are placed first, under the same lock. A start
     that failed while this call waited for the lock is its failure too, when this
-    call would start the same binary."""
+    call would start the same binary. With `is_list` the caller asks for the list
+    alone and waits as a list does."""
     import reviewserve
 
+    limit = SILENT_SECONDS if is_list else MACHINE_SECONDS
     seen = _read_failure()
     build = _name_build(_read_build()[2])
     # The binary that would take over is tried before the lock, which other sends
@@ -934,14 +939,14 @@ def _reach_service():
     checked, record = None, _read_record()
     if record and not _is_held_back(seen, build) and _is_later(_read_copy_order(), _read_order(record)):
         checked = (_check_copy(),)
-    with reviewserve.hold_file_lock(find_compass_home() / LOCK_NAME, LOCK_SECONDS):
+    with reviewserve.hold_file_lock(find_compass_home() / LOCK_NAME, SHORT_LOCK_SECONDS if is_list else LOCK_SECONDS):
         failed = _read_failure()
         if (failed is not None and failed != seen and not failed.get("replacing")
                 and failed.get("build") in (None, build)):
             raise _NoService(f"the start this send waited for failed: {failed.get('why')}")
         _place_assets()
         try:
-            service, challenge = _ask_recorded_service()
+            service, challenge = _ask_recorded_service(limit)
             if (challenge and not _is_held_back(failed, build)
                     and _is_later(_read_copy_order(), _read_order(service))):
                 why = checked[0] if checked else _check_copy()
@@ -951,12 +956,14 @@ def _reach_service():
                 elif _end_service(service, challenge):
                     challenge = None
                 else:
-                    service, challenge = _ask_recorded_service()
+                    service, challenge = _ask_recorded_service(limit)
             if challenge is None:
                 service, challenge = _start_service()
         except (_NoService, OSError, RuntimeError) as why:
-            _note_failure(why, None if isinstance(why, _Silent)
-                          else _name_build(None) if isinstance(why, _NoBuild) else build)
+            # A send behind this list waits longer for the silent service.
+            if not (is_list and isinstance(why, _Silent)):
+                _note_failure(why, None if isinstance(why, _Silent)
+                              else _name_build(None) if isinstance(why, _NoBuild) else build)
             raise
     return service, challenge
 
@@ -978,17 +985,16 @@ def read_home_list():
 
     why = None
     # A service that was replaced meanwhile leaves its request to the next one.
-    with _tell_wait():
-        for _ in range(2):
-            try:
-                service, _ = _reach_service()
-            except (_NoService, OSError, RuntimeError) as error:
-                why = str(error)
-                break
-            try:
-                return _ask_home_list(service), None
-            except (OSError, ValueError, http.client.HTTPException) as error:
-                why = f"the review service on port {service['port']} gives no list: {error or type(error).__name__}"
+    for _ in range(2):
+        try:
+            service, _ = _reach_service(is_list=True)
+        except (_NoService, OSError, RuntimeError) as error:
+            why = str(error)
+            break
+        try:
+            return _ask_home_list(service), None
+        except (OSError, ValueError, http.client.HTTPException) as error:
+            why = f"the review service on port {service['port']} gives no list: {error or type(error).__name__}"
     log(f"list: {why}")
     return None, why
 
