@@ -322,7 +322,8 @@ def test_the_comment_block_git_adds_to_an_editor_message_is_cut_before_the_scan(
     assert privacy.main(["commit-msg", str(message)]) == 0
 
 
-def test_commit_msg_command_reads_the_message_file_and_reports_one_line(home, tmp_path, capsys):
+def test_commit_msg_command_reads_the_message_file_and_reports_one_line(home, repo, tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(repo)
     write_denylist(home, SECRET_TERM + "\n")
     message = tmp_path / "COMMIT_EDITMSG"
     message.write_bytes(f"subject\n\nbody about {SECRET_TERM}\n".encode())
@@ -331,7 +332,8 @@ def test_commit_msg_command_reads_the_message_file_and_reports_one_line(home, tm
     assert "commit-message:3: denylist" in err and SECRET_TERM not in err.lower()
 
 
-def test_commit_msg_command_passes_a_clean_message(home, tmp_path):
+def test_commit_msg_command_passes_a_clean_message(home, repo, tmp_path, monkeypatch):
+    monkeypatch.chdir(repo)
     message = tmp_path / "msg"
     message.write_text("Add a parser\n\nIt reads the file once.\n", encoding="utf-8")
     assert privacy.main(["commit-msg", str(message)]) == 0
