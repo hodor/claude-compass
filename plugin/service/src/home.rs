@@ -818,7 +818,7 @@ impl Home {
 /// answer.
 fn find_folder(list: List, key: &str) -> Result<PathBuf, u16> {
     let list = list.read();
-    let missing = if list.is_read { 404 } else { 503 };
+    let missing = if list.is_read && !list.is_held { 404 } else { 503 };
     list.find(key).map(|entry| entry.folder.clone()).ok_or(missing)
 }
 

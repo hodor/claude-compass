@@ -83,11 +83,13 @@ pub struct List {
     pub entries: Vec<Arc<Entry>>,
     /// Whether the file was read once, or was not there.
     pub is_read: bool,
+    /// Whether another process kept it from being read the last time.
+    pub is_held: bool,
 }
 
 impl List {
     pub fn new(home: &Path) -> Self {
-        Self { seen: Seen::unread(home.join(LIST)), entries: Vec::new(), is_read: false }
+        Self { seen: Seen::unread(home.join(LIST)), entries: Vec::new(), is_read: false, is_held: false }
     }
 
     /// Whether the file is as it was read, which one look at its time tells.
@@ -110,11 +112,12 @@ impl List {
                 }
                 Err(_) => {
                     self.seen.settled = false;
+                    self.is_held = true;
                     return self;
                 }
             };
             let entries = read_entries(text.strip_prefix('\u{feff}').unwrap_or(&text));
-            return Self { seen, entries, is_read: true };
+            return Self { seen, entries, is_read: true, is_held: false };
         }
     }
 
@@ -626,7 +629,14 @@ pub fn find_review(folder: &Path, id: &str) -> io::Result<Option<Review>> {
     let trees = Trees::read(folder, Trees::find_root(folder)?, Trees::default());
     let mut is_held = trees.is_held;
     let vaults = std::iter::once(folder.join(".compass")).chain(trees.vaults.into_iter().map(|(_, vault)| vault));
-    for vault in vaults.filter_map(|vault| project::resolve(&vault)) {
+    for vault in vaults {
+        let vault = match find_place(&vault) {
+            Ok(Some(vault)) => vault,
+            found => {
+                is_held |= found.is_err();
+                continue;
+            }
+        };
         match Project::open(&vault).find_request(id) {
             Ok(Some((request, surface))) => {
                 let request = resolve_file(&request);

@@ -36,7 +36,7 @@ struct Held {
     waiting: Option<Arc<Waiting>>,
     /// The pages whose questions decide whether it waits.
     pages: Files,
-    /// When time alone takes it off the list, in seconds since the epoch.
+    /// When it is to be judged again with no file changed, in seconds since the epoch.
     ends: Option<f64>,
     /// Whether it has to be judged again.
     is_due: bool,

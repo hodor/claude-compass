@@ -611,7 +611,9 @@ pub struct Judged {
     pub waiting: Option<Waiting>,
     /// The pages whose questions were looked for.
     pub pages: Files,
-    /// When time alone takes the review off the list, in seconds since the epoch.
+    /// When the review is to be judged again with no file changed, in seconds since
+    /// the epoch: when time alone takes it off the list, or a change of a file that
+    /// was just written would show.
     pub ends: Option<f64>,
 }
 
@@ -817,6 +819,7 @@ impl Project {
             number: self.cache.readings.fetch_add(1, Relaxed) + 1,
             is_whole: true,
             is_unknown: false,
+            is_recent: false,
             is_later_unknown: false,
             is_later_asked: false,
         }
@@ -872,27 +875,23 @@ impl Project {
                 continue;
             };
             if !listing.lists_or_has(&beside(name, ".closed")) {
-                let Some(request) = reader.request(name) else {
-                    // One that is still being written, or is held.
-                    rows.files.push(Seen::new(reader.review.join(to_os(name)), Some(*meta)));
+                let request = reader.request(name).filter(|request| !request.read_only);
+                let id = request.as_ref().and_then(|request| request.id.as_ref()?.as_str());
+                let (Some(request), Some(id)) = (&request, id) else {
+                    // One that is still being written, is held, or is no review to answer.
+                    rows.files.extend(reader.take_opened());
                     reader.note_unknown(stem, &mut rows);
                     continue;
                 };
-                let Some(id) = request.id.as_ref().and_then(Value::as_str) else {
-                    continue;
-                };
-                if request.read_only {
-                    continue;
-                }
-                let waits = reader.is_waiting(name, &request);
+                let waits = reader.is_waiting(name, request);
                 if waits || matches!(reader.standing(name, stem), Standing::Open(_)) {
                     if waits {
-                        let title = read_title(&request, id);
+                        let title = read_title(request, id);
                         waiting.push((Waiting { sent: meta.mtime_ns, id: id.into(), title }, stem));
                     } else {
                         rows.open.insert(stem.to_string());
                     }
-                    rows.until = reader.find_end(name, &request).map_or(rows.until, |end| end.min(rows.until));
+                    rows.until = reader.find_end(name, request).map_or(rows.until, |end| end.min(rows.until));
                     rows.files.extend(reader.take_opened());
                     reader.note_unknown(stem, &mut rows);
                     continue;
@@ -1097,6 +1096,8 @@ pub struct Reader<'a> {
     pub is_whole: bool,
     /// Whether one that could not be was not read before either.
     pub is_unknown: bool,
+    /// Whether a file's time is so new that a later change may not show in it.
+    is_recent: bool,
     /// Whether `later` lacks a request for that reason.
     is_later_unknown: bool,
     /// Whether the later requests were asked for with one of them lacking, since
@@ -1140,12 +1141,14 @@ impl<'a> Reader<'a> {
         read: impl FnOnce(&Path) -> io::Result<Option<T>>,
     ) -> Option<Arc<T>> {
         let held = shelf.lock().get(&key).map(|held| (held.meta, held.reading, Arc::clone(&held.value)));
-        if let Some((_, _, value)) = held.as_ref().filter(|(held, reading, _)| {
+        if let Some((_, reading, value)) = held.as_ref().filter(|(held, reading, _)| {
             meta.is_some() && *held == meta && (*reading == SETTLED || *reading == self.number)
         }) {
+            self.is_recent |= *reading != SETTLED;
             return Some(Arc::clone(value));
         }
         let is_settled = meta.is_some_and(Meta::is_settled);
+        self.is_recent |= meta.is_some() && !is_settled;
         let forgets = self.cache.forgets.load(Relaxed);
         let Ok(value) = read(path) else {
             self.is_whole = false;
@@ -1154,9 +1157,10 @@ impl<'a> Reader<'a> {
         };
         let value = value.map(Arc::new);
         let former = if let Some(value) = &value {
+            let mut held = shelf.lock();
             let is_settled = is_settled && forgets == self.cache.forgets.load(Relaxed);
             let reading = if is_settled { SETTLED } else { self.number };
-            shelf.lock().insert(key, Held { meta, reading, value: Arc::clone(value) })
+            held.insert(key, Held { meta, reading, value: Arc::clone(value) })
         } else {
             shelf.lock().remove(&key)
         };
@@ -1180,11 +1184,27 @@ impl<'a> Reader<'a> {
         self.opened.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
+    /// The time and size of the file `name` at `path`, None for one that is not
+    /// listed. Where the files looked at are asked for, it is that of the file
+    /// itself, whose entry in the listing can be older.
+    fn look_at(&mut self, name: &str, path: &Path) -> Option<Meta> {
+        let meta = self.listing.get(name)?;
+        let Some(opened) = &mut self.opened else {
+            return Some(meta);
+        };
+        if let Some(held) = opened.iter().find(|held| held.path == path) {
+            return Some(held.meta.unwrap_or(meta));
+        }
+        let meta = Meta::look(path).unwrap_or(meta);
+        opened.push(Seen::new(path.to_path_buf(), Some(meta)));
+        Some(meta)
+    }
+
     /// The request in the file `name`, None for one that is not there or is not a
     /// whole JSON object.
     pub fn request(&mut self, name: &str) -> Option<Arc<Request>> {
-        let meta = self.listing.get(name)?;
         let path = self.review.join(to_os(name));
+        let meta = self.look_at(name, &path)?;
         let read = |path: &Path| read_object(path).map(|body| body.map(Request::parse));
         self.keep(&self.cache.requests, fold(name).into_owned(), &path, Some(meta), read)
     }
@@ -1192,16 +1212,8 @@ impl<'a> Reader<'a> {
     /// The JSON object in the file `name`, None for one that is not there or is
     /// not whole.
     pub fn object(&mut self, name: &str) -> Option<Arc<Value>> {
-        let mut meta = self.listing.get(name)?;
         let path = self.review.join(to_os(name));
-        if let Some(opened) = &mut self.opened {
-            // By the file itself, whose entry in the listing can be older.
-            let held = opened.iter().find(|held| held.path == path).map(|held| held.meta);
-            meta = held.unwrap_or_else(|| Meta::look(&path)).unwrap_or(meta);
-            if held.is_none() {
-                opened.push(Seen::new(path.clone(), Some(meta)));
-            }
-        }
+        let meta = self.look_at(name, &path)?;
         self.keep(&self.cache.objects, fold(name).into_owned(), &path, Some(meta), read_object)
     }
 
@@ -1540,6 +1552,8 @@ impl<'a> Reader<'a> {
             let mut index: HashMap<OsString, Later> = asked.map(|key| (key, Later::default())).collect();
             let listing = self.listing;
             let (any_case, folded) = (self.any_case, fold(REQUEST));
+            // The requests of other reviews are no files of the one judged.
+            let opened = self.opened.take();
             let requests = listing
                 .0
                 .iter()
@@ -1568,6 +1582,7 @@ impl<'a> Reader<'a> {
                     }
                 }
             }
+            self.opened = opened;
             self.later = Some((floor, index));
         }
         &self.later.get_or_insert_default().1
@@ -1652,6 +1667,7 @@ impl<'a> Reader<'a> {
             return judged;
         };
         self.opened = Some(Files::new());
+        self.is_recent = false;
         let waits = self.is_waiting(name, &request);
         let opened = self.opened.take().unwrap_or_default();
         judged.pages.extend(opened.into_iter().filter(|seen| seen.path.parent() != Some(self.review)));
@@ -1659,6 +1675,10 @@ impl<'a> Reader<'a> {
             judged.ends = self.find_end(name, &request);
             let title = read_title(&request, id);
             judged.waiting = Some(Waiting { sent: meta.mtime_ns, id: id.into(), title });
+        }
+        if self.is_recent || !meta.is_settled() {
+            let settled = self.now + STEP;
+            judged.ends = Some(judged.ends.map_or(settled, |end| end.min(settled)));
         }
         judged
     }
@@ -1693,8 +1713,11 @@ impl<'a> Reader<'a> {
     /// The ids of the answers of the page at `path`, in page order.
     pub fn page_questions(&mut self, path: PathBuf) -> Option<Arc<Vec<String>>> {
         let found = Meta::find(&path);
-        if let (Some(opened), Ok(meta)) = (&mut self.opened, &found) {
-            opened.push(Seen::new(path.clone(), *meta));
+        if let Some(opened) = &mut self.opened {
+            let path = path.clone();
+            opened.push(
+                found.as_ref().map_or_else(|_| Seen::unread(path.clone()), |meta| Seen::new(path.clone(), *meta)),
+            );
         }
         let meta = match found {
             Ok(None) => return None,
