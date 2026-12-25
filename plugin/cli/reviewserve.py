@@ -461,9 +461,9 @@ HOST_SCRIPT = r"""
   var loaded = ((state.saved && state.saved.notes) || []).map(function (note) { return note && note.id; });
   var posted = [];
   // The copies of each note that may be the one stored: first the last one known to be, null while
-  // none is, then those posted since. `NOT_HIS` holds the fields that say nothing of what the person
+  // none is, then those posted since. `NOT_THEIRS` holds the fields that say nothing of what the person
   // changed: the messages are merged one by one, and Compass alone proposes a move.
-  var NOT_HIS = ["id", "messages", "removed", "proposal"];
+  var NOT_THEIRS = ["id", "messages", "removed", "proposal"];
   var copies = {};
   ((state.saved && state.saved.notes) || []).forEach(function (note) {
     if (note && note.id) copies[note.id] = [{ rev: null, note: note }];
@@ -482,7 +482,7 @@ HOST_SCRIPT = r"""
       var held = copies[note.id] = copies[note.id] || [null];
       if (held[0]) {
         changed[note.id] = Object.keys(note).filter(function (field) {
-          return NOT_HIS.indexOf(field) < 0 && held.some(function (copy) {
+          return NOT_THEIRS.indexOf(field) < 0 && held.some(function (copy) {
             return valueOf(copy.note, field) !== valueOf(note, field);
           });
         });

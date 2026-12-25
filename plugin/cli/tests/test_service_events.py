@@ -19,7 +19,7 @@ had, or as `gone`.
 Times. No case needs a clock of its own. A status that time alone changes comes
 from files dated back, so that its second is `STALL_LEAD` seconds away.
 
-The limits are those the plan gives the machine's service: 20 KB of private
+The limits of the service of the machine: 20 KB of private
 memory for an open page beside its notes, 0.05 s of processor time in 60 s with
 nothing happening, 200 ms from a reply to the page. A page whose unsent bytes
 pass 16 MB is closed, the limit `reviewloop.BACKLOG_BYTES` has.

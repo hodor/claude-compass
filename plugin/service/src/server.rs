@@ -192,7 +192,7 @@ impl Gathered {
 }
 
 /// Gives the freed memory that the heaps of the process hold for later requests
-/// back to the system. It takes some 0.1 ms.
+/// back to the system.
 #[cfg(windows)]
 pub fn give_back_memory() {
     use std::ptr::null_mut;

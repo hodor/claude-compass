@@ -24,7 +24,7 @@
 //              the words of the look are the `message` of its state or event. Hovering the character
 //              shows the look id, so the id names the state or event to change.
 //   decided_pairs  pairs of look ids ("state_<part>_<id>", "event_<part>_<id>") that could have
-//              shared one look; the human decided each pair stays separate, each member with its
+//              shared one look; each pair stays separate, each member with its
 //              own look.
 //   priority   the states the character can show, loudest first; the first one present in a
 //              combination of part states is the one shown. `rest` is the last of them.
