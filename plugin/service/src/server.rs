@@ -43,7 +43,6 @@ use std::mem;
 use std::net::Shutdown;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use mio::net::{TcpListener, TcpStream};
@@ -64,6 +63,7 @@ use crate::project::{
 use crate::proof::{self, Challenges};
 use crate::pypath::normcase;
 use crate::pyvalue::{self, Value, from_os, to_os};
+use crate::queue::{Receiver, Sender, channel};
 use crate::routes::{self, Access, Address, Check, Hold, Lane, Route};
 use crate::session::Sessions;
 use crate::timers::{Clock, Times};

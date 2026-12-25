@@ -6,13 +6,13 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 use mio::{Token, Waker};
 
 use crate::fault::{self, Context, Progress};
 use crate::project::{Asked, Memory, Reply, STACK, Shared, next_serial, run_route};
+use crate::queue::Sender;
 
 /// The most posts of one project that run at once.
 const FOR_ONE: usize = 8;

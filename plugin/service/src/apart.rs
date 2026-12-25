@@ -8,13 +8,13 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 use mio::{Token, Waker};
 
 use crate::fault::{self, Context, Progress};
 use crate::project::{Done, Reply, STACK, next_serial};
+use crate::queue::Sender;
 
 /// The most reads of one file over their limit when another of it starts.
 const STALLED: usize = 8;

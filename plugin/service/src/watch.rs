@@ -9,13 +9,13 @@ use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use mio::Waker;
 
 use crate::fault::{self, Context};
+use crate::queue::Sender;
 
 /// How long after a watched folder is lost it is watched again, as
 /// `REWATCH_SECONDS` of `reviewserve.py`.
@@ -222,7 +222,7 @@ struct Ask {
     index: usize,
     /// Set once its watch was removed.
     cancelled: Arc<AtomicBool>,
-    reply: SyncSender<io::Result<()>>,
+    reply: Sender<io::Result<()>>,
 }
 
 /// The watches that wait, by the folder that is being asked.
@@ -290,13 +290,13 @@ mod windows {
     use std::ptr::{null, null_mut};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
     use std::thread::JoinHandle;
     use std::time::Instant;
 
     use mio::Waker;
 
     use super::{Ask, Asking, Change, Context, fault};
+    use crate::queue::{Nothing, Receiver, Sender, channel};
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
@@ -318,7 +318,7 @@ mod windows {
             index: usize,
             folder: io::Result<Folder>,
             cancelled: Arc<AtomicBool>,
-            reply: SyncSender<io::Result<()>>,
+            reply: Sender<io::Result<()>>,
         },
         Remove {
             index: usize,
@@ -445,8 +445,8 @@ mod windows {
 
         /// Has `folder` opened and its watch put in place.
         fn ask(&self, index: usize, folder: &Path, cancelled: Arc<AtomicBool>, by: Instant) -> io::Result<()> {
-            // The thread's send succeeds only while this call waits for it.
-            let (reply, answer) = sync_channel(0);
+            // The thread's send succeeds only if this call takes what it sends.
+            let (reply, answer) = channel();
             let (commands, port) = (self.commands.clone(), self.port);
             self.asking.put(folder, Ask { index, cancelled, reply }, "open", move |path, asking| {
                 let mut opened = Some(Folder::open(path));
@@ -458,10 +458,10 @@ mod windows {
                     }
                 }
             })?;
-            match answer.recv_timeout(by.saturating_duration_since(Instant::now())) {
+            match answer.take_by(by) {
                 Ok(done) => done,
-                Err(RecvTimeoutError::Timeout) => Ok(()),
-                Err(RecvTimeoutError::Disconnected) => Err(io::Error::other("the watch thread is gone")),
+                Err(Nothing::Yet) => Ok(()),
+                Err(Nothing::More) => Err(io::Error::other("the watch thread is gone")),
             }
         }
 
@@ -699,7 +699,6 @@ mod portable {
     use std::io;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, channel, sync_channel};
     use std::sync::{Arc, Mutex};
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
@@ -707,6 +706,7 @@ mod portable {
     use mio::Waker;
 
     use super::{ADD_WAIT, Ask, Asking, Change, Context, fault, lock};
+    use crate::queue::{Nothing, Receiver, Sender, channel};
     use notify::event::ModifyKind;
     use notify::{EventHandler, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 
@@ -736,11 +736,11 @@ mod portable {
             index: usize,
             folder: io::Result<PathBuf>,
             cancelled: Arc<AtomicBool>,
-            reply: SyncSender<io::Result<()>>,
+            reply: Sender<io::Result<()>>,
         },
         Remove {
             index: usize,
-            done: SyncSender<()>,
+            done: Sender<()>,
         },
         Stop,
     }
@@ -856,7 +856,7 @@ mod portable {
                 "look",
                 fault::WIDE_STACK,
                 Box::new(move || {
-                    for Look { path, ends, folders } in queued {
+                    for Look { path, ends, folders } in queued.iter() {
                         let tell = || {
                             let watched = lock(&looker.known).contains_key(&path);
                             looker.tell(&path, ends, watched);
@@ -1096,7 +1096,7 @@ mod portable {
         /// Does `commands` in their order until told to stop or the system's
         /// watcher stops running.
         fn serve(&mut self, commands: &Receiver<Command>) {
-            for command in commands {
+            for command in commands.iter() {
                 match command {
                     Command::Add { index, folder, cancelled, reply } => {
                         let wanted = !cancelled.load(Ordering::Acquire);
@@ -1199,8 +1199,8 @@ mod portable {
 
         /// Has `folder` resolved and its watch put in place.
         fn ask(&self, index: usize, folder: &Path, cancelled: Arc<AtomicBool>, by: Instant) -> io::Result<()> {
-            // The watch thread's send succeeds only while this call waits for it.
-            let (reply, answer) = sync_channel(0);
+            // The watch thread's send succeeds only if this call takes what it sends.
+            let (reply, answer) = channel();
             let commands = self.commands.clone();
             self.asking.put(folder, Ask { index, cancelled, reply }, "resolve", move |path, asking| {
                 let found = resolve(path);
@@ -1212,10 +1212,10 @@ mod portable {
                     let _ = commands.send(Command::Add { index, folder, cancelled, reply });
                 }
             })?;
-            match answer.recv_timeout(by.saturating_duration_since(Instant::now())) {
+            match answer.take_by(by) {
                 Ok(done) => done,
-                Err(RecvTimeoutError::Timeout) => Ok(()),
-                Err(RecvTimeoutError::Disconnected) => Err(io::Error::other("the watch thread is gone")),
+                Err(Nothing::Yet) => Ok(()),
+                Err(Nothing::More) => Err(io::Error::other("the watch thread is gone")),
             }
         }
 
@@ -1227,12 +1227,12 @@ mod portable {
             if let Some(cancelled) = self.asked.remove(&index) {
                 cancelled.store(true, Ordering::Release);
             }
-            let (done, ended) = sync_channel(1);
+            let (done, ended) = channel();
             if self.commands.send(Command::Remove { index, done }).is_err() || !cfg!(target_os = "macos") {
                 return;
             }
-            let busy = self.late.take().is_some_and(|late| late.try_recv() == Err(TryRecvError::Empty));
-            if busy || ended.recv_timeout(ADD_WAIT) == Err(RecvTimeoutError::Timeout) {
+            let busy = self.late.take().is_some_and(|late| late.try_recv() == Err(Nothing::Yet));
+            if busy || ended.recv_by(Instant::now() + ADD_WAIT) == Err(Nothing::Yet) {
                 self.late = Some(ended);
             }
         }
@@ -1265,7 +1265,6 @@ mod portable {
     #[cfg(test)]
     mod tests {
         use std::fs;
-        use std::sync::mpsc::channel;
 
         use mio::{Poll, Token};
         use notify::event::{Flag, RemoveKind, RenameMode};

@@ -35,6 +35,7 @@ mod proof;
 mod pypath;
 mod pytext;
 mod pyvalue;
+mod queue;
 mod record;
 mod records;
 mod reload;

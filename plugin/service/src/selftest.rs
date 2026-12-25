@@ -16,13 +16,13 @@ use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{TryRecvError, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use mio::{Events, Poll, Token, Waker};
 
 use crate::fault;
+use crate::queue::{Nothing, channel};
 use crate::watch::{Folders, Told};
 
 /// The longest a hold waits for its watch to be in place.
@@ -112,8 +112,8 @@ pub fn follow(folders: &[OsString]) -> io::Result<()> {
         loop {
             let line = match lines.try_recv() {
                 Ok(line) => line,
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => return Ok(()),
+                Err(Nothing::Yet) => break,
+                Err(Nothing::More) => return Ok(()),
             };
             let number: Option<usize> = line.strip_prefix("release ").and_then(|number| number.parse().ok());
             let folder = number.and_then(|number| held.get_mut(number)).and_then(Option::take);

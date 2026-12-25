@@ -19,7 +19,6 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::windows::io::{AsRawHandle, AsRawSocket, FromRawSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -31,6 +30,7 @@ use crate::fault::{self, Context, Progress, READ_LIMIT};
 use crate::http::Request;
 use crate::pypath::{Resolver, normcase, plain};
 use crate::pyvalue::{from_os, to_os};
+use crate::queue::Sender;
 use crate::routes::{Address, Call, Check, Ground, Hold, Lane, News, Route, Served};
 use crate::server::Answer;
 use crate::session::Sessions;
@@ -1412,7 +1412,7 @@ mod tests {
         let project = make_project(&folder);
         let poll = mio::Poll::new().unwrap();
         let waker = Arc::new(Waker::new(poll.registry(), Token(0)).unwrap());
-        let (sender, replies) = std::sync::mpsc::channel();
+        let (sender, replies) = crate::queue::channel();
         let (mut worker, mut memory, mut changed) = (Worker::default(), None, Vec::new());
         let mut ask = |rest: &str, name: &str| {
             let address = Address { rest: rest.to_string(), ..Address::default() };
@@ -1433,7 +1433,7 @@ mod tests {
                 waker: &waker,
             };
             assert!(worker.start_next(start).is_ok());
-            let reply = replies.recv().unwrap();
+            let reply = replies.iter().next().unwrap();
             assert_eq!(worker.finish(reply.serial).and_then(|ended| ended.token), Some(Token(9)));
             memory = reply.memory;
             match reply.done {
