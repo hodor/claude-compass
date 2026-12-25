@@ -4143,7 +4143,8 @@ class CompassReview extends Plugin {
         let note;
         let kept;
         let isLeft = false;
-        const known = isUnsaved(load, data.note, sent) ? [] : [`draft ${load.idMap.get(data.note) || data.note}`];
+        const hadNone = text === "" && own.size === 0;
+        const known = hadNone || isUnsaved(load, data.note, sent) ? [] : [`draft ${load.idMap.get(data.note) || data.note}`];
         this.keepWriting(rec, load, `draft ${data.note}`, (write) =>
           this.writeNamed(rec, load, (body) => {
             note = this.nameNote(rec, load, write, body, data.note, sent);
@@ -4156,7 +4157,7 @@ class CompassReview extends Plugin {
               ((text === "" || rec.load !== load || !rec.frame) && held !== "" && !own.has(held) &&
                 !(write.tries > 0 && this.isOurs(rec, write.n, `draft ${note}`, held)));
             if (isLeft) return false;
-            this.markWrite(rec, write, `draft ${note}`, text);
+            if (!hadNone) this.markWrite(rec, write, `draft ${note}`, text);
             if (text === "") delete drafts[note];
             else drafts[note] = text;
             body.drafts = drafts;
@@ -4420,6 +4421,7 @@ class CompassReview extends Plugin {
         else one[key] = held[key];
         continue;
       }
+      write.found.get(part).n = write.n;
       this.markWrite(rec, write, part, note[key]);
     }
     if (isChanged) this.markWrite(rec, write, `note ${note.id}`);
