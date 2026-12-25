@@ -141,7 +141,7 @@
 // wrote send n), connection { state: "reconnecting" | "connected" } and page { state: "stale" |
 // "reloading" | "idle", unsaved? } (the web host's stream and page file; idle: the file is again as the
 // page shows it; `unsaved` true: words of the page that could not be stored hold the new version back,
-// which a line near the top says)
+// which a line over the bar says)
 // (a done whose after_send is below the latest send is of an earlier round),
 // tour { steps, plan }, tour-at { order } (play the tour from that step), move-proposal { note, card_id },
 // send-failed { n, error } (the host could not save send n: Send turns back on, the page says the
@@ -724,7 +724,7 @@
     "@keyframes cn-spin{to{transform:rotate(360deg)}}",
     "@keyframes cn-settle{0%{transform:scale(.6);opacity:.4}60%{transform:scale(1.2);opacity:1}100%{transform:scale(1)}}",
     ".cn-band{position:fixed;top:0;left:0;right:0;height:5px;overflow:hidden;pointer-events:none;background-color:var(--cn-accent);background-color:color-mix(in srgb,var(--cn-accent) 30%,transparent);background-image:linear-gradient(90deg,transparent 0,var(--cn-accent) 35%,#fff 50%,var(--cn-accent) 65%,transparent 100%);background-size:40% 100%;background-repeat:no-repeat;background-position:50% 0;box-shadow:0 0 10px var(--cn-accent);animation:cn-sweep 1.8s ease-in-out infinite}",
-    ".cn-held-back{position:fixed;left:50%;top:12px;transform:translateX(-50%);margin:0;padding:6px 12px;border-radius:8px;background:#1d2a44;color:#9dc0ff;font-size:13px;pointer-events:none}",
+    ".cn-held-back{margin:0;padding:6px 12px;border-radius:8px;background:#1d2a44;color:#9dc0ff;font-size:13px;pointer-events:none}",
     ".cn-band-words{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}",
     "@keyframes cn-sweep{from{background-position:-100% 0}to{background-position:200% 0}}",
     ".cn-finished{font-weight:600}",
@@ -1375,6 +1375,7 @@
     const dock = el("div", "cn-dock");
     dock.appendChild(bar);
     dock.appendChild(notesPanel);
+    dock.appendChild(heldBackEl);
 
     const tourLabel = el("span", "cn-tour-label");
     const tourText = el("span", "cn-tour-text");
@@ -1391,7 +1392,7 @@
     tourBar.appendChild(tourNext);
     tourBar.appendChild(tourEnd);
 
-    for (const child of [styleEl, surface, selectOutline, tourOutline, marksEl, verdictsEl, tray, threadsEl, dock, tourBar, heldBackEl]) layerEl.appendChild(child);
+    for (const child of [styleEl, surface, selectOutline, tourOutline, marksEl, verdictsEl, tray, threadsEl, dock, tourBar]) layerEl.appendChild(child);
     const earlier = mounted.get(root);
     if (earlier) earlier();
     mounted.set(root, () => {
