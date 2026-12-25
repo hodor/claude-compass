@@ -10,7 +10,7 @@ import time
 import pytest
 
 from tests.test_review_e2e_faults import CHROME, browser, read_notes, session, wait_for  # noqa: F401
-from tests.test_review_notes_held_browser import make_first_note
+from tests.test_review_notes_held_browser import STEERED, make_first_note, read_notes_drafts
 
 pytestmark = [pytest.mark.e2e_browser, pytest.mark.skipif(CHROME is None, reason="no headless Chrome or Edge installed")]
 
@@ -130,3 +130,22 @@ def test_the_new_page_comes_at_once_when_the_field_is_left_or_the_notes_are_sent
     wait_for(lambda: "waters" in json.dumps(read_notes(session)), 10, "the text in the file")
     if how == "left for the bar":
         assert bar.eval("document.activeElement.localName") == "textarea", "the focus stays in the bar"
+
+
+def test_a_note_does_not_say_saved_while_its_half_typed_text_is_refused(session):  # noqa: F811
+    """Adversarial where: the label looks only at the save of the notes, and says Saved for as long
+    as the text on the page is not in the file."""
+    open_field(session, "note")
+    bar = session.browser
+    label = "D.activeElement.closest('.cn-thread').querySelector('.cn-save').textContent"
+    bar.eval(STEERED)
+    press(session, "wa")
+    session.frame_wait(f"{label}==='Saved'", what="the first letters stored")
+    bar.eval("(steer.net='refused',true)")
+    press(session, "ter")
+    time.sleep(2)
+    assert session.frame_eval(f"[{label},D.activeElement.value]") == ["Saving", "water"]
+    assert read_notes_drafts(session) == ["wa"]
+    bar.eval("steer.answer()||true")
+    session.frame_wait(f"{label}==='Saved'", seconds=20, what="the whole text stored")
+    assert read_notes_drafts(session) == ["water"]

@@ -11699,6 +11699,23 @@ test("page: an emptied draft clears its own texts and the one the page was loade
   assert.deepEqual(await empty(), [{}, ""]);
 });
 
+// Adversarial where: the page is told its text is stored before it is, or is not told at all and says Saving for ever.
+test("page: the panel tells the page which half typed text is stored, once it is", async () => {
+  const { app, frame } = await pgOpen(pgSeed(pgBody([pgNote("n1")])));
+  const told = () => pgPosted(frame, "draft-saved").map((p) => [p.message.note, p.message.rev]);
+  await pgFromFrame(frame, { type: "draft", note: "n1", text: "wa", rev: 1 });
+  assert.deepEqual(told(), [["n1", 1]]);
+  assert.equal(JSON.parse(pgPosted(frame, "draft-saved")[0].store.get(PG_NOTES)).drafts.n1, "wa");
+  const write = app.vault.adapter.write;
+  app.vault.adapter.write = async (p, ...rest) => { if (!p.endsWith(".lock")) throw new Error("the disk is full"); return write.call(app.vault.adapter, p, ...rest); };
+  await pgFromFrame(frame, { type: "draft", note: "n1", text: "water", rev: 2 });
+  app.vault.adapter.write = write;
+  assert.deepEqual(told(), [["n1", 1]]);
+  app.store.set(PG_NOTES, JSON.stringify({ ...pgRead(app), drafts: { n1: "from another page" }, draft: "from another page" }));
+  await pgFromFrame(frame, { type: "draft", note: "n1", text: "", rev: 3 });
+  assert.deepEqual(told(), [["n1", 1], ["n1", 3]], "an emptied field has nothing left to store");
+});
+
 describe("page: a file that changes while a person types on its page", () => {
   const FIELD = { note: { id: "n1", anchor: {}, words: [] }, text: "half typed", start: 2, end: 4 };
   // The page with the focus of the window, its text rewritten by `rewrite(mark)`; `docs` holds each

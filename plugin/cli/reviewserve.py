@@ -549,7 +549,7 @@ HOST_SCRIPT = r"""
       if (message && message.type === "tour") toured = true;
       if (message && message.type === "tour" && served) body = Object.assign({}, message, { page: served });
       if (message && message.type === "draft") {
-        draftRev += 1;
+        draftRev = Number.isInteger(message.rev) ? message.rev : draftRev + 1;
         body = Object.assign({}, message, { rev: draftRev });
       }
       if (!bar) {

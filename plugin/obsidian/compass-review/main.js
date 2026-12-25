@@ -4070,6 +4070,7 @@ class CompassReview extends Plugin {
         const own = load.drafts.get(data.note) || new Set();
         let note;
         let kept;
+        let isLeft = false;
         this.enqueueNotes(rec, () =>
           this.writeNamed(rec, load, (body) => {
             note = nameNote(load, body, data.note, sent);
@@ -4077,7 +4078,8 @@ class CompassReview extends Plugin {
             if (typeof body.draft_note === "string" && typeof body.draft === "string" && body.draft !== "" &&
                 !(body.draft_note in drafts)) drafts[body.draft_note] = body.draft;
             // An emptied draft clears no text that another page wrote.
-            if (text === "" && note in drafts && !own.has(drafts[note])) return false;
+            isLeft = text === "" && note in drafts && !own.has(drafts[note]);
+            if (isLeft) return false;
             if (text === "") delete drafts[note];
             else drafts[note] = text;
             body.drafts = drafts;
@@ -4097,7 +4099,9 @@ class CompassReview extends Plugin {
             kept = body.draft;
             return true;
           }, (read) => read.draft === kept && (text === "" ? !(isPlain(read.drafts) && note in read.drafts)
-            : isPlain(read.drafts) && read.drafts[note] === text))
+            : isPlain(read.drafts) && read.drafts[note] === text)).then((whole) => {
+            if ((whole || isLeft) && rec.load === load) this.post(rec, { type: "draft-saved", note: data.note, rev: data.rev });
+          })
         );
       } else if (data.type === "send") {
         const at = data.at;

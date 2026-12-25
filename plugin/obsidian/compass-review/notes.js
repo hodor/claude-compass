@@ -127,14 +127,16 @@
 // "Got it: 6 marked Good. Chosen: <label>." It keeps off the toolbar, the open notes, the notes list,
 // the tour bar and the elements `options.avoid()` lists.
 //
+// The label of a note says Saved once the last save of the notes and the last draft of the note are stored.
+//
 // Messages to the host: questions { total, open, ids, first } (sent when the open questions change),
 // notes { rev, notes }, send { n, at, notes }, draft
-// { note, text }, widget { record, rev }, tour { seen, round },
+// { note, text, rev }, widget { record, rev }, tour { seen, round },
 // tour-hand { position, order } (the next step of the tour is on another document),
 // move-accepted { note, card_id }.
 // Messages from the host: question-go { id } (bring that question into view), field-go { field, focus }
 // (open the note or answer of `field`, which `heldField()` of another copy of the page gave, with the
-// cursor where it was), saved { rev }, replies { notes },
+// cursor where it was), saved { rev }, draft-saved { note, rev } (that draft is stored), replies { notes },
 // status { status }, send-saved { n } (the host
 // wrote send n), connection { state: "reconnecting" | "connected" } and page { state: "stale" |
 // "reloading" } (the web host's stream and page file)
@@ -1098,6 +1100,8 @@
       // Whether the page was loaded with the note, and whether a save that held it is known to be stored.
       loaded: false,
       stored: false,
+      // The number of the last text typed in the note and not said, until the host stored it.
+      draftUnsaved: null,
       // The half typed words the page was loaded with, until something is typed in the note here.
       takenDraft: null,
     };
@@ -1121,6 +1125,7 @@
     // The rev of the last save of notes, and that of the newest one known to be stored.
     let notesRev = 0;
     let storedRev = 0;
+    let draftRev = 0;
     let slide = nonEmptyString(options.slide) ? options.slide : null;
     let marksHidden = false;
     let mode = null;
@@ -1702,9 +1707,22 @@
       updateSaveState();
     }
 
+    function postDraft(n, text) {
+      draftRev += 1;
+      n.draftUnsaved = draftRev;
+      post({ type: "draft", note: n.id, text, rev: draftRev });
+      updateSaveState();
+    }
+
+    // Empties the draft of a note whose words were said, or that was deleted: the save of the notes holds that.
+    function clearDraft(n) {
+      postDraft(n, "");
+      n.draftUnsaved = null;
+    }
+
     function updateSaveState() {
-      const isSaved = storedRev >= notesRev;
       for (const n of live()) {
+        const isSaved = storedRev >= notesRev && n.draftUnsaved === null;
         n.view.thread.setAttribute("data-save", isSaved ? "saved" : "unsaved");
         n.view.save.textContent = isSaved ? "Saved" : "Saving";
       }
@@ -2610,7 +2628,7 @@
         n.takenDraft = null;
         if (ta.value !== text) ta.value = text;
         sizeField(ta);
-        post({ type: "draft", note: n.id, text });
+        postDraft(n, text);
         startTourIfReady();
       };
       ta.addEventListener("keydown", (ev) => {
@@ -2750,7 +2768,7 @@
     function deleteNote(n) {
       n.deleted = true;
       n.open = false;
-      post({ type: "draft", note: n.id, text: "" });
+      clearDraft(n);
       for (const part of [n.view.mark, n.view.thread]) part.remove();
       n.view = null;
       refreshView();
@@ -2967,7 +2985,7 @@
       n.messages = n.messages.concat([{ author: "human", at: stampFor(n), text }]);
       n.view.ta.value = "";
       sizeField(n.view.ta);
-      post({ type: "draft", note: n.id, text: "" });
+      clearDraft(n);
       renderMessages(n);
       refreshView();
       commit();
@@ -3375,6 +3393,11 @@
           for (const view of answerViews.values()) if (view.rev === message.rev) view.storedRev = message.rev;
           updateSaveState();
         }
+      } else if (message.type === "draft-saved") {
+        const n = nonEmptyString(message.note) ? find(message.note) : null;
+        if (!n || n.draftUnsaved !== message.rev) return;
+        n.draftUnsaved = null;
+        updateSaveState();
       } else if (message.type === "replies") {
         if (!Array.isArray(message.notes)) return;
         for (const entry of message.notes) mergeReplies(entry);

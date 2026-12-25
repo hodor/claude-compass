@@ -2236,6 +2236,39 @@ describe("layer: Send to Compass", () => {
     assert.ok(kit.isHidden(statusLine()));
   });
 
+  it("shows saved only once the half typed text of the note is stored too", () => {
+    /** Adversarial where: the text typed last is refused and the note says Saved, an answer for an
+     *  earlier letter or for another note is taken for it, or a stored text never says Saved. */
+    const ctx = startLayer();
+    const [id, other] = [AREA.first, AREA.far].map((area) => ctx.layer.draw({ cardId: "c1", area }));
+    ctx.layer.receive({ type: "saved", rev: ctx.host.last("notes").rev });
+    const thread = (of) => everything(ctx).find((e) => e.getAttribute("role") === "comment" && e.getAttribute("data-note-id") === of);
+    const field = (of) => kit.descendants(thread(of)).find((e) => e.localName === "textarea");
+    const states = () => [id, other].map((of) => thread(of).getAttribute("data-save"));
+    const typed = (text, of = id) => { kit.type(field(of), text); return ctx.host.last("draft"); };
+    const stored = (draft) => ctx.layer.receive({ type: "draft-saved", note: draft.note, rev: draft.rev });
+    assert.deepEqual(states(), ["saved", "saved"]);
+    const first = typed("wa");
+    assert.deepEqual(states(), ["unsaved", "saved"]);
+    stored(first);
+    assert.deepEqual(states(), ["saved", "saved"]);
+    const second = typed("wat");
+    const third = typed("wa");
+    stored(second);
+    assert.deepEqual(states(), ["unsaved", "saved"], "an earlier text");
+    ctx.layer.receive({ type: "saved", rev: ctx.host.last("notes").rev });
+    assert.deepEqual(states(), ["unsaved", "saved"], "an answer for the notes");
+    const theirs = typed("x", other);
+    stored(theirs);
+    assert.deepEqual(states(), ["unsaved", "saved"], "the text of another note");
+    for (const wrong of [{}, { note: id }, { note: id, rev: "3" }, { note: "none", rev: third.rev }]) ctx.layer.receive({ type: "draft-saved", ...wrong });
+    assert.deepEqual(states(), ["unsaved", "saved"]);
+    stored(third);
+    assert.deepEqual(states(), ["saved", "saved"]);
+    stored(typed(""));
+    assert.deepEqual(states(), ["saved", "saved"]);
+  });
+
   it("shows saved only after the host answers that it read the file back", () => {
     /** Adversarial where: saved shows as soon as the change is posted, an answer for an earlier
      *  revision marks a newer change saved, or a later change leaves the old saved sign up. */
