@@ -845,9 +845,15 @@ impl FilePart {
         fault::tick();
         fault::inject::at_part(&self.path);
         let count = self.left.min(PART);
+        let mut file = self.file.as_ref().ok_or(io::ErrorKind::NotFound)?.take(count);
+        // The buffer is made once the file has answered, so that a file that
+        // does not costs little.
+        let mut first = [0; 4096];
+        let read = file.read(&mut first)?;
         self.ready = Vec::with_capacity(count as usize);
-        let file = self.file.as_ref().ok_or(io::ErrorKind::NotFound)?;
-        if file.take(count).read_to_end(&mut self.ready)? as u64 != count {
+        self.ready.extend_from_slice(&first[..read]);
+        file.read_to_end(&mut self.ready)?;
+        if self.ready.len() as u64 != count {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         self.left -= count;
