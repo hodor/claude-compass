@@ -168,7 +168,10 @@ handed on after it closes, by the next waiter.
   the id of the note that draft replies to, absent for a draft of a new
   note; `drafts` maps each note id to the text typed in that note and not
   yet sent, so a page that loads again gives every note its words back, and
-  `draft` and `draft_note` name the one typed last. `status` is null or `{"state": "working"|"done", "text", "step",
+  `draft` and `draft_note` name the one typed last. `drafts_by` maps the id of a
+  note to the name of the page load that wrote its draft, when that page has one,
+  and is absent when it holds nothing.
+  `status` is null or `{"state": "working"|"done", "text", "step",
   "of", "after_send", "after_answers", "at"}`, `at` the ISO time it was written, `step` and `of` being integers or null,
   `after_send` the number of the newest send taken when the status was
   written and `after_answers` the number of answer and revision files handed on
@@ -183,6 +186,11 @@ handed on after it closes, by the next waiter.
   the human has seen, with `tour_seen_page` the hash of the page file the
   tour of that round was shown on. A note is open when it is
   neither resolved nor deleted and its last message is the human's.
+  Two pages of one document number their notes alike, so `page_ids` maps the
+  name of a page load to `{page id: file id}` for each note made on it, and ""
+  to that of the notes stored under another id for the pages that give no name.
+  It is written with the notes and holds the `PAGES_KEPT` pages that gained an
+  id last, and every other one with a note that holds no message.
   Every write is whole: a temporary file, then a rename. A file that is not
   yet whole JSON reads as absent. Writers of one file take turns through
   `<id>.notes.<i>.json.lock`. Messages merge as a union keyed by author and
@@ -318,6 +326,8 @@ RENAME_TRIES = 50
 # The folder of the sessions that own a review, beside the review folder.
 OWNERS_NAME = "owners"
 READ_TRIES = 50
+# How many page loads `page_ids` of a notes file holds.
+PAGES_KEPT = 64
 _NOTES_NAME = re.compile(r"\.notes\.(\d+)\.json$")
 _SEND_NAME = re.compile(r"\.send\.(\d+)\.json$")
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
@@ -749,13 +759,15 @@ def close(compass_vault, request_id):
     """Close the review whose id is exactly `request_id` by writing its
     `<id>.closed`. Returns None when no such request exists, else the list of
     its documents still waiting on the human: empty when the review closed;
-    otherwise the review stays open. Nothing is removed."""
+    otherwise the review stays open. Nothing is removed. `FileUnreadable` when
+    an answer file stays held."""
     found = find_request(compass_vault, request_id)
     if found is None:
         return None
     path, request = found
     names = request_files(request)
-    waiting = [names[i] for i in sorted(waiting_indexes(path, request))]
+    with deciding():
+        waiting = [names[i] for i in sorted(waiting_indexes(path, request))]
     if not waiting:
         closed_path(path).write_bytes(b"")
     return waiting
@@ -863,8 +875,7 @@ def _earlier_bodies(compass_vault, paths, before=None):
             if slot is None:
                 continue
             unplaced.discard(slot)
-            body = _read_whole(notes_path(path, position)) if notes_path(path, position).exists() else None
-            found[slot] = (earlier["id"], body)
+            found[slot] = (earlier["id"], _read_present(notes_path(path, position)))
     return found
 
 
@@ -1234,12 +1245,55 @@ def changes_record(compass_vault, root, documents):
     return record
 
 
+_DECIDING = threading.local()
+
+
+@contextlib.contextmanager
+def deciding():
+    """While the block runs, this thread reads the files of a review for a
+    decision: a file another process holds open is waited for, and so is a notes
+    file that is not yet whole. `FileUnreadable` when one stays so."""
+    held = _is_deciding()
+    _DECIDING.on = True
+    try:
+        yield
+    finally:
+        _DECIDING.on = held
+
+
+def _is_deciding():
+    return getattr(_DECIDING, "on", False)
+
+
 def read_json(path):
     """The parsed object at `path`, or None when absent or not yet a whole
-    JSON object (the surface may be mid-write)."""
+    JSON object (the surface may be mid-write). Inside `deciding()` a file held
+    open by another process is waited for."""
+    if not _is_deciding():
+        return _read_object(path)
     try:
-        value = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+        return read_released_json(path)
+    except PermissionError as error:
+        raise _held_open(path) from error
+
+
+def _held_open(path):
+    return FileUnreadable(f"{Path(path).name} is held open by another process")
+
+
+def _read_object(path):
+    """`read_json` of the file as it is at this moment."""
+    try:
+        return _parse_object(Path(path).read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
+        return None
+
+
+def _parse_object(text):
+    """The JSON object `text` holds, or None."""
+    try:
+        value = json.loads(text or "")
+    except ValueError:
         return None
     return value if isinstance(value, dict) else None
 
@@ -1835,10 +1889,19 @@ def _holds_open_note(request_path, positions):
 def holds_work_beside(request_path, request, documents):
     """Whether the answered review holds a document, outside `documents` and
     those a newer review holds, that is not done with: its verdict is not
-    `approved`, a question or a note on it is open, or nobody has taken an
-    answer or a send on it. A page to read holds no work."""
+    `approved`, a question or a note on it is open, nobody has taken an
+    answer or a send on it, or a file that says so stays unreadable. A page to
+    read holds no work."""
     if is_read_only(request):
         return False
+    try:
+        with deciding():
+            return _finds_work_beside(request_path, request, documents)
+    except FileUnreadable:
+        return True
+
+
+def _finds_work_beside(request_path, request, documents):
     vault = vault_of_request(request_path)
     targets = [Path(d).resolve() for d in documents]
     everything = set(range(len(request_files(request))))
@@ -1999,6 +2062,11 @@ class NotesError(Exception):
     """A notes command that cannot be carried out; the message says why."""
 
 
+class FileUnreadable(NotesError):
+    """A file of a review that is there and could not be read whole in every
+    try; the message names it."""
+
+
 class LockTimeout(NotesError):
     """Another writer held a turn past `LOCK_SECONDS`; nothing was written."""
 
@@ -2011,9 +2079,19 @@ def notes_path(request_path, index):
 
 def read_notes(path):
     """The notes file at `path` as a dict, or None when it is absent, not yet
-    whole JSON, or has no `notes` list."""
-    body = read_json(path)
+    whole JSON, or has no `notes` list. Inside `deciding()` None means absent
+    alone."""
+    return _read_present(path) if _is_deciding() else _notes_body(read_json(path))
+
+
+def _notes_body(body):
+    """`body` when it is a notes body, one with a `notes` list, else None."""
     return body if body is not None and isinstance(body.get("notes"), list) else None
+
+
+def _read_present(path):
+    """The notes body at `path`, None when there is no such file."""
+    return _read_whole(path) if path.exists() else None
 
 
 def notes_files(request_path):
@@ -2052,14 +2130,10 @@ def _write_whole(path, body):
     tmp = _temporary(path)
     try:
         tmp.write_text(text, encoding="utf-8")
-        for attempt in range(RENAME_TRIES):
-            try:
-                os.replace(tmp, path)
-                break
-            except PermissionError as error:
-                if attempt == RENAME_TRIES - 1:
-                    raise NotesError(f"{path.name} is held open by another process") from error
-                time.sleep(0.02)
+        try:
+            _when_released(lambda: os.replace(tmp, path))
+        except PermissionError as error:
+            raise NotesError(f"{path.name} is held open by another process") from error
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -2112,14 +2186,14 @@ def _change_notes(path, change):
 
 def _read_whole(path):
     """The notes body at `path`, read again a few times while it is not yet
-    whole; NotesError when it stays absent or torn."""
+    whole; `FileUnreadable` when it stays absent or torn."""
     for attempt in range(READ_TRIES):
-        body = read_notes(path)
+        body = _notes_body(_read_object(path))
         if body is not None or attempt == READ_TRIES - 1:
             break
         time.sleep(0.02)
     if body is None:
-        raise NotesError(f"{path.name} is absent or not yet whole")
+        raise FileUnreadable(f"{path.name} is absent or not yet whole")
     return body
 
 
@@ -2200,16 +2274,16 @@ def _note_in(body, note_id):
 
 
 def _locate_note(request_path, note_id):
-    """The path of the notes file holding the note `note_id`."""
+    """The path of the notes file holding the note `note_id`. `FileUnreadable`
+    when no file that can be read holds it and one cannot be read."""
+    unread = None
     for _, path in notes_files(request_path):
-        for attempt in range(READ_TRIES):
-            body = read_notes(path)
-            if body is not None or attempt == READ_TRIES - 1:
-                break
-            time.sleep(0.02)
-        if body is not None and _note_in(body, note_id) is not None:
-            return path
-    raise NotesError(f"no note {note_id!r} in the notes of this review")
+        try:
+            if _note_in(_read_whole(path), note_id) is not None:
+                return path
+        except FileUnreadable as error:
+            unread = error
+    raise unread or NotesError(f"no note {note_id!r} in the notes of this review")
 
 
 def _append_message(note, text):
@@ -2662,9 +2736,14 @@ def settled_path(request_path):
 def settle(directory, session):
     """Mark, for each open review of `session`, what the turn that just ended
     finished: a round whose notes all have an answer, or an approval. A later
-    turn of the session reads that review as finished."""
+    turn of the session reads that review as finished. A review with a file that
+    stays unreadable is not marked."""
     for path, request in list_reviews_of(directory, session):
-        facts = gather_facts(path, request)[0]
+        try:
+            with deciding():
+                facts = gather_facts(path, request)[0]
+        except FileUnreadable:
+            continue
         if judge(facts)[0] in ("done", "rest"):
             with contextlib.suppress(OSError):
                 _write_atomic(settled_path(path), json.dumps(
@@ -2751,6 +2830,7 @@ def _has_notes(files):
     return any(_kept_notes(read_notes(path)) for _, path in files)
 
 
+@deciding()
 def set_progress(request_path, state, text, step=None, of=None):
     """Store Compass's status in every notes file of the review; a review with
     no notes file yet takes it, in `<id>.progress.json`, only once a document
@@ -2813,6 +2893,7 @@ def page_cards(request_path):
     return cards
 
 
+@deciding()
 def set_tour(request_path, steps):
     """Store the tour. A step is `{"note"?, "card"?, "text"}` and names a note
     of the review, a card of one of the review's pages, or both, the card then
@@ -2910,16 +2991,67 @@ def _without_removed(messages, removed):
                                         and _message_key(m) in gone)]
 
 
+def _first_keys(have, note):
+    """The author and time (`_message_key`) of the first message of each of two
+    notes that neither deleted, None for a note that has none."""
+    removed = _removed_of(have, note)
+    firsts = [next(iter(_without_removed(merge_messages([], _messages_of(n)), removed)), None) for n in (have, note)]
+    return [None if first is None else _message_key(first) for first in firsts]
+
+
+def _anchor_of(note):
+    return note["anchor"] if isinstance(note.get("anchor"), dict) else {}
+
+
 def _same_note(have, note):
     """Whether a page's note and a file's note are one note: the same first
     message that neither deleted, or, when one of them has none, the same card
     and quote."""
-    removed = _removed_of(have, note)
-    firsts = [next(iter(_without_removed(merge_messages([], _messages_of(n)), removed)), None) for n in (have, note)]
+    firsts = _first_keys(have, note)
     if None not in firsts:
-        return _message_key(firsts[0]) == _message_key(firsts[1])
-    spots = [n["anchor"] if isinstance(n.get("anchor"), dict) else {} for n in (have, note)]
-    return all(spots[0].get(k) == spots[1].get(k) for k in ("card_id", "quote"))
+        return firsts[0] == firsts[1]
+    return all(_anchor_of(have).get(k) == _anchor_of(note).get(k) for k in ("card_id", "quote"))
+
+
+def _share_words(have, note):
+    """Whether two notes have the same first message that neither deleted."""
+    first, other = _first_keys(have, note)
+    return first is not None and first == other
+
+
+def _is_same_empty_mark(have, note):
+    """Whether a file's note holds no message and marks what a page's note
+    marks: the whole anchor but `spot`, which the page works out at each save. A
+    deleted one is no mark of a note that is not deleted."""
+    def mark(n):
+        return {k: v for k, v in _anchor_of(n).items() if k != "spot"}
+
+    return (_first_keys(have, note)[0] is None and mark(have) == mark(note)
+            and (note.get("deleted") is True or have.get("deleted") is not True))
+
+
+def _find_stored(note, held, used, rules):
+    """The id of the first note of `held`, `{file id: note}`, that is a page's
+    note by the first of `rules` that finds one, or None. Ids in `used` are left
+    out."""
+    return next((file_id for is_same in rules for file_id, have in held.items()
+                 if file_id not in used and is_same(have, note)), None)
+
+
+def _keeps_id(note, held, given, loaded, made):
+    """Whether a page's note with no id of its own in the file is stored under
+    the id the page gave it: the id is not in `given`, those of the page's other
+    notes, and `held` has no note there, or this one. With `loaded` a note there
+    is this one when the page was loaded with it or its first message is the
+    same. Without, one that is this one by its card and quote alone gives way to
+    one with this note's words, and is not of `made`, the notes of other pages."""
+    have = held.get(note["id"])
+    if note["id"] in given or have is None:
+        return note["id"] not in given
+    if loaded is not None:
+        return note["id"] in loaded or _share_words(have, note)
+    return _share_words(have, note) or (note["id"] not in made and _same_note(have, note)
+                                        and _find_stored(note, held, given, (_share_words,)) is None)
 
 
 def _fresh_note_id(taken):
@@ -2928,30 +3060,114 @@ def _fresh_note_id(taken):
     return f"n{max(numbers, default=0) + 1}"
 
 
-def _claim_note_ids(id_map, notes, bases, file_notes):
-    """`(notes under the file's ids, {file id: base})`. A page note whose id the
-    file holds for another note (two pages number their notes alike) is given a
-    fresh id, recorded in `id_map`."""
+def page_ids(body, view):
+    """`{page id: file id}` of the page `view`, as `page_ids` of the notes `body`
+    holds it."""
+    held = body.get("page_ids")
+    ids = held.get(view) if isinstance(held, dict) else None
+    return {k: v for k, v in ids.items() if isinstance(v, str)} if isinstance(ids, dict) else {}
+
+
+def _keep_page_ids(body, view, ids):
+    """Hold `ids` as the `page_ids` of `view` when they changed. The page that
+    gained an id last is the last one held. Of the pages before the last
+    `PAGES_KEPT`, those with a note that holds no message stay: nothing else tells
+    whose such a note is."""
+    if ids == page_ids(body, view):
+        return
+    held = body.get("page_ids")
+    pages = [*((k, v) for k, v in (held.items() if isinstance(held, dict) else ()) if k != view), (view, ids)]
+    bare = {n["id"] for n in body["notes"] if isinstance(n, dict) and isinstance(n.get("id"), str)
+            and n.get("deleted") is not True and _first_keys(n, n)[0] is None}
+    body["page_ids"] = {k: v for at, (k, v) in enumerate(pages) if at >= len(pages) - PAGES_KEPT
+                        or not bare.isdisjoint(page_ids({"page_ids": {k: v}}, k).values())}
+
+
+def _made_elsewhere(body, view):
+    """The ids of the notes that were made on a page with a name other than `view`."""
+    held = body.get("page_ids")
+    return {file_id for name in (held if isinstance(held, dict) else ()) if name not in ("", view)
+            for file_id in page_ids(body, name).values()}
+
+
+def _name_note(body, view, note_id, sent=(), loaded=None):
+    """The file's id of the note a page calls `note_id`: the one `page_ids`
+    holds, else the page's own. A note the page made and no save stored, which
+    comes along in `sent`, is claimed as a save claims it and added to `body`
+    when no note there is it."""
+    ids = page_ids(body, view)
+    mine = [n for n in sent if isinstance(n, dict) and n.get("id") == note_id]
+    if note_id in ids or note_id in (loaded or ()) or not mine:
+        return ids.get(note_id, note_id)
+    claimed, _ = _claim_note_ids(ids, mine[:1], {}, body["notes"], loaded, _made_elsewhere(body, view))
+    if _note_in(body, claimed[0]["id"]) is None:
+        body["notes"] = [*body["notes"], claimed[0]]
+    _keep_page_ids(body, view, ids)
+    return claimed[0]["id"]
+
+
+def _is_contradicted(have, note):
+    """Whether two notes each have a first message, and not the same one."""
+    first, other = _first_keys(have, note)
+    return None not in (first, other) and first != other
+
+
+def _claim_note_ids(id_map, notes, bases, file_notes, loaded=None, made=frozenset()):
+    """`(notes under the file's ids, {file id: base})`. A page note that does not
+    keep its id (`_keeps_id`; two pages number their notes alike) gets the id the
+    file holds it under (`_find_stored`), else a fresh one, recorded in `id_map`.
+
+    `loaded` holds the ids of the notes the page was loaded with. Such a page is
+    known by them and by `id_map`, which gains every note made on it: any other
+    note is not in the file, unless one there has its first message. With no
+    `loaded`, a note is told by its words and its place, one of `made`, the notes
+    made on other pages, by its words alone, and `id_map` gains the notes stored
+    under another id."""
     held = {n["id"]: n for n in file_notes if isinstance(n, dict) and isinstance(n.get("id"), str)}
     taken = set(held) | set(id_map.values()) | {n["id"] for n in notes}
+    given = set(id_map.values())
+    kept = {n["id"] for n in notes if n["id"] not in id_map and _keeps_id(n, held, given, loaded, made)}
+    used = given | kept
     claimed, claimed_bases = [], {}
     for note in notes:
         frame_id = note["id"]
         file_id = id_map.get(frame_id, frame_id)
-        if frame_id not in id_map and frame_id in held and not _same_note(held[frame_id], note):
-            file_id = _fresh_note_id(taken)
+        if frame_id not in id_map and frame_id not in kept:
+            file_id = _find_stored(note, held, used, (_share_words,))
+            if file_id is None and loaded is None:
+                file_id = _find_stored(note, held, used | made, (_is_same_empty_mark,))
+            file_id = file_id or _fresh_note_id(taken)
             taken.add(file_id)
+            used.add(file_id)
+            id_map[frame_id] = file_id
+        elif loaded is not None and frame_id not in loaded:
             id_map[frame_id] = file_id
         claimed_bases[file_id] = bases.get(frame_id)
         claimed.append(note if file_id == frame_id else {**note, "id": file_id})
     return claimed, claimed_bases
 
 
-def _merge_notes(file_notes, page_notes, bases):
+# What a page works out for the anchor of a note each time it saves it.
+_WORKED_OUT = ("slide_id", "spot")
+
+
+def _is_same_value(key, one, other):
+    """Whether two values of the field `key` of a note are one to the person: an
+    anchor is, whatever the page worked out for it."""
+    if key == "anchor" and isinstance(one, dict) and isinstance(other, dict):
+        one, other = ({k: v for k, v in anchor.items() if k not in _WORKED_OUT} for anchor in (one, other))
+    return one == other
+
+
+def _merge_notes(file_notes, page_notes, bases, changed_by=None):
     """The file's notes with the page's applied. A note keeps every field the
-    file holds, takes the page's value for each field that differs from its base
-    (every field when it has no base), keeps the messages of both less those
-    either side's `removed` names and, once deleted, stays deleted."""
+    file holds, takes the page's value for each field the person changed on the
+    page, keeps the messages of both less those either side's `removed` names
+    and, once deleted, stays deleted. A field was changed when `changed_by`,
+    `{file id: field names}`, names it or does not hold the note, and its value
+    is not that of the note's base, when there is one. An anchor that was not
+    changed is taken too when the file's marks the same place, for what the page
+    worked out."""
     merged = list(file_notes)
     at = {n["id"]: i for i, n in enumerate(merged) if isinstance(n, dict) and isinstance(n.get("id"), str)}
     for note in page_notes:
@@ -2961,7 +3177,11 @@ def _merge_notes(file_notes, page_notes, bases):
             continue
         have = merged[at[note["id"]]]
         base = bases.get(note["id"])
-        changed = {k: v for k, v in note.items() if not base or k not in base or base[k] != v}
+        named = (changed_by or {}).get(note["id"], note)
+        changed = {k: v for k, v in note.items() if k in named
+                   and (not base or k not in base or not _is_same_value(k, base[k], v))}
+        if "anchor" in note and "anchor" in have and _is_same_value("anchor", have["anchor"], note["anchor"]):
+            changed["anchor"] = note["anchor"]
         removed = _removed_of(have, note)
         one = {
             **have, **changed,
@@ -2997,7 +3217,7 @@ def _write_page(request_path, index, change):
     path = notes_path(request_path, index)
     with _turn(path):
         identity = {"id": review_id, "index": index, "file": file}
-        held = _read_whole(path) if path.exists() else {}
+        held = _read_present(path) or {}
         body = {**identity, "notes": [], "draft": "", "status": None, "tour": [], **held, **identity}
         if change(body) is False:
             return body
@@ -3005,11 +3225,16 @@ def _write_page(request_path, index, change):
         return _read_whole(path)
 
 
-def save_page_notes(request_path, index, notes, bases, id_map):
+def save_page_notes(request_path, index, notes, bases, id_map, view=None, loaded=None, changed=None):
     """Merge the notes a page sends into the notes file. `bases` maps a page
     note id to the copy of that note the page last sent; `id_map` maps a page
-    note id to the file's id for it, is kept by the caller for one open page
-    and gains an entry when a note is renamed."""
+    note id to the file's id for it and gains an entry when a note is renamed.
+    With `view`, the name of the page load, the file holds that map (`page_ids`)
+    and it is read and written with the notes; `loaded` is that of
+    `_claim_note_ids`. The pages that give no name share one map, so an id in it
+    counts for a note only while the words of the two agree. `changed` maps a
+    page note id to the names of the fields the person changed on the page; a
+    note it does not hold is new to the file."""
     _require(isinstance(notes, list), "notes is a list")
     _require(isinstance(bases, dict) and all(b is None or isinstance(b, dict) for b in bases.values()),
              "bases maps a note id to the note last sent")
@@ -3019,31 +3244,58 @@ def save_page_notes(request_path, index, notes, bases, id_map):
     renamed = dict(id_map)
 
     def change(body):
-        claimed, claimed_bases = _claim_note_ids(renamed, sent, bases, body["notes"])
-        body["notes"] = _merge_notes(body["notes"], claimed, claimed_bases)
+        if view is not None:
+            renamed.update(page_ids(body, view))
+        if view == "":
+            for note in sent:
+                have = _note_in(body, renamed.get(note["id"]))
+                if have is not None and _is_contradicted(have, note):
+                    del renamed[note["id"]]
+        claimed, claimed_bases = _claim_note_ids(renamed, sent, bases, body["notes"], loaded, _made_elsewhere(body, view))
+        named = {ours["id"]: changed[note["id"]] for note, ours in zip(sent, claimed) if note["id"] in (changed or {})}
+        body["notes"] = _merge_notes(body["notes"], claimed, claimed_bases, named)
+        if view is not None:
+            _keep_page_ids(body, view, renamed)
 
     body = _write_page(request_path, index, change)
     id_map.update(renamed)
     return body
 
 
-def save_draft(request_path, index, note_id, text):
-    """Store what is typed and not yet sent on the note `note_id`, beside the
-    drafts of the other notes. An empty text clears that note's draft; `draft`
-    and `draft_note` are cleared only when they name that note."""
+def save_draft(request_path, index, note_id, text, view="", sent=(), loaded=None, clears=None):
+    """Store what is typed and not yet sent on the note the page `view` calls
+    `note_id` (`_name_note`), beside the drafts of the other notes. An empty text
+    clears that note's draft; with `clears`, a list of texts, only one that is
+    among them or that `view` wrote. `draft` and `draft_note` are cleared with the
+    draft of the note they name."""
     _require(isinstance(note_id, str) and isinstance(text, str), "a draft is a note id and a text")
+    page_id = note_id
 
     def change(body):
+        note_id = _name_note(body, view, page_id, sent, loaded)
         drafts = body.get("drafts") if isinstance(body.get("drafts"), dict) else {}
         drafts = {k: v for k, v in drafts.items() if isinstance(k, str) and isinstance(v, str) and v}
         last_note, last_text = body.get("draft_note"), body.get("draft")
         if isinstance(last_note, str) and isinstance(last_text, str) and last_text and last_note not in drafts:
             drafts[last_note] = last_text
+        by = body.get("drafts_by") if isinstance(body.get("drafts_by"), dict) else {}
+        by = {k: v for k, v in by.items() if k in drafts and isinstance(v, str)}
+        is_kept = (not text and clears is not None and note_id in drafts
+                   and drafts[note_id] not in clears and by.get(note_id) != view)
         if text:
             drafts[note_id] = text
-        else:
+        elif not is_kept:
             drafts.pop(note_id, None)
+        if not is_kept:
+            by.pop(note_id, None)
+        if text and view:
+            by[note_id] = view
         body["drafts"] = drafts
+        body.pop("drafts_by", None)
+        if by:
+            body["drafts_by"] = by
+        if is_kept:
+            return
         if text:
             body.update(draft=text, draft_note=note_id)
         elif not (body.get("draft_note") and body["draft_note"] != note_id):
@@ -3072,13 +3324,14 @@ def mark_tour_seen(request_path, index, round, page=None):
     return _write_page(request_path, index, change)
 
 
-def accept_move(request_path, index, note_id, card_id):
-    """Anchor the note to the card `card_id`, as the human accepted on the
-    page, and drop a proposal for that card."""
+def accept_move(request_path, index, note_id, card_id, view="", sent=(), loaded=None):
+    """Anchor the note the page `view` calls `note_id` (`_name_note`) to the card
+    `card_id`, as the human accepted on the page, and drop a proposal for that
+    card."""
     _require(isinstance(card_id, str) and card_id != "", "a move names a card")
 
     def change(body):
-        note = _note_in(body, note_id)
+        note = _note_in(body, _name_note(body, view, note_id, sent, loaded))
         if note is None:
             raise NotesError(f"no note {note_id!r} in the notes of this review")
         anchor = note.get("anchor")
@@ -3149,9 +3402,10 @@ def open_questions(compass_vault, request_path, request, positions, held=None):
     `.html` page holds a question (a `data-answer-id` fieldset) with no answer
     in the document's notes file, in page order; a document with none is left
     out. An answer is given once it holds a choice or a text, `other` once it
-    holds a text. A page that cannot be read has no question, and a notes file
-    that cannot be read has no answer; the list `held` takes the path of each
-    one that another process keeps from being read."""
+    holds a text. Inside `deciding()` a page or a notes file that stays
+    unreadable is a `FileUnreadable`. Elsewhere such a page has no question and
+    such a notes file has no answer; the list `held` takes the path of each one
+    that another process keeps from being read."""
     held = [] if held is None else held
     located = locate(compass_vault, request)
     if located is None:
@@ -3159,31 +3413,38 @@ def open_questions(compass_vault, request_path, request, positions, held=None):
     found = {}
     for position in positions:
         rel, path = located[1][position]
-        if not rel.lower().endswith(".html"):
+        # A folder of that name is no page, now or later.
+        if not rel.lower().endswith(".html") or os.path.isdir(path):
             continue
-        try:
-            page_text = Path(path).read_text(encoding="utf-8", errors="replace")
-        except PermissionError:
-            # A folder of that name is no page, now or later.
-            if not os.path.isdir(path):
-                held.append(path)
-            continue
-        except OSError:
+        page_text = _read_or_name(path, held, encoding="utf-8", errors="replace")
+        if page_text is None:
             continue
         notes = notes_path(request_path, position)
-        try:
-            body = json.loads(notes.read_text(encoding="utf-8-sig"))
-        except PermissionError:
-            held.append(notes)
-            body = None
-        except (OSError, ValueError):
-            body = None
+        body = read_notes(notes) if _is_deciding() else _parse_object(_read_or_name(notes, held, encoding="utf-8-sig"))
         answers = body.get("answers") if isinstance(body, dict) else None
         answers = answers if isinstance(answers, dict) else {}
         ids = [answer_id for answer_id, _ in page_answers(page_text) if not _given(answers.get(answer_id))]
         if ids:
             found[position] = ids
     return found
+
+
+def _read_or_name(path, held, **how):
+    """The text of `path` read with `how`, None when it cannot be read. A file
+    another process holds open is waited for inside `deciding()`,
+    `FileUnreadable` when it stays held; elsewhere `held` takes its path."""
+    def read():
+        return Path(path).read_text(**how)
+
+    try:
+        return _when_released(read) if _is_deciding() else read()
+    except PermissionError as error:
+        if _is_deciding():
+            raise _held_open(path) from error
+        held.append(path)
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def open_questions_words(count):
@@ -3308,9 +3569,22 @@ def mark_answers_sent(path, printed):
     _change_notes(path, change)
 
 
-def write_send(request_path, index, note_ids, at=None):
+def _holds_words(have, note):
+    """Whether the file's note `have` is there and holds every message of the
+    page's copy `note`, when it has one; one the file's note names in `removed`
+    counts as held."""
+    if have is None or note is None:
+        return have is not None
+    held = {_message_key(m) for m in [*_messages_of(have), *_removed_of(have)] if isinstance(m, dict)}
+    return all(_message_key(m) in held for m in _messages_of(note) if isinstance(m, dict))
+
+
+def write_send(request_path, index, note_ids, at=None, view="", sent=(), loaded=None):
     """Write the next `<id>.send.<n>.json` once the notes file holds every note
-    of `note_ids`, and return its body. `at` is kept when it is an ISO time."""
+    of `note_ids`, the ids of the page `view`, with every message of its copy in
+    `sent`, and return its body. A note made on the page has its id in
+    `page_ids`, so one that is neither there nor in `loaded` is not saved. `at`
+    is kept when it is an ISO time."""
     _require(isinstance(note_ids, list) and all(isinstance(i, str) for i in note_ids),
              "a send names a list of note ids")
     review_id, file = _listed_document(request_path, index)
@@ -3318,9 +3592,11 @@ def write_send(request_path, index, note_ids, at=None):
     prefix = Path(request_path).name.replace(".request.json", ".send")
     sends = Path(request_path).with_name(prefix)
     with _turn(notes):
-        held = _read_whole(notes)["notes"] if notes.exists() else []
-        saved = {n.get("id") for n in held if isinstance(n, dict)}
-        unsaved = [i for i in note_ids if i not in saved]
+        held = _read_present(notes) or {"notes": []}
+        said = {n["id"]: n for n in sent}
+        ids = page_ids(held, view)
+        unsaved = [i for i in note_ids if (loaded is not None and i not in ids and i not in loaded)
+                   or not _holds_words(_note_in(held, ids.get(i, i)), said.get(i))]
         if unsaved:
             raise NotesError(f"not sent, the notes file does not hold {', '.join(map(repr, unsaved))}")
         with _turn(sends):
@@ -3336,7 +3612,8 @@ def write_send(request_path, index, note_ids, at=None):
                     break
                 except FileExistsError:
                     number += 1
-            body = read_json(target)
+            with deciding():
+                body = read_json(target)
             if body is None:
                 raise NotesError(f"{target.name} is not whole")
             return body

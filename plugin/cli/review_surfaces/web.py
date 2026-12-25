@@ -54,7 +54,10 @@ message to the bar by `postMessage`, the bar checks its frame, its channel key
 and its type, makes the call, and posts back what the service answered and what
 the page's event stream sends. The messages are those the Obsidian panel
 exchanges with its frame. A page holds what it posts until the bar says it
-relays, and says it is not saved when no bar does. A page's script changes the
+relays, and says it is not saved when no bar does. The bar makes a post that was
+not stored again after growing waits, until it is stored or the page writes
+something newer in its place; a changed page loads again only then, and words that
+the service goes on refusing are told in the page. A page's script changes the
 document on screen only from the page on screen.
 
 The "Waiting on you" list, the next version and every move link another review
@@ -1353,14 +1356,34 @@ BAR_SCRIPT = r"""
     old.queued = null;
     held.forEach(function (message) { tellPage(frame, message); });
   }
+  // Opens in the page of `frame` the field the person had the cursor in, with the focus when they had it.
+  function giveField(frame, field, focused) {
+    if (!field) return;
+    if (focused) frame.focus();
+    tellPage(frame, { type: "compass-field", field: field, focus: focused });
+  }
   // A page that is about to reload asks for it here: the new copy loads in a frame nobody sees and
   // takes the old one's place once it has loaded, so the stage never shows a blank frame. The new
-  // frame stays where it was added: a frame moved in the document loads its page again.
+  // frame stays where it was added: a frame moved in the document loads its page again. A page on which
+  // something was written meanwhile, or the person types, stays and asks again later (`compassLeave`).
   function swapFrame(old, source) {
     source.postMessage({ type: "compass-reload-ack" }, "*");
     if (old.swapping) return;
     old.swapping = true;
     old.queued = old.queued || [];
+    var written = scope.compassWritten ? scope.compassWritten(old) : 0;
+    function takeAway(go) {
+      function stay() {
+        dropNext();
+        handOver(old, old);
+      }
+      if (scope.compassLeave) scope.compassLeave(old, written, go, stay);
+      else go();
+    }
+    function dropNext() {
+      if (scope.compassDrop) scope.compassDrop(next);
+      if (next.remove) next.remove();
+    }
     var next = document.createElement("iframe");
     next.setAttribute("title", old.getAttribute("title") || "");
     // The new copy is held as the old one is, from before it loads.
@@ -1373,24 +1396,32 @@ BAR_SCRIPT = r"""
     var timer = setTimeout(function () {
       if (settled) return;
       settled = true;
-      if (scope.compassDrop) scope.compassDrop(next);
-      if (next.remove) next.remove();
-      old.swapping = false;
-      old.onload = function () {
-        old.onload = null;
-        if (!old.swapping) handOver(old, old);
-      };
-      old.setAttribute("src", old.getAttribute("src"));
+      takeAway(function (field) {
+        var focused = document.activeElement === old;
+        dropNext();
+        old.swapping = false;
+        old.onload = function () {
+          old.onload = null;
+          if (old.swapping) return;
+          handOver(old, old);
+          giveField(old, field, focused);
+        };
+        old.setAttribute("src", old.getAttribute("src"));
+      });
     }, 15000);
     next.addEventListener("load", function () {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      next.removeAttribute("style");
-      if (scope.compassDrop) scope.compassDrop(old);
-      old.remove();
-      handOver(old, next);
-      renderDeck();
+      takeAway(function (field) {
+        var focused = document.activeElement === old;
+        next.removeAttribute("style");
+        if (scope.compassDrop) scope.compassDrop(old);
+        old.remove();
+        handOver(old, next);
+        renderDeck();
+        giveField(next, field, focused);
+      });
     });
     next.setAttribute("src", old.getAttribute("src"));
     old.parentNode.appendChild(next);

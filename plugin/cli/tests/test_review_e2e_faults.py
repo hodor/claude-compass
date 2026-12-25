@@ -1,4 +1,4 @@
-"""Known faults of the web review round trip, each kept as a failing test.
+"""Faults of the web review round trip: those still there are kept as failing tests.
 
 Each test plays the moment of one fault in a headless browser and through the
 `compass review` command line, with the same scratch project, home folder,
@@ -10,7 +10,8 @@ A test first drives the review into the faulty moment and checks the facts it
 needs: if the harness itself misbehaves it fails with a plain assertion. It
 then raises `DefectShown`, naming what the page showed and what the review
 files held, as soon as the faulty state is seen. The lines after that assert
-what the review should do. Each test is marked
+what the review should do. Each test of a fault
+that is still there is marked
 `xfail(raises=DefectShown, strict=True)`: while the fault exists the test
 reports as expected-failed with its message, and once the fault is gone the
 test passes, which a strict mark reports as a failure until the mark is
@@ -193,8 +194,6 @@ def hold_after_print(session, text):
 LARGE_NOTE = (WORDS + " ") * 12000
 
 
-@mark_known_fault("restart: a service restart empties the page's saved copy of each note, so the page's older value "
-             "of a note field replaces the one another writer saved (reviewserve.py:1409 Page(), reviewlib.py:2004)")
 def test_a_restart_on_the_same_port_keeps_a_note_field_another_writer_changed(session):
     """Adversarial where: the service forgets the copy of each note it last
     saved for an open page, so the next save from that page applies every field
@@ -215,11 +214,7 @@ def test_a_restart_on_the_same_port_keeps_a_note_field_another_writer_changed(se
     save_note(session)
     wait_for(lambda: len(read_notes(session)["notes"]) == 2, 10, "the second note in the files")
     resolved = {n["id"]: n.get("resolved") for n in read_notes(session)["notes"]}
-    if resolved.get("n1") is not True:
-        raise rb.DefectShown(f"after a restart on the same port, a save from the open page turned note n1 open "
-                             f"again over the resolved value another writer saved; notes: {resolved}; "
-                             f"page: {read_page_state(session)}")
-    assert resolved["n1"] is True
+    assert resolved["n1"] is True, f"the save turned note n1 open again; notes: {resolved}; page: {read_page_state(session)}"
 
 
 @mark_known_fault("another port: a page keeps retrying the old address for good, shows the notice that tells the human "

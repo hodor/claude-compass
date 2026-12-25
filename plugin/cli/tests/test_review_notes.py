@@ -32,6 +32,8 @@ place before it starts or arrives within a second; every wait that expects
 nothing to hand on uses `IDLE_SECONDS`.
 """
 
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -39,11 +41,13 @@ import sys
 import threading
 import time
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import reviewlib  # noqa: E402
 import runtmp  # noqa: E402
+from commands import review  # noqa: E402
 from tests.test_review_per_document_verdict import PLAN, SPEC1, SPEC2, PerDocument, part  # noqa: E402
 
 COMPASS = Path(__file__).resolve().parents[1] / "compass"
@@ -77,6 +81,36 @@ def make_send_body(rid, n, index, file):
 
 def find_note(body, note_id):
     return next(n for n in body["notes"] if n["id"] == note_id)
+
+
+@contextlib.contextmanager
+def refuse_read(name, at, beside=None):
+    """For the block, read number `at` (from 1) of the file `name` is refused the
+    way Windows refuses a file another process holds open, and the later ones are
+    not. Reads on the thread `beside` are neither refused nor counted. The list it
+    gives holds one entry for each read counted."""
+    real, reads = Path.read_text, []
+
+    def read_text(path, *args, **kwargs):
+        if path.name == name and threading.current_thread() is not beside:
+            reads.append(path)
+            if len(reads) == at:
+                raise PermissionError(13, "Permission denied", str(path))
+        return real(path, *args, **kwargs)
+
+    with mock.patch.object(Path, "read_text", read_text):
+        yield reads
+
+
+def each_read_refused(test, name, run, beside=None):
+    """Call `run()` once for each read of the file `name` it makes, that read
+    refused; it makes at least one."""
+    for at in range(1, 200):
+        with test.subTest(f"read {at} refused"), refuse_read(name, at, beside) as reads:
+            run()
+        if len(reads) < at:
+            test.assertGreater(at, 1, f"{name} was not read")
+            return
 
 
 class NotesProject(PerDocument):
@@ -233,6 +267,95 @@ class TornNotesFile(NotesProject):
                 code, out, _ = self.wait_for(rid)
                 self.assertEqual(code, 0, out)
                 self.assertEqual(self.lines_starting(out, "sent "), [f"sent {rid} 1: {SPEC1}: 2 open notes"])
+
+
+class HeldNotesFile(NotesProject):
+    def test_a_command_of_compass_waits_for_a_notes_file_that_is_held_for_a_moment(self):
+        """Adversarial where: the held file reads as one with no notes, so a tour
+        names a note "which does not exist", a revision is reported done with no
+        tour, or a reply finds no note."""
+        rid = self.start_review([make_note("n1")])
+        path = self.request_path(rid)
+        request = json.loads(path.read_text(encoding="utf-8"))
+        path.write_text(json.dumps({**request, "revision": True}), encoding="utf-8")
+        name = self.notes_path(rid).name
+        steps = [{"note": "n1", "text": "What changed."}]
+
+        def report_done():
+            with self.assertRaisesRegex(reviewlib.NotesError, "no tour is stored"):
+                reviewlib.set_progress(path, "done", "Done")
+
+        each_read_refused(self, name, report_done)
+        each_read_refused(self, name, lambda: reviewlib.set_tour(path, steps))
+        each_read_refused(self, name, lambda: reviewlib.set_progress(path, "done", "Done"))
+        each_read_refused(self, name, lambda: reviewlib.reply(path, "n1", "answer"))
+        self.assertEqual([s["text"] for s in self.read_notes(rid)["tour"]], ["What changed."])
+
+    def test_a_reply_says_that_a_file_cannot_be_read_and_not_that_the_note_does_not_exist(self):
+        rid = self.start_trio()
+        self.write_notes(rid, [make_note("n1")], index=1, file=PLAN)
+        self.notes_path(rid, 0).write_text("{", encoding="utf-8")
+        reviewlib.reply(self.request_path(rid), "n1", "answer")
+        self.assertEqual(self.read_notes(rid, 1)["notes"][0]["messages"][-1]["text"], "answer")
+        with self.assertRaisesRegex(reviewlib.NotesError, f"{rid}.notes.0.json"):
+            reviewlib.reply(self.request_path(rid), "n9", "answer")
+
+    def test_an_answer_handed_on_shows_the_notes_of_a_held_file_and_names_one_that_stays_torn(self):
+        """Adversarial where: the answer is marked handed on with its notes left
+        out, and nothing says that there were any."""
+        rid = self.start_review([make_note("n1")])
+        answered = {**self.read_notes(rid), "answers": {"q1": {"choice": "yes", "text": "because"}}}
+        self.notes_path(rid).write_text(json.dumps(answered), encoding="utf-8")
+        documents = [(SPEC1, self.doc)]
+
+        def show():
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                found = {0: review._read_notes_to_print(self.request_path(rid), 0)}
+                review._print_note_lines(found, documents)
+                review._print_answers(rid, found, documents)
+            return out.getvalue()
+
+        def show_all():
+            shown = show()
+            self.assertIn("note n1 ", shown)
+            self.assertIn('q1 yes "because"', shown)
+
+        each_read_refused(self, self.notes_path(rid).name, show_all)
+        self.notes_path(rid).write_text("{", encoding="utf-8")
+        self.assertIn(self.notes_path(rid).name, show())
+
+
+    def test_a_waiter_hands_on_what_is_in_files_that_are_held_for_a_moment(self):
+        """Adversarial where: a held answer, send or notes file reads as nothing
+        to hand on, and the waiter sleeps until a file changes, which the end of a
+        hold does not do."""
+        rid = self.start_review([make_note("n1")])
+        path, request = self.request_path(rid), self.request(rid)
+        documents = [(SPEC1, self.doc)]
+        self.write_send(rid)
+
+        def run(hand, *args):
+            def hand_on():
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertTrue(hand(request, path, documents, *args))
+                for marker in path.parent.glob("*.taken"):
+                    os.replace(marker, marker.with_suffix(".aside"))
+            return hand_on
+
+        for name in (self.send_path(rid).name, self.notes_path(rid).name):
+            each_read_refused(self, name, run(review._hand_send))
+        reviewlib.answer_document(path, request, 0, "changes", "rework")
+        each_read_refused(self, f"{rid}.verdict.json", run(review._hand_on, self.tmp, self.vault, self.vault))
+
+    def test_closing_waits_for_a_held_answer_and_names_one_that_stays_held(self):
+        """Adversarial where: the held answer reads as none, and the command says
+        that the human has not answered."""
+        rid = self.start_trio()
+        for index in range(3):
+            reviewlib.answer_document(self.request_path(rid), self.request(rid), index, "approved")
+        each_read_refused(self, f"{rid}.verdict.1.json",
+                          lambda: self.assertEqual(reviewlib.close(self.vault, rid), []))
 
 
 class Reply(NotesProject):

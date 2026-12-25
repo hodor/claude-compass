@@ -351,6 +351,18 @@ class TurnOfTheSession(Turns, ServeProject):
         self.record("running")
         self.assertEqual(self.send_part(), "done")
 
+    def test_a_round_whose_notes_cannot_be_read_is_not_marked_finished(self):
+        """Adversarial where: a torn notes file reads as one with no open note."""
+        path = self.owned()
+        self.send_note(taken=True)
+        self.record("ended")
+        notes = reviewlib.notes_path(path, 1)
+        whole = notes.read_bytes()
+        notes.write_bytes(whole[:-9])
+        reviewlib.settle(self.turns_dir(), SESSION)
+        notes.write_bytes(whole)
+        self.assertFalse(reviewlib.settled_path(path).exists())
+
     def test_a_round_left_unfinished_reads_stopped_in_a_later_turn_until_compass_writes_progress(self):
         """Adversarial where: any later work of the session reads as work on this review."""
         path = self.owned()

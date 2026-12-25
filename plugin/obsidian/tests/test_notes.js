@@ -21,7 +21,7 @@
 // element's box (the card's box when elementId is null) and `byHand` is true
 // once the mark was placed by hand.
 
-const { describe, it } = require("node:test");
+const { describe, it, mock, afterEach } = require("node:test");
 const assert = require("node:assert/strict");
 const path = require("node:path");
 
@@ -2913,6 +2913,284 @@ describe("layer adversarial: nothing the human wrote is lost", () => {
     assert.equal(kit.descendants(threadOf(ctx, id)).filter((e) => e.getAttribute("data-author") === "compass").length, 5);
   });
 
+  it("takes nothing from another page's note that the file holds under the id of one of its own", () => {
+    /** Adversarial where: two pages number their notes alike, and the words or the proposal of the
+     *  other page's note join this one, whose next save writes them as its own. */
+    const ctx = startLayer();
+    const theirs = (id) => replyTo(id, [msg("human", "their words", -500), msg("compass", "an answer to them", 3600)],
+      { anchor: { card_id: "c3", quote: "their quote" }, proposal: { card_id: "c3", at: isoMicro(T0) } });
+    const written = writeNote(ctx, "c1", AREA.first, "my words");
+    const bare = ctx.layer.draw({ cardId: "c1", area: AREA.first, kind: "note" });
+    ctx.layer.receive({ type: "replies", notes: [theirs(written), theirs(bare)] });
+    ctx.layer.say(bare, "my second words");
+    assert.deepEqual(savedNote(ctx, written).messages.map((m) => m.text), ["my words"]);
+    assert.deepEqual(savedNote(ctx, bare).messages.map((m) => m.text), ["my second words"]);
+    assert.equal(savedNote(ctx, written).proposal, undefined);
+    const own = savedNote(ctx, written).messages;
+    ctx.layer.receive({ type: "replies", notes: [replyTo(written, [...own, msg("compass", "an answer to me", 3601)])] });
+    ctx.layer.say(bare, "one more");
+    assert.deepEqual(savedNote(ctx, written).messages.map((m) => m.text), ["my words", "an answer to me"]);
+  });
+
+  it("takes the answer to a message he deleted since, on a note another writer moved", () => {
+    /** Adversarial where: a note left with no words is told from another page's note by its place
+     *  alone, so the answer to what he had said is dropped. */
+    const ctx = startLayer();
+    const id = writeNote(ctx, "c1", AREA.first, "my words");
+    const said = savedNote(ctx, id).messages;
+    const button = ctx.doc.querySelector(".cn-msg-delete");
+    assert.ok(button, "a message of his can be deleted");
+    button.click();
+    assert.deepEqual(savedNote(ctx, id).messages, []);
+    ctx.layer.receive({ type: "replies", notes: [replyTo(id, [...said, msg("compass", "an answer", 3600)], { anchor: { card_id: "c3", quote: "elsewhere" } })] });
+    ctx.layer.say(id, "thanks");
+    assert.deepEqual(savedNote(ctx, id).messages.map((m) => m.text), ["an answer", "thanks"]);
+  });
+
+  it("takes the answers to a note it was loaded with, or whose message he deleted elsewhere", () => {
+    /** Adversarial where: the words the page shows were deleted in another tab, so none of them is in
+     *  the file, and the page takes its own note for another page's from then on. */
+    const first = msg("human", "one", -500);
+    const saved = { notes: [{ id: "n1", kind: "note", anchor: { card_id: "c1", quote: "" }, resolved: false, deleted: false, messages: [first] }], draft: "", status: null, tour: [] };
+    const loaded = startLayer({ options: { saved } });
+    const made = startLayer();
+    const id = writeNote(made, "c1", AREA.first, "one");
+    for (const [ctx, note, gone] of [[loaded, "n1", []], [made, id, savedNote(made, id).messages]]) {
+      ctx.layer.receive({ type: "replies", notes: [replyTo(note, [msg("human", "two", 3600), msg("compass", "an answer", 3601)],
+        { removed: gone.map((m) => ({ author: m.author, at: m.at })) })] });
+      ctx.layer.say(note, "thanks");
+      assert.deepEqual(savedNote(ctx, note).messages.map((m) => m.text).slice(-3), ["two", "an answer", "thanks"]);
+    }
+  });
+
+  it("takes a mark with no words here for another page's at the same place until its save is confirmed", () => {
+    /** Adversarial where: marks over pictures of one card have one place and no quote, so the words
+     *  said on the other page's mark, or the answer to words deleted there, join this one. */
+    const theirWords = [msg("human", "their words", 3600), msg("compass", "an answer to them", 3601)];
+    const entries = {
+      said: { messages: theirWords },
+      deleted: { messages: theirWords.slice(1), removed: [{ author: "human", at: theirWords[0].at }] },
+    };
+    for (const [name, entry] of Object.entries(entries)) {
+      const ctx = startLayer();
+      const id = ctx.layer.draw({ cardId: "c1", area: AREA.first, kind: "note" });
+      const { anchor } = savedNote(ctx, id);
+      const told = { type: "replies", notes: [{ id, anchor, ...entry }] };
+      ctx.layer.receive(told);
+      ctx.layer.say(id, "mine");
+      assert.deepEqual(savedNote(ctx, id).messages.map((m) => m.text), ["mine"], `${name}: not confirmed`);
+      const own = startLayer();
+      const mark = own.layer.draw({ cardId: "c1", area: AREA.first, kind: "note" });
+      own.layer.receive({ type: "saved", rev: own.host.last("notes").rev });
+      own.layer.receive({ ...told, notes: [{ ...told.notes[0], id: mark }] });
+      own.layer.say(mark, "more");
+      assert.deepEqual(savedNote(own, mark).messages.map((m) => m.text), [...entry.messages.map((m) => m.text), "more"], `${name}: confirmed`);
+    }
+  });
+
+  it("takes nothing Compass wrote on another page's mark that has no words either", () => {
+    /** Adversarial where: only the human's words tell another page's note, so on a mark with none an
+     *  answer of Compass and a move it proposed join this page's mark, whose save writes them. */
+    const ctx = startLayer();
+    const id = ctx.layer.draw({ cardId: "c1", area: AREA.first, kind: "note" });
+    ctx.layer.receive({ type: "replies", notes: [replyTo(id, [msg("compass", "about the other mark", 3600)],
+      { anchor: { card_id: "c3", quote: "their quote" }, proposal: { card_id: "c3", at: isoMicro(T0) } })] });
+    ctx.layer.say(id, "my words");
+    assert.deepEqual(savedNote(ctx, id).messages.map((m) => m.text), ["my words"]);
+    assert.equal(savedNote(ctx, id).proposal, undefined);
+  });
+
+  it("shows what he wrote in another tab on a mark of this one that he moved there", () => {
+    /** Adversarial where: a saved mark with no words here is told by its place alone, so once it is
+     *  moved in another tab, the words he gave it there and the answers to them never show here. */
+    const ctx = startLayer();
+    const id = ctx.layer.draw({ cardId: "c1", area: AREA.first, kind: "note" });
+    ctx.layer.receive({ type: "saved", rev: ctx.host.last("notes").rev });
+    ctx.layer.receive({ type: "replies", notes: [replyTo(id, [msg("human", "from the other tab", 3600), msg("compass", "an answer", 3601)],
+      { anchor: { card_id: "c3", quote: "elsewhere" } })] });
+    ctx.layer.say(id, "from here");
+    assert.deepEqual(savedNote(ctx, id).messages.map((m) => m.text).sort(), ["an answer", "from here", "from the other tab"]);
+  });
+
+  it("takes nothing of another note on a mark that was stored bare and whose words are not confirmed", () => {
+    /** Adversarial where: the words are stored and their answer was lost, the file no longer names the
+     *  page, and the other page's note is told under the id this page gave its own. */
+    const ctx = startLayer();
+    const id = ctx.layer.draw({ cardId: "c1", area: AREA.first, kind: "note" });
+    ctx.layer.receive({ type: "saved", rev: ctx.host.last("notes").rev });
+    ctx.layer.say(id, "my words");
+    ctx.layer.receive({ type: "replies", notes: [replyTo(id, [msg("human", "their words", 3600)], { anchor: { card_id: "c3", quote: "" } })] });
+    ctx.layer.say(id, "more");
+    assert.deepEqual(savedNote(ctx, id).messages.map((m) => m.text), ["my words", "more"]);
+  });
+
+  describe("typing", () => {
+    const typing = () => {
+      const ctx = startLayer({});
+      const id = ctx.layer.draw({ cardId: "c1", area: cardAreas().first });
+      const field = textareaOf(ctx, id);
+      const told = [];
+      mock.timers.enable({ apis: ["setTimeout"] });
+      const end = notes().watchTyping(ctx.doc, (on) => told.push(on));
+      field.focus();
+      const fire = (type, target = field) => target.dispatchEvent({ type, bubbles: true });
+      return { ctx, field, told, end, fire, pass: (ms) => mock.timers.tick(ms), took: () => told.splice(0) };
+    };
+    afterEach(() => mock.timers.reset());
+
+    it("lasts until five seconds after the last key", () => {
+      const t = typing();
+      assert.deepEqual(t.took(), [], "a field with the focus and no key");
+      t.fire("keydown");
+      t.pass(4900);
+      t.fire("input");
+      t.pass(4900);
+      assert.deepEqual(t.took(), [true, true]);
+      t.pass(200);
+      assert.deepEqual(t.took(), [false]);
+    });
+
+    it("ends at once when the field is left or the typing is ended", () => {
+      const t = typing();
+      t.fire("keydown");
+      // In a browser no field has the focus any more when `focusout` arrives.
+      t.ctx.doc.activeElement = t.ctx.doc.body;
+      t.fire("focusout");
+      assert.deepEqual(t.took(), [true, false]);
+      t.field.focus();
+      t.fire("keydown");
+      t.end();
+      t.end();
+      assert.deepEqual(t.took(), [true, false]);
+      t.pass(9000);
+      assert.deepEqual(t.took(), []);
+    });
+
+    it("goes on when only the window loses the focus", () => {
+      const t = typing();
+      t.fire("keydown");
+      t.fire("focusout");
+      assert.deepEqual(t.took(), [true]);
+    });
+
+    it("lasts for as long as a composition is open in the field", () => {
+      const t = typing();
+      t.fire("compositionstart");
+      t.fire("input");
+      t.pass(60000);
+      assert.deepEqual(t.took(), [true, true]);
+      t.fire("compositionend");
+      t.pass(5100);
+      assert.deepEqual(t.took(), [true, false]);
+      t.fire("compositionstart");
+      t.ctx.doc.activeElement = t.ctx.doc.body;
+      t.pass(5100);
+      assert.deepEqual(t.took(), [true, false], "the field was taken off the page");
+    });
+
+    it("is no key on a button", () => {
+      const t = typing();
+      const button = kit.descendants(t.ctx.doc.body).find((e) => e.localName === "button");
+      button.focus();
+      t.took();
+      t.fire("keydown", button);
+      assert.deepEqual(t.took(), []);
+    });
+  });
+
+  describe("a field handed to a new copy of the page", () => {
+    const words = (...texts) => texts.map((text, i) => msg("human", text, i));
+    const open = (list, drafts) => startLayer({ options: { saved: { drafts, status: null, tour: [], notes: list } } });
+    const note = (id, messages, quote = "") => ({ id, kind: "note", anchor: { card_id: "c1", quote }, resolved: false, deleted: false, messages });
+    const held = (ctx, id, start, end) => {
+      openNote(ctx, id);
+      const field = textareaOf(ctx, id);
+      field.focus();
+      field.setSelectionRange(start, end);
+      return JSON.parse(JSON.stringify(ctx.layer.heldField()));
+    };
+    const go = (ctx, field, focus = true) => ctx.layer.receive({ type: "field-go", field, focus });
+
+    it("opens its note with the text, the focus and the cursor", () => {
+      const saved = [[note("n1", words("one")), note("n2", words("two"))], { n1: "half typed" }];
+      const field = held(open(...saved), "n1", 2, 4);
+      const ctx = open(...saved);
+      go(ctx, field);
+      const area = textareaOf(ctx, "n1");
+      assert.equal(ctx.doc.activeElement, area);
+      assert.deepEqual([area.value, area.selectionStart, area.selectionEnd], ["half typed", 2, 4]);
+      const quiet = open(...saved);
+      go(quiet, field, false);
+      assert.notEqual(quiet.doc.activeElement, textareaOf(quiet, "n1"));
+    });
+
+    it("finds its note under another id and never opens another note that has the old id", () => {
+      /** Adversarial where: the next letters go to a note of another page that is called n1 in the file. */
+      const field = held(open([note("n1", words("mine"))], { n1: "half typed" }), "n1", 1, 1);
+      const moved = open([note("n1", [msg("human", "theirs", 50)]), note("n2", words("mine"))], { n2: "half typed" });
+      go(moved, field);
+      assert.equal(moved.doc.activeElement, textareaOf(moved, "n2"));
+      const gone = open([note("n1", [msg("human", "theirs", 50)])], {});
+      go(gone, field);
+      assert.notEqual(gone.doc.activeElement, textareaOf(gone, "n1"));
+    });
+
+    it("knows a note with no message by its half typed text, or by its place when it has none", () => {
+      const field = held(open([note("n1", [])], { n1: "half typed" }), "n1", 9, 9);
+      const typed = open([note("n1", []), note("n2", [])], { n2: "half typed" });
+      go(typed, field);
+      assert.equal(typed.doc.activeElement, textareaOf(typed, "n2"));
+      const empty = held(open([note("n1", [], "here")], {}), "n1", 0, 0);
+      const placed = open([note("n1", [], "there"), note("n2", [], "here")], {});
+      go(placed, empty);
+      assert.equal(placed.doc.activeElement, textareaOf(placed, "n2"));
+    });
+
+    it("keeps the cursor inside a shorter text and takes no field that is not one", () => {
+      const field = held(open([note("n1", words("one"))], { n1: "half typed" }), "n1", 9, 9);
+      const ctx = open([note("n1", words("one"))], { n1: "half" });
+      go(ctx, field);
+      assert.equal(textareaOf(ctx, "n1").selectionStart, 4);
+      for (const wrong of [null, 5, {}, { note: 5 }, { note: { words: 1 } }, { answer: "none" }]) go(ctx, wrong);
+      assert.equal(open([note("n1", words("one"))], {}).layer.heldField(), null, "nothing has the focus");
+    });
+  });
+
+  it("clears a draft it took over when another tab said it, and never text typed here", () => {
+    /** Adversarial where: the same words are said once more by the Send of this tab, or words typed
+     *  here, the same or others, are gone. */
+    const words = "half typed";
+    const open = () => startLayer({ options: { saved: { drafts: { n1: words }, status: null, tour: [], notes: [
+      { id: "n1", kind: "note", anchor: { card_id: "c1", quote: "" }, resolved: false, deleted: false, messages: [msg("human", "one", -500)] }] } } });
+    const hear = (ctx, author, text) => ctx.layer.receive({ type: "replies", notes: [replyTo("n1", [msg("human", "one", -500), msg(author, text, 3600)])] });
+    const left = (type, author, text) => {
+      const ctx = open();
+      openNote(ctx, "n1");
+      if (type !== null) kit.type(textareaOf(ctx, "n1"), type);
+      hear(ctx, author, text);
+      return textareaOf(ctx, "n1").value;
+    };
+    assert.equal(left(null, "human", words), "");
+    assert.equal(left(words, "human", words), words, "typed here again");
+    assert.equal(left("half typed, more", "human", words), "half typed, more");
+    assert.equal(left(null, "human", "other words"), words);
+    assert.equal(left(null, "compass", words), words);
+  });
+
+  it("does not take a move proposed for another page's note under the id of its own", () => {
+    /** Adversarial where: the note told first is left out as another page's, and the move proposed for
+     *  it comes in a message that names only the id. */
+    const ctx = startLayer();
+    const id = writeNote(ctx, "c1", AREA.first, "my words");
+    const proposals = () => kit.descendants(ctx.root).filter((e) => e.classList && e.classList.contains("cn-proposal") && !e.hidden).length;
+    ctx.layer.receive({ type: "replies", notes: [replyTo(id, [msg("human", "their words", -500)])] });
+    ctx.layer.receive({ type: "move-proposal", note: id, card_id: "c3" });
+    const taken = proposals();
+    ctx.layer.receive({ type: "replies", notes: [replyTo(id, savedNote(ctx, id).messages)] });
+    ctx.layer.receive({ type: "move-proposal", note: id, card_id: "c3" });
+    assert.deepEqual([taken, proposals()], [0, 1]);
+  });
+
   it("does not drop a note he created and the host has not yet seen saved when replies omit it or hold fewer of its messages", () => {
     /** Adversarial where: `replies` is taken as the whole truth, so a note created after the file was
      *  read vanishes, or a stale copy with fewer messages truncates a thread. */
@@ -4972,6 +5250,24 @@ const lastAnswer = (ctx, id) => {
 };
 
 describe("layer: answers on questions and guesses", () => {
+  it("says Saved of a note or an answer only when that one is stored", () => {
+    /** Adversarial where: the notes and the answers count their saves together, so an answer stored
+     *  after a refused save of notes shows the notes as saved, or notes an answer that was refused. */
+    const ctx = startAnswerLayer();
+    const id = ctx.layer.draw({ cardId: "c1", area: AREA.first, kind: "note" });
+    const drawn = ctx.host.last("notes").rev;
+    typeInto(ctx, "q1", "an answer");
+    const said = ctx.host.of("widget").pop().rev;
+    const states = () => [threadOf(ctx, id), answerSet(ctx, "q1")].map((e) => e.getAttribute("data-save"));
+    assert.deepEqual(states(), ["unsaved", "unsaved"]);
+    ctx.layer.receive({ type: "saved", rev: said });
+    assert.deepEqual(states(), ["unsaved", "saved"]);
+    typeInto(ctx, "q1", "another");
+    ctx.layer.say(id, "words");
+    ctx.layer.receive({ type: "saved", rev: ctx.host.last("notes").rev });
+    assert.deepEqual(states(), ["saved", "unsaved"], `${drawn}`);
+  });
+
   it("posts the whole answer as the reader types and as the reader chooses, keeping the other half", () => {
     /** Adversarial where: typing posts only the text and loses the chosen word, choosing posts only
      *  the word and loses the typed text, a text with a line break or a quote is changed on the way,
