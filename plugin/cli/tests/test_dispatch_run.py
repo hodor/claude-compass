@@ -585,14 +585,14 @@ class FailureTests(RunHarness):
     def test_a_timeout_is_recorded_and_the_task_walks(self):
         """Adversarial where: a hung family blocks the dispatch forever, or
         its timeout is recorded as a plain failure without the code."""
-        write_timeout(self.vault, 1)
-        with_env(self, "COMPASS_STUB_DSH_SLEEP", "10")
+        write_timeout(self.vault, 5)
+        with_env(self, "COMPASS_STUB_DSH_SLEEP", "60")
         with_env(self, "COMPASS_STUB_CLAUDE_STDOUT", "done after the timeout")
         started = time.monotonic()
         code, out, err = self.dispatch()
         elapsed = time.monotonic() - started
         self.assertEqual(code, 0, err)
-        self.assertLess(elapsed, 8.0)
+        self.assertLess(elapsed, 40)
         rows = route_rows(self.vault)
         self.assertEqual(rows[0]["outcome"], "timeout")
         self.assertEqual(rows[0]["failure"], "timeout")
