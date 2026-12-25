@@ -176,9 +176,9 @@ impl WaitingList {
             return true;
         }
         let differing = differing.into_iter().chain(gone.into_iter().filter_map(|held| held.request));
-        let mut documents: Vec<OsString> = Vec::new();
+        let mut documents: Vec<u64> = Vec::new();
         for request in differing.filter(|_| self.version > 0) {
-            documents.extend(reader.keys(&request).iter().flatten().cloned());
+            documents.extend(reader.keys(&request).iter().flatten().copied());
         }
         order::sort(&mut documents);
         for held in self.held.iter_mut().filter(|held| !documents.is_empty() && !held.is_due) {

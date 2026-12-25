@@ -14,7 +14,6 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::ffi::OsString;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -49,7 +48,7 @@ pub fn now_seconds() -> f64 {
 }
 
 /// The time and size of a file or folder.
-#[derive(Clone, Copy, PartialEq, Hash)]
+#[derive(Clone, Copy, Default, PartialEq, Hash)]
 pub struct Meta {
     /// In nanoseconds since the epoch.
     mtime_ns: i64,
@@ -68,8 +67,8 @@ pub fn is_absence(error: &io::Error) -> bool {
 impl Meta {
     pub fn of(metadata: &fs::Metadata) -> Self {
         let mtime_ns = metadata.modified().map_or(0, |at| match at.duration_since(UNIX_EPOCH) {
-            Ok(after) => after.as_nanos() as i64,
-            Err(before) => -(before.duration().as_nanos() as i64),
+            Ok(after) => i64::try_from(after.as_nanos()).unwrap_or(i64::MAX),
+            Err(before) => i64::try_from(before.duration().as_nanos()).map_or(i64::MIN, |since| -since),
         });
         Self { mtime_ns, size: metadata.len() }
     }
@@ -130,7 +129,7 @@ impl Meta {
         }
         let join = |high: u32, low: u32| (u64::from(high) << 32) | u64::from(low);
         let written = join(data.ftLastWriteTime.dwHighDateTime, data.ftLastWriteTime.dwLowDateTime);
-        let mtime_ns = (written as i64).wrapping_sub(EPOCH).wrapping_mul(100);
+        let mtime_ns = (written as i64).saturating_sub(EPOCH).saturating_mul(100);
         Some(Some(Self { mtime_ns, size: join(data.nFileSizeHigh, data.nFileSizeLow) }))
     }
 
@@ -443,9 +442,9 @@ pub struct Request {
     /// Whether it is a page to read, with nothing to answer.
     pub read_only: bool,
     pub revisable: bool,
-    /// The comparison key of each listed document, held for a surface whose
-    /// keys depend on the request and the vault alone.
-    keys: OnceLock<Vec<Option<OsString>>>,
+    /// What stands for the place of each listed document, held for a surface
+    /// whose places depend on the request and the vault alone.
+    keys: OnceLock<Vec<Option<u64>>>,
 }
 
 impl Request {
@@ -782,6 +781,7 @@ impl Project {
             any_case: false,
             is_for_one: false,
             later: None,
+            listed: None,
             opened: None,
             turns: Turns::default(),
             number: self.cache.readings.fetch_add(1, Relaxed) + 1,
@@ -789,8 +789,8 @@ impl Project {
             is_unknown: false,
             is_recent: false,
             is_later_unknown: false,
+            is_later_unread: false,
             asks_later: false,
-            is_alone: Arc::strong_count(&self.cache) == 1,
         }
     }
 
@@ -941,7 +941,7 @@ pub struct Reader<'a> {
     root: &'a Path,
     vault: &'a Path,
     pub review: &'a Path,
-    cache: &'a Cache,
+    cache: &'a Arc<Cache>,
     pub listing: &'a Listing,
     pub now: f64,
     obsidian: OnceCell<Option<PathBuf>>,
@@ -953,7 +953,10 @@ pub struct Reader<'a> {
     /// Whether `later` holds only the documents asked for.
     is_for_one: bool,
     /// The requests after a stamp, by the documents they list, with that stamp.
-    later: Option<(Vec<u32>, HashMap<OsString, Later>)>,
+    later: Option<(Vec<u32>, HashMap<u64, Later>)>,
+    /// The later requests by what stands for the names of their files, where they
+    /// are held from one reading to the next.
+    pub listed: Option<HashMap<u64, Listed>>,
     /// The answers, notes and pages looked at, where they are asked for.
     opened: Option<Files>,
     /// The sessions that own the reviews, with their last turns.
@@ -969,8 +972,9 @@ pub struct Reader<'a> {
     pub is_recent: bool,
     /// Whether `later` lacks a request for that reason.
     pub is_later_unknown: bool,
-    /// Whether no other `Project` has the vault open.
-    is_alone: bool,
+    /// Whether `later` lacks a request that could not be read, or has it as it was
+    /// read before.
+    pub is_later_unread: bool,
     /// Whether the later requests were asked for.
     pub asks_later: bool,
 }
@@ -982,6 +986,33 @@ struct Later {
     asking: Option<Vec<u32>>,
     /// Of any request, a page to read included.
     any: Vec<u32>,
+}
+
+/// What a newer request says to an older one, held in place of the request.
+pub struct Listed {
+    meta: Meta,
+    /// What stands for the place of each document it lists.
+    documents: Box<[u64]>,
+    read_only: bool,
+}
+
+/// Adds the request `listed` with the stamp `stamp` to `index`, with `is_for_one`
+/// only for the documents that are there.
+fn add_listed(index: &mut HashMap<u64, Later>, listed: &Listed, stamp: &[u32], is_for_one: bool) {
+    for key in &listed.documents {
+        if !is_for_one {
+            index.entry(*key).or_default();
+        }
+        let Some(later) = index.get_mut(key) else {
+            continue;
+        };
+        if *later.any < *stamp {
+            later.any = stamp.to_vec();
+        }
+        if !listed.read_only && later.asking.as_deref().is_none_or(|asking| asking < stamp) {
+            later.asking = Some(stamp.to_vec());
+        }
+    }
 }
 
 impl<'a> Reader<'a> {
@@ -1048,7 +1079,7 @@ impl<'a> Reader<'a> {
     /// judged. What was read of its answers is let go, where no other `Project` has
     /// the vault open.
     pub fn finish(&mut self) -> Files {
-        if self.is_alone {
+        if Arc::strong_count(self.cache) == 1 {
             self.cache.objects.lock().clear();
         }
         self.take_opened()
@@ -1173,15 +1204,15 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// The comparison key of each listed document, None for one with no place.
-    pub fn keys<'r>(&mut self, request: &'r Request) -> Cow<'r, [Option<OsString>]> {
+    /// What stands for the place of each listed document, None for one with none.
+    pub fn keys<'r>(&mut self, request: &'r Request) -> Cow<'r, [Option<u64>]> {
         if let Some(held) = request.keys.get() {
             return Cow::Borrowed(held);
         }
-        let keys: Vec<Option<OsString>> = request
+        let keys: Vec<Option<u64>> = request
             .files
             .iter()
-            .map(|file| self.resolve(request.surface, file).map(|path| self.resolver.key(&path)))
+            .map(|file| self.resolve(request.surface, file).map(|path| hash_of(self.resolver.key(&path))))
             .collect();
         // Whether a folder holds `.obsidian/` can change while the service runs.
         if matches!(request.surface, Some(Surface::Web | Surface::VsCode)) {
@@ -1415,7 +1446,7 @@ impl<'a> Reader<'a> {
     /// has to be held against, by the documents they list. The index holds those
     /// after the lowest stamp asked for, so no older request is read for it, and
     /// `for_one` only the documents asked for.
-    fn later_index(&mut self, stamp: &[u32], keys: &[Option<OsString>]) -> &HashMap<OsString, Later> {
+    fn later_index(&mut self, stamp: &[u32], keys: &[Option<u64>]) -> &HashMap<u64, Later> {
         let is_for_one = self.is_for_one;
         let is_held = self.later.as_ref().is_some_and(|(floor, index)| {
             floor.as_slice() <= stamp && (!is_for_one || keys.iter().flatten().all(|key| index.contains_key(key)))
@@ -1423,8 +1454,8 @@ impl<'a> Reader<'a> {
         if !is_held {
             let (floor, former) = self.later.take().unwrap_or_else(|| (stamp.to_vec(), HashMap::new()));
             let floor = floor.min(stamp.to_vec());
-            let asked = former.into_keys().chain(keys.iter().flatten().cloned()).filter(|_| is_for_one);
-            let mut index: HashMap<OsString, Later> = asked.map(|key| (key, Later::default())).collect();
+            let asked = former.into_keys().chain(keys.iter().flatten().copied()).filter(|_| is_for_one);
+            let mut index: HashMap<u64, Later> = asked.map(|key| (key, Later::default())).collect();
             let listing = self.listing;
             let (any_case, folded) = (self.any_case, fold(REQUEST));
             // The requests of other reviews are no files of the one judged.
@@ -1432,28 +1463,32 @@ impl<'a> Reader<'a> {
             let requests = listing
                 .iter()
                 .filter(|e| if any_case { e.fold.ends_with(folded.as_ref()) } else { e.name.ends_with(REQUEST) });
-            for Entry { name, .. } in requests {
+            for Entry { name, meta, .. } in requests {
                 let own = stamp_of(name);
                 if own <= floor {
                     continue;
                 }
+                let held = self.listed.as_ref().and_then(|listed| listed.get(&hash_of(name)));
+                if let Some(listed) = held.filter(|listed| Some(listed.meta) == meta) {
+                    add_listed(&mut index, listed, &own, is_for_one);
+                    continue;
+                }
                 let was_unknown = std::mem::replace(&mut self.is_unknown, false);
+                let was_whole = std::mem::replace(&mut self.is_whole, true);
                 let request = self.request(name);
                 self.is_later_unknown |= std::mem::replace(&mut self.is_unknown, was_unknown);
+                let is_read = std::mem::replace(&mut self.is_whole, was_whole);
+                self.is_later_unread |= !is_read;
+                self.is_whole &= is_read;
                 let Some(request) = request else {
                     continue;
                 };
-                for key in self.keys(&request).iter().flatten() {
-                    if !is_for_one && !index.contains_key(key) {
-                        index.insert(key.clone(), Later::default());
-                    }
-                    let Some(later) = index.get_mut(key) else {
-                        continue;
-                    };
-                    later.any = std::mem::take(&mut later.any).max(own.clone());
-                    if !request.read_only {
-                        later.asking = later.asking.take().max(Some(own.clone()));
-                    }
+                let documents = self.keys(&request).iter().copied().flatten().collect();
+                let listed = Listed { meta: meta.unwrap_or_default(), documents, read_only: request.read_only };
+                add_listed(&mut index, &listed, &own, is_for_one);
+                let is_lasting = is_read && listed.meta.is_settled() && request.keys.get().is_some();
+                if let Some(held) = self.listed.as_mut().filter(|_| is_lasting) {
+                    held.insert(hash_of(name), listed);
                 }
             }
             self.opened = opened;

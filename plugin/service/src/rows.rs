@@ -13,7 +13,9 @@ use std::sync::Arc;
 
 use crate::order;
 use crate::pyvalue::{Value, codes};
-use crate::waiting::{Files, Meta, Project, Reader, Seen, Standing, beside, hash_of, now_seconds, read_title, stem_of};
+use crate::waiting::{
+    Files, Listed, Meta, Project, Reader, Seen, Standing, beside, hash_of, now_seconds, read_title, stem_of,
+};
 
 /// How much later than its file's time the time an answer names can be, as
 /// where two clocks differ.
@@ -49,7 +51,8 @@ pub struct Rows {
     pub answered: usize,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+/// How a review stands. A newer request only moves one towards the last.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
 enum Stand {
     /// A request that is still being written, or no review to answer.
     Nothing,
@@ -123,21 +126,26 @@ impl Held {
             review.watch(opened, reader);
         }
         review.note_unread(reader);
-        let is_over = |held: &Self| held.stand == Stand::Over;
+        let Some(last) = last.filter(|last| last.stand != Stand::Nothing) else {
+            return review;
+        };
         let lacks_later = reader.asks_later && reader.is_later_unknown;
-        match last.filter(|last| last.stand != Stand::Nothing) {
-            Some(last) if reader.is_unknown || lacks_later && is_over(&last) => {
-                Self { print: 0, files: review.files, pages: review.pages, ..last }
+        let mut is_unknown = reader.is_unknown || lacks_later && last.stand > review.stand;
+        if !is_unknown && review.stand == Stand::Over {
+            if last.stand == Stand::Over {
+                review.row = last.row;
+                return review;
             }
-            Some(last) if is_over(&last) && is_over(&review) => Self { row: last.row, ..review },
-            _ => review,
+            review.read_row(reader, name, false);
+            is_unknown = reader.is_unknown;
         }
+        if is_unknown { Self { print: 0, files: review.files, pages: review.pages, ..last } } else { review }
     }
 
     /// Has the review judged again at the next look where a file it was judged by
     /// could not be read, or is so new that a later change may not show.
     fn note_unread(&mut self, reader: &Reader) {
-        let is_unread = !reader.is_whole || reader.is_unknown || reader.asks_later && reader.is_later_unknown;
+        let is_unread = !reader.is_whole || reader.is_unknown || reader.asks_later && reader.is_later_unread;
         if is_unread || reader.is_recent {
             self.print = 0;
         }
@@ -181,6 +189,8 @@ pub struct RowList {
     /// Stands for the request files, 0 when one of them is so new that a later
     /// change may not show.
     requests: u64,
+    /// The newer requests that an answered review was held against.
+    listed: HashMap<u64, Listed>,
     /// The review folder as it was before it was listed, None when it is to be
     /// listed again.
     folder: Option<Seen>,
@@ -226,25 +236,37 @@ impl RowList {
         let names = found.iter().map(|(name, meta, _)| (name, meta)).collect::<Vec<_>>();
         // Where the documents of some requests are hangs on Obsidian's folder.
         let requests = if is_settled { hash_of((names, reader.obsidian_root())) } else { 0 };
-        let are_same = mem::replace(&mut self.requests, requests) == requests && is_settled;
+        let mut are_same = mem::replace(&mut self.requests, requests) == requests && is_settled;
         let mut former: HashMap<u64, Held> =
             mem::take(&mut self.held).into_iter().map(|held| (held.key, held)).collect();
-        self.held.reserve_exact(found.len());
+        let mut lasts: Vec<(Option<Held>, bool)> = Vec::with_capacity(found.len());
         for &(name, _, print) in &found {
-            let key = hash_of(name);
-            let is_same = |held: &Held| {
-                held.print == print
-                    && now < held.ends
-                    && (are_same || !held.hangs)
-                    && held.files.iter().chain(&held.pages).all(Seen::is_same)
-            };
-            let review = match former.remove(&key) {
-                Some(last) if is_same(&last) => last,
-                last => Held::judge(&mut reader, name, (key, print), last),
+            let last = former.remove(&hash_of(name));
+            let is_same = last.as_ref().is_some_and(|last| {
+                last.print == print && now < last.ends && last.files.iter().chain(&last.pages).all(Seen::is_same)
+            });
+            // The listing can be older than the request, the first file that was looked at.
+            let request = last.as_ref().filter(|_| !is_same).and_then(|last| last.files.first());
+            if request.is_some_and(|request| !request.is_unchanged()) {
+                are_same = false;
+                self.listed.remove(&hash_of(name));
+            }
+            lasts.push((last, is_same));
+        }
+        if self.listed.len() > found.len() {
+            self.listed.clear();
+        }
+        reader.listed = Some(mem::take(&mut self.listed));
+        self.held.reserve_exact(found.len());
+        for (&(name, _, print), (last, is_same)) in found.iter().zip(lasts) {
+            let review = match last {
+                Some(last) if is_same && (are_same || !last.hangs) => last,
+                last => Held::judge(&mut reader, name, (hash_of(name), print), last),
             };
             self.held.push(review);
         }
 
+        self.listed = reader.listed.take().unwrap_or_default();
         let mut over: Vec<(f64, usize)> = Vec::new();
         for (at, _) in self.held.iter().enumerate().filter(|(_, review)| review.stand == Stand::Over) {
             let written = reader.last_answer_file(found[at].0).filter(|written| written + CLOCK_SLACK >= now - window);
@@ -284,5 +306,51 @@ impl RowList {
         self.until = ends.fold(f64::INFINITY, f64::min);
         self.rows = Arc::new(Rows { waiting, ended, answered: of(Stand::Answered).count() });
         self.folder = self.held.iter().all(|review| review.print != 0).then_some(folder);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use std::fs;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    use super::*;
+    use crate::waiting::tests::{PAGE, make_vault, write};
+
+    /// While another program holds a file that a review hangs on, the review
+    /// stands as it did.
+    #[test]
+    fn a_review_that_hangs_on_a_held_file_stands_as_it_did() {
+        let vault = make_vault("rows");
+        let hold = |name: &str| fs::OpenOptions::new().read(true).share_mode(0).open(vault.join(name)).unwrap();
+        let ask = |id: &str, files: &str| {
+            let text = format!(r#"{{"id": "{id}", "surface": "web", "revisable": true, "files": [{files}]}}"#);
+            write(&vault, &format!("tmp/review/{id}.request.json"), &text);
+        };
+        let (first, newer) = ("20261110T090000-abc001", "20261110T090100-abc002");
+        let mut list = RowList::default();
+        let mut read = || {
+            list.read(&mut Project::open(&vault), 1e6, 10);
+            (list.rows.waiting.len(), list.rows.answered, list.rows.ended.len())
+        };
+        write(&vault, "specs/b.html", PAGE);
+        ask(first, r#"{"file": "specs/a.md"}, {"file": "specs/b.html"}"#);
+        ask(newer, r#"{"file": "specs/b.html"}"#);
+        let verdict = format!(r#"{{"id": "{first}", "verdict": "approved"}}"#);
+        write(&vault, &format!("tmp/review/{first}.verdict.json"), &verdict);
+        assert_eq!(read(), (1, 1, 0), "the newer review holds the question");
+        let held = hold(&format!("tmp/review/{newer}.request.json"));
+        write(&vault, &format!("tmp/review/{first}.verdict.taken"), "");
+        assert_eq!(read(), (1, 1, 0), "the newer request is held");
+        drop(held);
+
+        let answer = format!("tmp/review/{newer}.verdict.json");
+        write(&vault, &answer, &format!(r#"{{"id": "{newer}", "verdict": "approved"}}"#));
+        write(&vault, &format!("tmp/review/{newer}.closed"), "");
+        let held = hold(&answer);
+        assert_eq!(read(), (1, 1, 0), "the answer is held");
+        drop(held);
+        assert_eq!(read(), (0, 1, 1));
+        fs::remove_dir_all(vault.parent().unwrap()).unwrap();
     }
 }
