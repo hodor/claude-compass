@@ -3,6 +3,7 @@
 //! words of the page that `reload` makes. A slow read of the project holds up
 //! none of them, and one that is slow itself ends its own connection alone.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
@@ -12,12 +13,13 @@ use mio::{Token, Waker};
 use crate::fault::{self, Context, Progress};
 use crate::project::{Done, Reply, STACK, next_serial};
 
-/// The most reads over their limit that a project may have when another starts.
+/// The most reads of one file over their limit when another of it starts.
 const STALLED: usize = 8;
 
 /// Whom a read is for.
-#[derive(Clone, Copy)]
 pub struct For {
+    /// The file it reads.
+    pub path: PathBuf,
     pub port: u16,
     pub token: Token,
     /// The longest the read may take.
@@ -26,8 +28,8 @@ pub struct For {
 
 struct Reading {
     serial: u64,
-    /// The port of its project, None once that was released.
-    port: Option<u16>,
+    path: PathBuf,
+    port: u16,
     /// The connection that waits for it, if one still does.
     token: Option<Token>,
     limit: Duration,
@@ -39,7 +41,7 @@ pub struct Apart(Vec<Reading>);
 
 impl Apart {
     /// Runs `read` for `whom`, a panic of it told as `context` says. False when
-    /// it cannot be started, or too many reads of the project are stuck.
+    /// it cannot be started, or too many reads of its file are stuck.
     pub fn start(
         &mut self,
         whom: For,
@@ -48,8 +50,8 @@ impl Apart {
         replies: &Sender<Reply>,
         waker: &Arc<Waker>,
     ) -> bool {
-        let For { port, token, limit } = whom;
-        let is_stalled = |held: &&Reading| held.port == Some(port) && held.time_left().is_zero();
+        let For { path, port, token, limit } = whom;
+        let is_stalled = |held: &&Reading| held.path == path && held.time_left().is_zero();
         if self.0.iter().filter(is_stalled).count() >= STALLED {
             return false;
         }
@@ -66,7 +68,7 @@ impl Apart {
             }),
         );
         match spawned {
-            Ok(_) => self.0.push(Reading { serial, port: Some(port), token: Some(token), limit, progress }),
+            Ok(_) => self.0.push(Reading { serial, path, port, token: Some(token), limit, progress }),
             Err(error) => fault::report(&format!("apart: {error}")),
         }
         self.0.last().is_some_and(|last| last.serial == serial)
@@ -90,15 +92,9 @@ impl Apart {
         over.filter_map(|reading| reading.token.take()).collect()
     }
 
-    /// Lets go of the reads of the project on `port`, which is released, and
-    /// takes the connections that wait for one.
-    pub fn release(&mut self, port: u16) -> Vec<Token> {
-        let own = self.0.iter_mut().filter(|reading| reading.port == Some(port));
-        own.filter_map(|reading| {
-            reading.port = None;
-            reading.token.take()
-        })
-        .collect()
+    /// Takes the connections that wait for a read of the project on `port`.
+    pub fn take_waiting(&mut self, port: u16) -> Vec<Token> {
+        self.0.iter_mut().filter(|reading| reading.port == port).filter_map(|reading| reading.token.take()).collect()
     }
 }
 
