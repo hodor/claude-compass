@@ -795,7 +795,7 @@ impl Server {
     fn read_part(&mut self, token: Token, port: u16, mut part: FilePart) {
         let vault = self.projects.get(&port).map(|project| project.shared.vault.clone());
         let is_started = vault.is_some_and(|vault| {
-            let path = part.path().to_path_buf();
+            let path = Some(part.path().to_path_buf());
             let read = Box::new(move || Done::Part(part.read_next().is_ok().then_some(part)));
             let whom = For { path, port, token, limit: PAGE_LIMIT };
             self.apart.start(whom, Context::Project(vault), read, &self.reply_sender, &self.waker)
@@ -1116,6 +1116,9 @@ impl Server {
                 {
                     self.close(token);
                 }
+                for token in self.apart.start_waiting(&self.reply_sender, &self.waker) {
+                    self.close(token);
+                }
             } else {
                 let project = self.projects.get_mut(&port);
                 let Some((project, ended)) = project.and_then(|project| {
@@ -1241,7 +1244,7 @@ impl Server {
     /// words of `assets`.
     fn send_reload(&mut self, token: Token, port: u16, assets: Arc<Assets>, refused: u32) {
         let read = Box::new(move || Done::Answer(reload::build(&assets, refused)));
-        let whom = For { path: reload::WORDS.into(), port, token, limit: READ_LIMIT };
+        let whom = For { path: None, port, token, limit: READ_LIMIT };
         if !self.apart.start(whom, Context::Service, read, &self.reply_sender, &self.waker) {
             self.reply(token, reload::build_bare(refused));
         }
@@ -1708,7 +1711,7 @@ impl Server {
         }
         let mut waiting = project.worker.take_waiting();
         waiting.append(&mut self.posts.take_waiting(port));
-        waiting.append(&mut self.apart.take_waiting(port));
+        waiting.append(&mut self.apart.release(port));
         for token in waiting {
             if self.navigates(token) {
                 let (assets, refused) = (Arc::clone(&project.shared.assets), project.worker.count_refusal());
@@ -1954,6 +1957,7 @@ impl Server {
                 && self.projects.is_empty()
                 && !self.attaches.is_waiting()
                 && !self.posts.is_busy()
+                && self.apart.time_left().is_none()
                 && self.pending.is_empty()
                 && !self.main_page.holds()
             {

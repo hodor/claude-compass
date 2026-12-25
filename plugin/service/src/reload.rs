@@ -5,8 +5,6 @@ use crate::assets::Assets;
 use crate::pyvalue;
 use crate::server::Answer;
 
-/// The file of the asset folder that holds the words of the page.
-pub const WORDS: &str = "words.json";
 /// The most seconds after which the page loads again.
 const LATEST: u64 = 30;
 
@@ -18,7 +16,7 @@ fn wait_after(refused: u32) -> u64 {
 
 /// The page in the words of `assets`, whose folder is read.
 pub fn build(assets: &Assets, refused: u32) -> Answer {
-    let text = assets.open().and_then(|folder| folder.read(WORDS)).ok();
+    let text = assets.open().and_then(|folder| folder.read("words.json")).ok();
     let words = text.and_then(|bytes| String::from_utf8(bytes).ok()).and_then(|text| pyvalue::loads(&text));
     let word = |name| words.as_ref()?.get("unreachable")?.get(name)?.as_str();
     format(word("title").unwrap_or_default(), word("text").unwrap_or_default(), refused)
