@@ -9,14 +9,13 @@ use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use mio::Waker;
 
 use crate::fault::{self, Context};
+use crate::queue::Sender;
 
 /// How long after a watched folder is lost it is watched again, as
 /// `REWATCH_SECONDS` of `reviewserve.py`.
@@ -223,7 +222,7 @@ struct Ask {
     index: usize,
     /// Set once its watch was removed.
     cancelled: Arc<AtomicBool>,
-    reply: SyncSender<io::Result<()>>,
+    reply: Sender<io::Result<()>>,
 }
 
 /// The watches that wait, by the folder that is being asked.
@@ -250,13 +249,17 @@ impl Asking {
             return Err(io::Error::other("too many folders do not answer"));
         }
         let (asking, path) = (self.clone(), folder.to_path_buf());
-        thread::Builder::new().name(name.into()).stack_size(128 * 1024).spawn(move || {
-            #[cfg(test)]
-            while path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(UNANSWERING)) {
-                thread::park();
-            }
-            answer(&path, asking);
-        })?;
+        fault::spawn(
+            name,
+            128 * 1024,
+            Box::new(move || {
+                #[cfg(test)]
+                while path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(UNANSWERING)) {
+                    std::thread::park();
+                }
+                answer(&path, asking);
+            }),
+        )?;
         folders.insert(folder.to_path_buf(), vec![ask]);
         Ok(())
     }
@@ -287,15 +290,13 @@ mod windows {
     use std::ptr::{null, null_mut};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
-    use std::thread::{self, JoinHandle};
+    use std::thread::JoinHandle;
     use std::time::Instant;
 
     use mio::Waker;
 
-    #[cfg(test)]
-    use super::ADD_WAIT;
     use super::{Ask, Asking, Change, Context, fault};
+    use crate::queue::{Nothing, Receiver, Sender, channel};
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
@@ -317,7 +318,7 @@ mod windows {
             index: usize,
             folder: io::Result<Folder>,
             cancelled: Arc<AtomicBool>,
-            reply: SyncSender<io::Result<()>>,
+            reply: Sender<io::Result<()>>,
         },
         Remove {
             index: usize,
@@ -414,10 +415,11 @@ mod windows {
             let (change_queue, changes) = channel();
             let gone = Arc::new(AtomicBool::new(false));
             let ended = Arc::clone(&gone);
-            let thread = thread::Builder::new()
-                .name("watch".into())
-                .stack_size(128 * 1024)
-                .spawn(move || serve(port as HANDLE, command_queue, change_queue, waker, &ended))?;
+            let thread = fault::spawn(
+                "watch",
+                128 * 1024,
+                Box::new(move || serve(port as HANDLE, command_queue, change_queue, waker, &ended)),
+            )?;
             let (asked, asking) = (HashMap::new(), Asking::default());
             Ok(Self { port, commands, changes, thread: Some(thread), asked, asking, gone })
         }
@@ -443,8 +445,8 @@ mod windows {
 
         /// Has `folder` opened and its watch put in place.
         fn ask(&self, index: usize, folder: &Path, cancelled: Arc<AtomicBool>, by: Instant) -> io::Result<()> {
-            // The thread's send succeeds only while this call waits for it.
-            let (reply, answer) = sync_channel(0);
+            // The thread's send succeeds only if this call takes what it sends.
+            let (reply, answer) = channel();
             let (commands, port) = (self.commands.clone(), self.port);
             self.asking.put(folder, Ask { index, cancelled, reply }, "open", move |path, asking| {
                 let mut opened = Some(Folder::open(path));
@@ -456,16 +458,11 @@ mod windows {
                     }
                 }
             })?;
-            match answer.recv_timeout(by.saturating_duration_since(Instant::now())) {
+            match answer.take_by(by) {
                 Ok(done) => done,
-                Err(RecvTimeoutError::Timeout) => Ok(()),
-                Err(RecvTimeoutError::Disconnected) => Err(io::Error::other("the watch thread is gone")),
+                Err(Nothing::Yet) => Ok(()),
+                Err(Nothing::More) => Err(io::Error::other("the watch thread is gone")),
             }
-        }
-
-        #[cfg(test)]
-        pub fn add(&mut self, index: usize, folder: &Path) -> io::Result<()> {
-            self.add_by(index, folder, Instant::now() + ADD_WAIT)
         }
 
         /// Stops the watch of `index` and closes its folder handle.
@@ -692,31 +689,35 @@ mod windows {
 /// inotify on Linux and FSEvents on macOS, through the `notify` crate. A folder
 /// is watched by its resolved path, which is the path the system's events name,
 /// so a folder held by two paths has one system watch. A thread of its own
-/// resolves each folder, so one that does not answer holds up no other.
+/// resolves each folder, so one that does not answer holds up no other, and one
+/// thread looks at the folders that events name, so `notify`'s thread waits on
+/// none.
 #[cfg(not(windows))]
 mod portable {
     use std::collections::HashMap;
+    use std::collections::hash_map::Entry;
     use std::io;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, channel, sync_channel};
     use std::sync::{Arc, Mutex};
-    use std::thread::{self, JoinHandle};
+    use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
     use mio::Waker;
 
     use super::{ADD_WAIT, Ask, Asking, Change, Context, fault, lock};
+    use crate::queue::{Nothing, Receiver, Sender, channel};
     use notify::event::ModifyKind;
     use notify::{EventHandler, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 
-    /// How long a call to the system's watcher may take before the watcher
-    /// counts as gone. `notify` waits for its own thread without a limit, and
-    /// FSEvents stops the one stream of all folders while it adds or removes
-    /// one, so a call that hangs leaves folders unwatched.
+    /// How long a call to the system's watcher, or a look at a folder, may take
+    /// before the watcher counts as gone. `notify` waits for its own thread
+    /// without a limit, and FSEvents stops the one stream of all folders while
+    /// it adds or removes one, so a call that hangs leaves folders unwatched; a
+    /// look that hangs holds up the news that waits for the looking thread.
     const STUCK: Duration = Duration::from_secs(5);
 
-    /// Since when the call to the system's watcher that runs has run.
+    /// Since when a call or a look that runs has run.
     type Calling = Arc<Mutex<Option<Instant>>>;
 
     /// The path the system's events name `folder` by.
@@ -735,89 +736,191 @@ mod portable {
             index: usize,
             folder: io::Result<PathBuf>,
             cancelled: Arc<AtomicBool>,
-            reply: SyncSender<io::Result<()>>,
+            reply: Sender<io::Result<()>>,
         },
         Remove {
             index: usize,
-            done: SyncSender<()>,
+            done: Sender<()>,
         },
         Stop,
     }
 
-    /// What the system watcher's events go to. It is owned by the system
-    /// watcher, so it is dropped when that watcher ends, on Linux also when the
-    /// watcher's thread ends.
-    struct Teller {
+    /// What news of a path says to the watches. `notify`'s thread tells it, or
+    /// the looking thread when a folder has to be looked at.
+    #[derive(Clone)]
+    struct Reader {
         known: Known,
         changes: Sender<(usize, Change)>,
         waker: Arc<Waker>,
-        gone: Arc<AtomicBool>,
         /// Whether one event can tell of several changes of a path, as the
         /// flags of FSEvents do.
         merged: bool,
+        /// Since when the look that runs has run.
+        looking: Calling,
+    }
+
+    impl Reader {
+        /// Tells what an event of `path` says, `ends` when it can end the path
+        /// and `watched` when the path is a watched folder.
+        fn tell(&self, path: &Path, ends: bool, watched: bool) {
+            // The folder itself is over, and the folders under it went with it.
+            // Where the flags are merged, a removal or a rename can be told of a
+            // folder that is there again. A folder is looked at with no lock
+            // held.
+            let over = watched && ((ends && !self.merged) || !self.is_there(path));
+            // The folder is there, and one held under it may not be.
+            let under: Vec<PathBuf> = if watched && ends && !over {
+                lock(&self.known).keys().filter(|folder| folder.starts_with(path)).cloned().collect()
+            } else {
+                Vec::new()
+            };
+            let looked: Vec<(bool, PathBuf)> =
+                under.into_iter().map(|folder| (self.is_there(&folder), folder)).collect();
+            let mut known = lock(&self.known);
+            if over {
+                known.retain(|folder, indexes| {
+                    let gone = folder.starts_with(path);
+                    if gone {
+                        for &index in indexes.iter() {
+                            let _ = self.changes.send((index, Change::Lost));
+                        }
+                    }
+                    !gone
+                });
+            }
+            for (there, folder) in looked {
+                if there {
+                    for &index in known.get(&folder).into_iter().flatten() {
+                        let _ = self.changes.send((index, Change::File(String::new())));
+                    }
+                } else {
+                    for index in known.remove(&folder).unwrap_or_default() {
+                        let _ = self.changes.send((index, Change::Lost));
+                    }
+                }
+            }
+            let indexes = path.parent().and_then(|folder| known.get(folder));
+            if let (Some(indexes), Some(name)) = (indexes, path.file_name()) {
+                let name = name.to_string_lossy();
+                fault::inject::at_change(&name);
+                for &index in indexes {
+                    let _ = self.changes.send((index, Change::File(name.clone().into_owned())));
+                }
+            }
+        }
+
+        /// Whether `folder` is there. A folder that does not answer holds this
+        /// up, so it runs under the time limit.
+        fn is_there(&self, folder: &Path) -> bool {
+            *lock(&self.looking) = Some(Instant::now());
+            // The loop wakes and learns when this look counts as hung.
+            let _ = self.waker.wake();
+            #[cfg(all(test, target_os = "linux"))]
+            hang_on(folder, UNLOOKABLE);
+            let there = folder.is_dir();
+            *lock(&self.looking) = None;
+            there
+        }
+    }
+
+    /// News of a path that waits for the looking thread.
+    struct Look {
+        path: PathBuf,
+        ends: bool,
+        /// The watched folders this news is of.
+        folders: Vec<PathBuf>,
+    }
+
+    /// How much news of each folder waits for the looking thread.
+    type Waiting = Arc<Mutex<HashMap<PathBuf, usize>>>;
+
+    /// What the system watcher's events go to. It is owned by the system
+    /// watcher, so it is dropped when that watcher ends, on Linux also when the
+    /// watcher's thread ends. It runs on that thread, which `notify` waits for,
+    /// so it looks at no folder: news that takes a look, and the news of its
+    /// folders that follows, goes to the looking thread in its order.
+    struct Teller {
+        reader: Reader,
+        looks: Sender<Look>,
+        waiting: Waiting,
+        gone: Arc<AtomicBool>,
     }
 
     impl Teller {
+        /// Starts the looking thread, which ends after the teller.
+        fn new(reader: Reader, gone: Arc<AtomicBool>) -> io::Result<Self> {
+            let (looks, queued) = channel::<Look>();
+            let waiting = Waiting::default();
+            let (looker, told) = (reader.clone(), Arc::clone(&waiting));
+            fault::spawn(
+                "look",
+                fault::WIDE_STACK,
+                Box::new(move || {
+                    for Look { path, ends, folders } in queued.iter() {
+                        let tell = || {
+                            let watched = lock(&looker.known).contains_key(&path);
+                            looker.tell(&path, ends, watched);
+                        };
+                        if fault::guard(Context::Service, tell).is_none() {
+                            tell_any_file(&looker.known, &looker.changes, None);
+                        }
+                        let mut waiting = lock(&told);
+                        for folder in folders {
+                            if let Entry::Occupied(mut count) = waiting.entry(folder) {
+                                *count.get_mut() -= 1;
+                                if *count.get() == 0 {
+                                    count.remove();
+                                }
+                            }
+                        }
+                        drop(waiting);
+                        let _ = looker.waker.wake();
+                    }
+                }),
+            )?;
+            Ok(Self { reader, looks, waiting, gone })
+        }
+
         fn tell(&self, event: &notify::Event) {
             if event.need_rescan() {
                 // The system dropped records: any watched folder may have
                 // changed. `notify` passes on no FSEvents record of an overflow
                 // that names a parent of the watched folders.
-                tell_any_file(&self.known, &self.changes, None);
+                tell_any_file(&self.reader.known, &self.reader.changes, None);
                 // inotify may have dropped the end of a folder, so each is
                 // watched anew.
-                if !self.merged {
-                    for index in lock(&self.known).drain().flat_map(|(_, indexes)| indexes) {
-                        let _ = self.changes.send((index, Change::Lost));
+                if !self.reader.merged {
+                    for index in lock(&self.reader.known).drain().flat_map(|(_, indexes)| indexes) {
+                        let _ = self.reader.changes.send((index, Change::Lost));
                     }
                 }
             }
             let renamed = matches!(event.kind, EventKind::Modify(ModifyKind::Name(_)));
             let ends = event.kind.is_remove() || renamed;
             for path in &event.paths {
-                let watched = lock(&self.known).contains_key(path);
-                // The folder itself is over, and the folders under it went with
-                // it. Where the flags are merged, a removal or a rename can be
-                // told of a folder that is there again. A folder that does not
-                // answer is looked at with no lock held.
-                let over = watched && ((ends && !self.merged) || !path.is_dir());
-                // The folder is there, and one held under it may not be.
-                let under: Vec<PathBuf> = if watched && ends && !over {
-                    lock(&self.known).keys().filter(|folder| folder.starts_with(path)).cloned().collect()
+                let known = lock(&self.reader.known);
+                let watched = known.contains_key(path);
+                // The watched folders this news is of: the path with those
+                // under it, and the folder it is in.
+                let mut folders: Vec<PathBuf> = if watched {
+                    known.keys().filter(|folder| folder.starts_with(path)).cloned().collect()
                 } else {
                     Vec::new()
                 };
-                let looked: Vec<(bool, PathBuf)> = under.into_iter().map(|folder| (folder.is_dir(), folder)).collect();
-                let mut known = lock(&self.known);
-                if over {
-                    known.retain(|folder, indexes| {
-                        let gone = folder.starts_with(path);
-                        if gone {
-                            for &index in indexes.iter() {
-                                let _ = self.changes.send((index, Change::Lost));
-                            }
-                        }
-                        !gone
-                    });
-                }
-                for (there, folder) in looked {
-                    if there {
-                        for &index in known.get(&folder).into_iter().flatten() {
-                            let _ = self.changes.send((index, Change::File(String::new())));
-                        }
-                    } else {
-                        for index in known.remove(&folder).unwrap_or_default() {
-                            let _ = self.changes.send((index, Change::Lost));
-                        }
+                folders.extend(path.parent().filter(|folder| known.contains_key(*folder)).map(Path::to_path_buf));
+                drop(known);
+                // A watched folder is looked at unless the event alone says
+                // that it is over.
+                let look = watched && (self.reader.merged || !ends);
+                let mut waiting = lock(&self.waiting);
+                if look || folders.iter().any(|folder| waiting.contains_key(folder)) {
+                    for folder in &folders {
+                        *waiting.entry(folder.clone()).or_default() += 1;
                     }
-                }
-                let indexes = path.parent().and_then(|folder| known.get(folder));
-                if let (Some(indexes), Some(name)) = (indexes, path.file_name()) {
-                    let name = name.to_string_lossy();
-                    fault::inject::at_change(&name);
-                    for &index in indexes {
-                        let _ = self.changes.send((index, Change::File(name.clone().into_owned())));
-                    }
+                    let _ = self.looks.send(Look { path: path.clone(), ends, folders });
+                } else {
+                    drop(waiting);
+                    self.reader.tell(path, ends, watched);
                 }
             }
         }
@@ -831,14 +934,14 @@ mod portable {
             }
             #[cfg(all(test, target_os = "linux"))]
             if event.paths.iter().any(|path| path.ends_with(DEADLY)) {
-                *lock(&DIED_ON) = thread::current().name().map(str::to_string);
+                *lock(&DIED_ON) = std::thread::current().name().map(str::to_string);
                 panic!("the test ends notify's thread");
             }
             if fault::guard(Context::Service, || self.tell(&event)).is_none() {
                 // The event is half told: any watched folder may have changed.
-                tell_any_file(&self.known, &self.changes, None);
+                tell_any_file(&self.reader.known, &self.reader.changes, None);
             }
-            let _ = self.waker.wake();
+            let _ = self.reader.waker.wake();
         }
     }
 
@@ -846,7 +949,7 @@ mod portable {
         /// Nothing is watched any more.
         fn drop(&mut self) {
             self.gone.store(true, Ordering::Release);
-            let _ = self.waker.wake();
+            let _ = self.reader.waker.wake();
         }
     }
 
@@ -855,11 +958,14 @@ mod portable {
     pub const NEVER_WATCHED: &str = "watch-never-returns";
     #[cfg(all(test, target_os = "linux"))]
     pub const NEVER_UNWATCHED: &str = "removal-never-returns";
+    /// A folder that a look never returns from in a test build.
+    #[cfg(all(test, target_os = "linux"))]
+    pub const UNLOOKABLE: &str = "look-never-returns";
 
     #[cfg(all(test, target_os = "linux"))]
     fn hang_on(folder: &Path, name: &str) {
         while folder.ends_with(name) {
-            thread::park();
+            std::thread::park();
         }
     }
 
@@ -990,7 +1096,7 @@ mod portable {
         /// Does `commands` in their order until told to stop or the system's
         /// watcher stops running.
         fn serve(&mut self, commands: &Receiver<Command>) {
-            for command in commands {
+            for command in commands.iter() {
                 match command {
                     Command::Add { index, folder, cancelled, reply } => {
                         let wanted = !cancelled.load(Ordering::Acquire);
@@ -1029,6 +1135,7 @@ mod portable {
         asked: HashMap<usize, Arc<AtomicBool>>,
         pub(super) asking: Asking,
         calling: Calling,
+        looking: Calling,
     }
 
     impl Drop for Watcher {
@@ -1045,29 +1152,35 @@ mod portable {
             let gone = Arc::new(AtomicBool::new(false));
             let (queue, changes) = channel();
             let (commands, command_queue) = channel();
-            let teller = Teller {
+            let looking = Calling::default();
+            let reader = Reader {
                 known: Arc::clone(&known),
                 changes: queue.clone(),
                 waker: Arc::clone(&waker),
-                gone: Arc::clone(&gone),
                 merged: cfg!(target_os = "macos"),
+                looking: Arc::clone(&looking),
             };
+            let teller = Teller::new(reader, Arc::clone(&gone))?;
             let ended = Arc::clone(&gone);
             let inner = notify::recommended_watcher(teller).map_err(io::Error::other)?;
             let (placed, calling) = (HashMap::new(), Calling::default());
             let timer = Arc::clone(&calling);
             let mut system = System { inner, known, placed, changes: queue, waker, stopped: false, calling: timer };
-            let thread = thread::Builder::new().name("watch".into()).spawn(move || {
-                fault::guard(Context::Service, || system.serve(&command_queue));
-                // A command sent from here on fails, so its sender knows.
-                drop(command_queue);
-                ended.store(true, Ordering::Release);
-                let _ = system.waker.wake();
-                // `notify` panics on dropping a watcher whose own thread died.
-                fault::guard(Context::Service, move || drop(system));
-            })?;
+            let thread = fault::spawn(
+                "watch",
+                fault::WIDE_STACK,
+                Box::new(move || {
+                    fault::guard(Context::Service, || system.serve(&command_queue));
+                    // A command sent from here on fails, so its sender knows.
+                    drop(command_queue);
+                    ended.store(true, Ordering::Release);
+                    let _ = system.waker.wake();
+                    // `notify` panics on dropping a watcher whose own thread died.
+                    fault::guard(Context::Service, move || drop(system));
+                }),
+            )?;
             let (asked, asking) = (HashMap::new(), Asking::default());
-            Ok(Self { commands, changes, thread, gone, late: None, asked, asking, calling })
+            Ok(Self { commands, changes, thread, gone, late: None, asked, asking, calling, looking })
         }
 
         /// Watches `folder`, and waits until `by` at most for the watch to be in
@@ -1086,8 +1199,8 @@ mod portable {
 
         /// Has `folder` resolved and its watch put in place.
         fn ask(&self, index: usize, folder: &Path, cancelled: Arc<AtomicBool>, by: Instant) -> io::Result<()> {
-            // The watch thread's send succeeds only while this call waits for it.
-            let (reply, answer) = sync_channel(0);
+            // The watch thread's send succeeds only if this call takes what it sends.
+            let (reply, answer) = channel();
             let commands = self.commands.clone();
             self.asking.put(folder, Ask { index, cancelled, reply }, "resolve", move |path, asking| {
                 let found = resolve(path);
@@ -1099,16 +1212,11 @@ mod portable {
                     let _ = commands.send(Command::Add { index, folder, cancelled, reply });
                 }
             })?;
-            match answer.recv_timeout(by.saturating_duration_since(Instant::now())) {
+            match answer.take_by(by) {
                 Ok(done) => done,
-                Err(RecvTimeoutError::Timeout) => Ok(()),
-                Err(RecvTimeoutError::Disconnected) => Err(io::Error::other("the watch thread is gone")),
+                Err(Nothing::Yet) => Ok(()),
+                Err(Nothing::More) => Err(io::Error::other("the watch thread is gone")),
             }
-        }
-
-        #[cfg(test)]
-        pub fn add(&mut self, index: usize, folder: &Path) -> io::Result<()> {
-            self.add_by(index, folder, Instant::now() + ADD_WAIT)
         }
 
         /// Stops the watch of `index`. On macOS, where that starts the one
@@ -1119,12 +1227,12 @@ mod portable {
             if let Some(cancelled) = self.asked.remove(&index) {
                 cancelled.store(true, Ordering::Release);
             }
-            let (done, ended) = sync_channel(1);
+            let (done, ended) = channel();
             if self.commands.send(Command::Remove { index, done }).is_err() || !cfg!(target_os = "macos") {
                 return;
             }
-            let busy = self.late.take().is_some_and(|late| late.try_recv() == Err(TryRecvError::Empty));
-            if busy || ended.recv_timeout(ADD_WAIT) == Err(RecvTimeoutError::Timeout) {
+            let busy = self.late.take().is_some_and(|late| late.try_recv() == Err(Nothing::Yet));
+            if busy || ended.recv_by(Instant::now() + ADD_WAIT) == Err(Nothing::Yet) {
                 self.late = Some(ended);
             }
         }
@@ -1134,16 +1242,17 @@ mod portable {
         }
 
         /// Whether the watch thread or the system's watcher has ended, or a
-        /// call to the system's watcher has run past its time, so nothing is
-        /// watched any more.
+        /// call to the system's watcher or a look has run past its time, so the
+        /// watcher is of no more use.
         pub fn is_gone(&self) -> bool {
             let stuck = self.gives_up_at().is_some_and(|at| at <= Instant::now());
             stuck || self.gone.load(Ordering::Acquire) || self.thread.is_finished()
         }
 
-        /// When the call that runs counts as hung.
+        /// When the call or the look that runs counts as hung.
         pub fn gives_up_at(&self) -> Option<Instant> {
-            lock(&self.calling).map(|since| since + STUCK)
+            let running = [&self.calling, &self.looking].into_iter().filter_map(|since| *lock(since));
+            running.min().map(|since| since + STUCK)
         }
 
         /// The watches asked for and not removed.
@@ -1156,7 +1265,6 @@ mod portable {
     #[cfg(test)]
     mod tests {
         use std::fs;
-        use std::sync::mpsc::channel;
 
         use mio::{Poll, Token};
         use notify::event::{Flag, RemoveKind, RenameMode};
@@ -1179,11 +1287,13 @@ mod portable {
                 lock(&known).insert(folder.to_path_buf(), vec![index]);
             }
             let (changes, received) = channel();
-            let gone = Arc::default();
-            let mut teller = Teller { known: Arc::clone(&known), changes, waker, gone, merged };
+            let reader = Reader { known: Arc::clone(&known), changes, waker, merged, looking: Calling::default() };
+            let mut teller = Teller::new(reader, Arc::default()).unwrap();
             teller.handle_event(Ok(event));
+            // The looking thread then ends, and the changes with it.
+            drop(teller);
             let mut found: Vec<(usize, Option<String>)> = received
-                .try_iter()
+                .iter()
                 .map(|(index, change)| match change {
                     Change::File(name) => (index, Some(name)),
                     Change::Lost => (index, None),
@@ -1244,9 +1354,9 @@ mod tests {
 
     use mio::{Events, Poll, Token, Waker};
 
-    use super::{Change, FOLDERS_ASKED, Folders, REWATCH, UNANSWERING, Watcher, lock};
     #[cfg(target_os = "linux")]
-    use super::{Told, portable};
+    use super::{ADD_WAIT, Told, portable};
+    use super::{Change, FOLDERS_ASKED, Folders, REWATCH, UNANSWERING, Watcher, lock};
 
     struct Rig {
         poll: Poll,
@@ -1263,19 +1373,33 @@ mod tests {
             Self { poll, watcher: Watcher::new(waker).unwrap(), root }
         }
 
+        /// Watches `folder`, and returns once the watch is in place or refused.
+        fn add(&mut self, index: usize, folder: &Path) -> std::io::Result<()> {
+            self.watcher.add_by(index, folder, Instant::now() + LONG)
+        }
+
         fn folder(&self, name: &str) -> PathBuf {
             let folder = self.root.join(name);
             fs::create_dir_all(&folder).unwrap();
             folder
         }
 
-        /// The changes that arrive within `time`, the loop woken for each;
-        /// a lost watch reads as `None`.
-        fn collect(&mut self, time: Duration) -> Vec<(usize, Option<String>)> {
-            let end = Instant::now() + time;
+        /// The changes that arrive until each of `wanted` is among them, and for
+        /// `SHORT` after that, the loop woken for each; a lost watch reads as
+        /// `None`.
+        fn collect(&mut self, wanted: &[(usize, Option<&str>)]) -> Vec<(usize, Option<String>)> {
+            let mut end = Instant::now() + LONG;
+            let mut is_complete = false;
             let mut events = Events::with_capacity(8);
             let mut found = Vec::new();
-            while let Some(left) = end.checked_duration_since(Instant::now()) {
+            loop {
+                let is_wanted = |&(index, name): &(usize, Option<&str>)| has(&found, index, name);
+                if !is_complete && wanted.iter().all(is_wanted) {
+                    (is_complete, end) = (true, Instant::now() + SHORT);
+                }
+                let Some(left) = end.checked_duration_since(Instant::now()) else {
+                    return found;
+                };
                 self.poll.poll(&mut events, Some(left)).unwrap();
                 while let Some((index, change)) = self.watcher.next_change() {
                     found.push((
@@ -1287,7 +1411,6 @@ mod tests {
                     ));
                 }
             }
-            found
         }
 
         fn end(self) {
@@ -1295,14 +1418,21 @@ mod tests {
         }
     }
 
+    /// How long a change that must not come is listened for.
     const SHORT: Duration = Duration::from_millis(700);
+    /// The longest a computer under load takes for what must come.
+    const LONG: Duration = Duration::from_secs(30);
 
     fn write(folder: &Path, name: &str) {
         fs::write(folder.join(name), "x").unwrap();
     }
 
+    fn has(found: &[(usize, Option<String>)], index: usize, name: Option<&str>) -> bool {
+        found.iter().any(|(held, change)| *held == index && change.as_deref() == name)
+    }
+
     fn named(found: &[(usize, Option<String>)], index: usize, name: &str) -> bool {
-        found.iter().any(|(held, change)| *held == index && change.as_deref() == Some(name))
+        has(found, index, Some(name))
     }
 
     #[test]
@@ -1312,15 +1442,15 @@ mod tests {
         let root = std::env::temp_dir().join(format!("crs-watch-drop-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
         let mut watcher = Watcher::new(Arc::clone(&waker)).unwrap();
-        watcher.add(1, &root).unwrap();
+        watcher.add_by(1, &root, Instant::now() + LONG).unwrap();
         write(&root, "last.json");
         drop(watcher);
-        // The watch thread holds a share of the waker until it returns.
-        let end = Instant::now() + Duration::from_secs(5);
+        // Each thread of the watcher holds a share of the waker until it returns.
+        let end = Instant::now() + LONG;
         while Arc::strong_count(&waker) > 1 && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(Arc::strong_count(&waker), 1, "the watch thread still runs");
+        assert_eq!(Arc::strong_count(&waker), 1, "a thread of the watcher still runs");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1328,14 +1458,14 @@ mod tests {
     fn a_folder_that_cannot_be_watched_is_an_error_and_the_next_watch_works() {
         let mut rig = Rig::new("refused");
         let good = rig.folder("good");
-        assert!(rig.watcher.add(1, &rig.root.join("missing")).is_err(), "a missing folder");
+        assert!(rig.add(1, &rig.root.join("missing")).is_err(), "a missing folder");
         if cfg!(windows) {
             write(&rig.root, "plain.txt");
-            assert!(rig.watcher.add(1, &rig.root.join("plain.txt")).is_err(), "a file");
+            assert!(rig.add(1, &rig.root.join("plain.txt")).is_err(), "a file");
         }
-        rig.watcher.add(2, &good).unwrap();
+        rig.add(2, &good).unwrap();
         write(&good, "after.json");
-        let found = rig.collect(SHORT);
+        let found = rig.collect(&[(2, Some("after.json"))]);
         assert!(named(&found, 2, "after.json"), "{found:?}");
         assert!(found.iter().all(|(index, change)| *index == 2 && change.is_some()), "{found:?}");
         rig.end();
@@ -1345,11 +1475,11 @@ mod tests {
     fn each_change_is_reported_by_file_name_under_its_folder() {
         let mut rig = Rig::new("names");
         let (first, second) = (rig.folder("first"), rig.folder("jardim de verão"));
-        rig.watcher.add(1, &first).unwrap();
-        rig.watcher.add(2, &second).unwrap();
+        rig.add(1, &first).unwrap();
+        rig.add(2, &second).unwrap();
         write(&first, "a.json");
         write(&second, "verão.json");
-        let found = rig.collect(SHORT);
+        let found = rig.collect(&[(1, Some("a.json")), (2, Some("verão.json"))]);
         assert!(named(&found, 1, "a.json") && named(&found, 2, "verão.json"), "{found:?}");
         assert!(!named(&found, 2, "a.json") && !named(&found, 1, "verão.json"), "{found:?}");
         rig.end();
@@ -1362,12 +1492,12 @@ mod tests {
         let (outer, moved) = (rig.folder("outer"), rig.root.join("moved"));
         let (first, second) = (rig.folder("outer/first"), rig.folder("second"));
         let poll = Poll::new().unwrap();
-        let mut folders = Folders::new(Arc::new(Waker::new(poll.registry(), Token(0)).unwrap()));
+        let mut folders = Folders::new(Arc::new(Waker::new(poll.registry(), Token(0)).unwrap())).waiting_up_to(LONG);
         folders.hold(&first);
         // The thread is left to reach its wait.
         std::thread::sleep(Duration::from_millis(100));
         folders.watcher.as_mut().unwrap().break_port();
-        let end = Instant::now() + Duration::from_secs(5);
+        let end = Instant::now() + LONG;
         while !folders.watcher.as_ref().unwrap().is_gone() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1392,7 +1522,7 @@ mod tests {
         folders.release(&first);
         folders.release(&second);
         // A folder that holds an open handle cannot be renamed.
-        let end = Instant::now() + Duration::from_secs(5);
+        let end = Instant::now() + LONG;
         while fs::rename(&outer, &moved).is_err() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1406,13 +1536,13 @@ mod tests {
         let rig = Rig::new("notify-dies");
         let (first, second, third) = (rig.folder("first"), rig.folder("second"), rig.folder("third"));
         let poll = Poll::new().unwrap();
-        let mut folders = Folders::new(Arc::new(Waker::new(poll.registry(), Token(0)).unwrap()));
+        let mut folders = Folders::new(Arc::new(Waker::new(poll.registry(), Token(0)).unwrap())).waiting_up_to(LONG);
         for folder in [&first, &second, &third] {
             folders.hold(folder);
         }
         // What `folders` tells, taken until `wanted` is among it `count` times.
         let wait = |folders: &mut Folders, wanted: Told, count: usize| {
-            let end = Instant::now() + Duration::from_secs(5);
+            let end = Instant::now() + LONG;
             let mut told = 0;
             while told < count && Instant::now() < end {
                 std::thread::sleep(Duration::from_millis(10));
@@ -1421,7 +1551,7 @@ mod tests {
             told
         };
         write(&first, portable::DEADLY);
-        let end = Instant::now() + Duration::from_secs(5);
+        let end = Instant::now() + LONG;
         while portable::DIED_ON.lock().unwrap().is_none() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1444,7 +1574,7 @@ mod tests {
         let rig = Rig::new("missing");
         let poll = Poll::new().unwrap();
         let waker = Arc::new(Waker::new(poll.registry(), Token(0)).unwrap());
-        let mut folders = Folders::new(waker).waiting_up_to(Duration::from_secs(5));
+        let mut folders = Folders::new(waker).waiting_up_to(LONG);
         folders.hold(&rig.root.join("not-there"));
         let mut at = Instant::now();
         for _ in 0..20 {
@@ -1465,7 +1595,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         watcher.break_port();
         let mut events = Events::with_capacity(1);
-        poll.poll(&mut events, Some(Duration::from_secs(5))).unwrap();
+        poll.poll(&mut events, Some(LONG)).unwrap();
         assert!(!events.is_empty(), "the loop is not woken");
         assert!(watcher.is_gone(), "a woken loop takes the ended watcher for a live one");
     }
@@ -1476,7 +1606,7 @@ mod tests {
         let folder = rig.folder("late");
         // No time to wait for the watch.
         rig.watcher.add_by(1, &folder, Instant::now()).unwrap();
-        let found = rig.collect(SHORT);
+        let found = rig.collect(&[(1, Some(""))]);
         assert!(named(&found, 1, ""), "{found:?}");
         rig.end();
     }
@@ -1491,7 +1621,7 @@ mod tests {
         }
         // Each thread that asks a folder holds a share of the list.
         assert_eq!(Arc::strong_count(&rig.watcher.asking.0), 2, "more than one thread for the folder");
-        rig.watcher.add_by(100, &held, Instant::now() + Duration::from_secs(5)).unwrap();
+        rig.watcher.add_by(100, &held, Instant::now() + LONG).unwrap();
         let waiting: Vec<usize> = lock(&rig.watcher.asking.0).values().map(Vec::len).collect();
         assert_eq!(waiting, [1], "the watches that were removed are kept");
         rig.end();
@@ -1503,11 +1633,11 @@ mod tests {
         let (dead, held) = (|n: usize| rig.root.join(format!("{UNANSWERING}-{n}")), rig.folder("held"));
         let dead: Vec<PathBuf> = (0..FOLDERS_ASKED).map(dead).collect();
         let soon = || Instant::now() + Duration::from_millis(20);
-        let later = || Instant::now() + Duration::from_secs(5);
+        let later = || Instant::now() + LONG;
         rig.watcher.add_by(0, &dead[0], soon()).unwrap();
         rig.watcher.add_by(100, &held, later()).unwrap();
         write(&held, "after.json");
-        let found = rig.collect(SHORT);
+        let found = rig.collect(&[(100, Some("after.json"))]);
         assert!(named(&found, 100, "after.json"), "the folder that answers is not watched: {found:?}");
         for (index, folder) in dead.iter().enumerate().skip(1) {
             rig.watcher.add_by(index, folder, soon()).unwrap();
@@ -1524,11 +1654,16 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn given_up_and_watched_again(poll: &mut Poll, folders: &mut Folders, stuck: &Path, other: &Path) {
         let mut events = Events::with_capacity(8);
-        poll.poll(&mut events, Some(Duration::from_secs(5))).unwrap();
-        assert!(!events.is_empty(), "the call that hangs does not wake the loop");
-        assert!(folders.next_retry().is_some(), "the loop does not look again while the call hangs");
+        // News of a folder wakes the loop, and so does the look at the folder that follows it.
+        loop {
+            poll.poll(&mut events, Some(LONG)).unwrap();
+            assert!(!events.is_empty(), "no wake after which the loop knows when to look again");
+            if folders.next_retry().is_some() {
+                break;
+            }
+        }
         let mut told = Vec::new();
-        let end = Instant::now() + Duration::from_secs(15);
+        let end = Instant::now() + LONG;
         for wanted in [Told::Lost, Told::Watched] {
             while !told.contains(&wanted) && Instant::now() < end {
                 std::thread::sleep(Duration::from_millis(50));
@@ -1556,7 +1691,7 @@ mod tests {
         let rig = Rig::new("stuck-removal");
         let (stuck, other) = (rig.folder(portable::NEVER_UNWATCHED), rig.folder("other"));
         let mut poll = Poll::new().unwrap();
-        let mut folders = Folders::new(Arc::new(Waker::new(poll.registry(), Token(0)).unwrap()));
+        let mut folders = Folders::new(Arc::new(Waker::new(poll.registry(), Token(0)).unwrap())).waiting_up_to(LONG);
         folders.hold(&stuck);
         folders.hold(&other);
         poll.poll(&mut Events::with_capacity(8), Some(Duration::ZERO)).unwrap();
@@ -1571,10 +1706,45 @@ mod tests {
         let rig = Rig::new("stuck-watch");
         let (stuck, other) = (rig.folder(portable::NEVER_WATCHED), rig.folder("other"));
         let mut poll = Poll::new().unwrap();
-        let mut folders = Folders::new(Arc::new(Waker::new(poll.registry(), Token(0)).unwrap()));
+        let mut folders = Folders::new(Arc::new(Waker::new(poll.registry(), Token(0)).unwrap())).waiting_up_to(LONG);
         folders.hold(&other);
         poll.poll(&mut Events::with_capacity(8), Some(Duration::ZERO)).unwrap();
+        // The loop's own wait, as this watch is never in place.
+        let mut folders = folders.waiting_up_to(ADD_WAIT);
         folders.hold(&stuck);
+        given_up_and_watched_again(&mut poll, &mut folders, &stuck, &other);
+        rig.end();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_whose_look_does_not_return_holds_up_no_news_of_another() {
+        let mut rig = Rig::new("look");
+        let (dead, other) = (rig.folder(portable::UNLOOKABLE), rig.folder("other"));
+        rig.add(1, &dead).unwrap();
+        rig.add(2, &other).unwrap();
+        // A change of the folder itself, which is looked at.
+        fs::set_permissions(&dead, fs::metadata(&dead).unwrap().permissions()).unwrap();
+        write(&dead, "held.json");
+        write(&other, "after.json");
+        let found = rig.collect(&[(2, Some("after.json"))]);
+        assert!(named(&found, 2, "after.json"), "the other folder's change does not come through: {found:?}");
+        assert!(found.iter().all(|(index, _)| *index != 1), "news of a folder passes its look: {found:?}");
+        assert!(rig.watcher.gives_up_at().is_some(), "the look that hangs is not timed");
+        rig.end();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_look_that_does_not_return_gives_the_watcher_up_and_the_other_folders_are_watched_again() {
+        let rig = Rig::new("stuck-look");
+        let (stuck, other) = (rig.folder(portable::UNLOOKABLE), rig.folder("other"));
+        let mut poll = Poll::new().unwrap();
+        let mut folders = Folders::new(Arc::new(Waker::new(poll.registry(), Token(0)).unwrap())).waiting_up_to(LONG);
+        folders.hold(&stuck);
+        folders.hold(&other);
+        poll.poll(&mut Events::with_capacity(8), Some(Duration::ZERO)).unwrap();
+        fs::set_permissions(&stuck, fs::metadata(&stuck).unwrap().permissions()).unwrap();
         given_up_and_watched_again(&mut poll, &mut folders, &stuck, &other);
         rig.end();
     }
@@ -1583,9 +1753,9 @@ mod tests {
     fn a_removed_folder_is_reported_lost_once() {
         let mut rig = Rig::new("lost");
         let folder = rig.folder("goes");
-        rig.watcher.add(3, &folder).unwrap();
+        rig.add(3, &folder).unwrap();
         fs::remove_dir(&folder).unwrap();
-        let found = rig.collect(Duration::from_secs(2));
+        let found = rig.collect(&[(3, None)]);
         assert_eq!(found.iter().filter(|(index, change)| *index == 3 && change.is_none()).count(), 1, "{found:?}");
         rig.end();
     }
@@ -1594,12 +1764,12 @@ mod tests {
     fn a_removed_watch_reports_nothing_and_its_index_can_be_watched_again() {
         let mut rig = Rig::new("again");
         let (old, new) = (rig.folder("old"), rig.folder("new"));
-        rig.watcher.add(4, &old).unwrap();
+        rig.add(4, &old).unwrap();
         rig.watcher.remove(4);
-        rig.watcher.add(4, &new).unwrap();
+        rig.add(4, &new).unwrap();
         write(&old, "stale.json");
         write(&new, "fresh.json");
-        let found = rig.collect(SHORT);
+        let found = rig.collect(&[(4, Some("fresh.json"))]);
         assert!(named(&found, 4, "fresh.json"), "{found:?}");
         assert!(!named(&found, 4, "stale.json"), "{found:?}");
         assert!(found.iter().all(|(_, change)| change.is_some()), "{found:?}");

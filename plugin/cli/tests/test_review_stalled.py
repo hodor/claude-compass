@@ -44,8 +44,15 @@ WORDS = "The planting plan comes as its own review. This record is written again
 HOUR = 3600
 
 
+# Windows gives the id of an ended process to a new one once no handle to it is open.
+_ENDED = []
+
+
 def dead_pid():
+    """The id of a process that has ended, which no other process is given while
+    the tests run on Windows."""
     process = subprocess.Popen([sys.executable, "-c", "pass"])
+    _ENDED.append(process)
     process.wait()
     return process.pid
 

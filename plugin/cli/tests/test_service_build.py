@@ -13,6 +13,7 @@ stopped through its own process handle.
 """
 
 import ctypes
+import functools
 import hashlib
 import json
 import os
@@ -37,7 +38,7 @@ HEAD_LIMIT = 16 * 1024
 IDLE_SECONDS = 30
 IDLE_CPU_SECONDS = 0.01
 IDLE_PRIVATE_BYTES = 5 * MB
-BINARY_BYTES = int(1.2 * MB)
+BINARY_BYTES = int(1.6 * MB)
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 TARGETS = ("x86_64-pc-windows-msvc", "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl",
            "x86_64-apple-darwin", "aarch64-apple-darwin")
@@ -431,6 +432,27 @@ class _MemoryCounters(ctypes.Structure):
             "peak_pagefile", "private")]
 
 
+@functools.cache
+def measure_cycle_rate():
+    """The cycles one busy thread runs in a second, measured once for the run, so
+    that two readings of one process differ by its own cycles alone. The highest
+    of the samples is the one in which the thread was interrupted least."""
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.GetCurrentThread.restype = wintypes.HANDLE
+    kernel.QueryThreadCycleTime.argtypes = [wintypes.HANDLE, ctypes.POINTER(ctypes.c_uint64)]
+    thread, rates = kernel.GetCurrentThread(), []
+    before, after = ctypes.c_uint64(), ctypes.c_uint64()
+    for _ in range(20):
+        start = time.perf_counter()
+        kernel.QueryThreadCycleTime(thread, ctypes.byref(before))
+        while time.perf_counter() - start < 0.02:
+            pass
+        kernel.QueryThreadCycleTime(thread, ctypes.byref(after))
+        rates.append((after.value - before.value) / (time.perf_counter() - start))
+    return max(rates)
+
+
 def read_windows_counters(pid):
     """`(private bytes, processor seconds)`: the seconds are the process's
     cycles over the cycles one busy thread runs in a second."""
@@ -439,18 +461,9 @@ def read_windows_counters(pid):
     kernel.OpenProcess.restype = wintypes.HANDLE
     kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel.GetCurrentThread.restype = wintypes.HANDLE
     kernel.QueryProcessCycleTime.argtypes = [wintypes.HANDLE, ctypes.POINTER(ctypes.c_uint64)]
-    kernel.QueryThreadCycleTime.argtypes = [wintypes.HANDLE, ctypes.POINTER(ctypes.c_uint64)]
     kernel.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD]
-    before, after = ctypes.c_uint64(), ctypes.c_uint64()
-    thread = kernel.GetCurrentThread()
-    kernel.QueryThreadCycleTime(thread, ctypes.byref(before))
-    end = time.perf_counter() + 0.2
-    while time.perf_counter() < end:
-        pass
-    kernel.QueryThreadCycleTime(thread, ctypes.byref(after))
-    rate = (after.value - before.value) / 0.2
+    rate = measure_cycle_rate()
     handle = kernel.OpenProcess(0x1000, False, pid)
     assert handle, ctypes.get_last_error()
     try:

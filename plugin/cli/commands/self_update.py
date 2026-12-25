@@ -35,8 +35,9 @@ only listed files it no longer ships, and every other file there, such as a
 project's own tools under `.claude/cli/`, is left in place.
 `--install-tree <src> <dest>` runs that copy for the setup and update skills.
 
-The review service installs as `service/bin/manifest.json` and the binary of
-this system, out of the builds the plugin carries.
+The review service installs as `service/bin/manifest.json`, the binary of this
+system, out of the builds the plugin carries, and `service/assets/`, the
+scripts, styles and words it shows.
 `--install-service <plugin root> <dest>` runs that copy for the setup and
 update skills.
 
@@ -262,8 +263,10 @@ def install_tree(args):
 
 
 def _install_service(plugin, dest):
-    """Copy `service/bin/manifest.json` and this system's binary from the
-    plugin at `plugin` into `dest`; every other file there stays. Returns why
+    """Copy `service/bin/manifest.json`, this system's binary and the folder
+    `service/assets/` from the plugin at `plugin` into `dest`; every file there
+    that is none of an earlier install stays. An asset whose write is refused is
+    left as it was, and a client places no folder that is not whole. Returns why
     no binary is shipped for this system, or None when one was copied. A plugin
     with no manifest, or with no build for the binary `dest` holds, leaves
     `dest` as it is. When a write or rename is refused, OSError is raised and
@@ -284,6 +287,8 @@ def _install_service(plugin, dest):
                 return reason
             binary = None
     _replace_pair(src, Path(dest), binary, manifest)
+    if (src / "assets").is_dir():
+        _copy_tree_best_effort(src / "assets", Path(dest) / "assets")
     return reason
 
 

@@ -16,12 +16,13 @@ use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{TryRecvError, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use mio::{Events, Poll, Token, Waker};
 
+use crate::fault;
+use crate::queue::{Nothing, channel};
 use crate::watch::{Folders, Told};
 
 /// The longest a hold waits for its watch to be in place.
@@ -80,16 +81,20 @@ pub fn follow(folders: &[OsString]) -> io::Result<()> {
     }
     let (queue, lines) = channel();
     let waker = Arc::clone(&watching.waker);
-    thread::Builder::new().name("stdin".into()).spawn(move || {
-        for line in io::stdin().lock().lines().map_while(Result::ok) {
-            if queue.send(line).is_err() || waker.wake().is_err() {
-                return;
+    fault::spawn(
+        "stdin",
+        fault::WIDE_STACK,
+        Box::new(move || {
+            for line in io::stdin().lock().lines().map_while(Result::ok) {
+                if queue.send(line).is_err() || waker.wake().is_err() {
+                    return;
+                }
             }
-        }
-        // The loop wakes to find the queue closed.
-        drop(queue);
-        let _ = waker.wake();
-    })?;
+            // The loop wakes to find the queue closed.
+            drop(queue);
+            let _ = waker.wake();
+        }),
+    )?;
     say("ready")?;
     loop {
         let mut news = Vec::new();
@@ -107,8 +112,8 @@ pub fn follow(folders: &[OsString]) -> io::Result<()> {
         loop {
             let line = match lines.try_recv() {
                 Ok(line) => line,
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => return Ok(()),
+                Err(Nothing::Yet) => break,
+                Err(Nothing::More) => return Ok(()),
             };
             let number: Option<usize> = line.strip_prefix("release ").and_then(|number| number.parse().ok());
             let folder = number.and_then(|number| held.get_mut(number)).and_then(Option::take);

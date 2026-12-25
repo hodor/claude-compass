@@ -13,7 +13,10 @@ Each binary's whole path is printed with its size and SHA-256, and the target
 triple is a folder of that path. `--tests linux` prints the whole path of the
 test binary alone; the service binary it drives is in the folder above its own.
 The commit and commit time of this checkout, and for uncommitted sources the
-time of their newest edit, are compiled in.
+time of their newest edit, are compiled in. `--stamp COMMIT:TIME[:EDITED]`
+compiles in that code stamp instead, for a test of what tells two copies apart:
+COMMIT is 40 hex digits, TIME and EDITED are seconds since the epoch. `bin/`
+takes no such build.
 
 `bin/` holds the builds the plugin carries: `<target>/<binary>` for each system
 and `manifest.json`, which gives each target's file, size, SHA-256, protocol
@@ -42,6 +45,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -120,12 +124,23 @@ def read_code_stamp():
     return {"COMPASS_STAMP_COMMIT": commit, "COMPASS_STAMP_TIME": time, "COMPASS_STAMP_EDITED": edited}
 
 
-def make_env(home):
+def parse_stamp(text):
+    """The environment values of the `--stamp` value `text`."""
+    found = re.fullmatch(r"([0-9a-f]{40}):([0-9]+)(?::([0-9]+))?", text)
+    if not found:
+        raise argparse.ArgumentTypeError("a stamp is COMMIT:TIME[:EDITED], COMMIT in 40 hex digits")
+    commit, time, edited = found.groups()
+    return {"COMPASS_STAMP_COMMIT": commit, "COMPASS_STAMP_TIME": time, "COMPASS_STAMP_EDITED": edited or ""}
+
+
+def make_env(home, stamp=None):
+    """The environment of a build stamped with `stamp`, the values of the
+    checkout's code stamp when None."""
     env = dict(os.environ)
     # Either variable would replace the flags of `.cargo/config.toml`.
     env.pop("RUSTFLAGS", None)
     env.pop("CARGO_ENCODED_RUSTFLAGS", None)
-    env.update(read_code_stamp())
+    env.update(stamp or read_code_stamp())
     # The linker reads it for the macOS targets alone.
     env["MACOSX_DEPLOYMENT_TARGET"] = MACOS_MINIMUM
     if home is not None:
@@ -286,7 +301,11 @@ def main():
     which.add_argument("--all", action="store_true", help="the binaries for the five systems")
     which.add_argument("--tests", choices=["linux"], help="the test binary of the folder watch for Linux x64")
     parser.add_argument("--ship", action="store_true", help="with --all, write the binaries the plugin carries")
+    parser.add_argument("--stamp", type=parse_stamp, metavar="COMMIT:TIME[:EDITED]",
+                        help="compile in this code stamp in place of the checkout's")
     args = parser.parse_args()
+    if args.stamp and args.ship:
+        parser.error("--stamp does not work with --ship: the plugin carries builds stamped by their sources")
     if args.ship and not args.all:
         parser.error("--ship works only with --all: the plugin carries one build of the same sources per system")
     if args.all and sys.platform != "win32":
@@ -297,7 +316,7 @@ def main():
 
     home = find_build_home()
     target_dir = find_target_dir(home)
-    env = make_env(home)
+    env = make_env(home, args.stamp)
     host = find_host_target()
     cargo_home = Path(env.get("CARGO_HOME") or Path.home() / ".cargo")
     rustup_home = Path(env.get("RUSTUP_HOME") or Path.home() / ".rustup")

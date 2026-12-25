@@ -1,6 +1,7 @@
 """`compass review <file>... [--why <path>=<line>]... [--title T] [--timeout S]
 [--no-wait]`, `compass review <file>... [--why <path>=<line>]... [--title T]
---read-only` and `compass review --status [<id> [--json]]`, `compass review --wait <id>`,
+--read-only` and `compass review --status [<id> [--json]]`,
+`compass review --status --all [--json]`, `compass review --wait <id>`,
 `compass review --cancel <id>`, `compass review --close <id>`,
 `compass review --reply <id> <note> <text>`,
 `compass review --progress <id> working|done <text> [--step K --of M]`,
@@ -229,6 +230,18 @@ running, the service says what it holds (`connection`, `tab` and a count of
 open pages) and the rest reads `unknown` with the reason. `--json` prints the
 state as one JSON object, its live parts and a `service` object beside them. An
 id that names no review prints a message on stderr and exits 1.
+`--status --all` prints the reviews of every project on this machine, from any
+folder: for each project a line with its name, its folder and, when the folder is
+not there or does not answer, that state, one
+`waiting <id> <question> (<age>)` line per review that waits on the human, one
+`ended <id> <question> (<age>)` line per review that is over and was answered in
+the last 4 weeks, at most 10, one `done <date> <text>` line per task finished in
+them, at most 10, and the count, when there are any, of the answered reviews that
+are not over.
+`--json` prints the list as the machine's review service gives it (the shape is
+in `reviewmachine.read_home_list`). The service is started when none runs; when
+none starts, one line on stderr says why and the exit is 1. `--all` goes with no
+review id.
 `--cancel <id>` withdraws that pending request (removes its request file),
 which ends its waiter with `withdrawn <id>` and clears the review in the
 surface; an id that is not pending prints a message on stderr.
@@ -259,7 +272,12 @@ With `COMPASS_REVIEW_SERVICE=rust` set, `--serve`, `--editor web` and a send use
 the machine's one service (`reviewmachine.start`): `--serve` attaches this
 project to it, starting it when none answers, prints the same lines and returns,
 whatever `--port` and `--detach` say, and `--stop` releases this project alone.
-Without that value, each project has its own Python service.
+A send or `--serve` from a later copy of Compass replaces the service, which
+serves each project again on its port; `--serve --restart` replaces it with the
+caller's copy at once, whichever is later, or starts one. `--serve --stop --all`
+stops the whole service, and the next start serves its projects again.
+Without that value, each project has its own Python service, and `--restart`
+exits 1.
 
 `--editor <name>` makes `<name>` (`web`, `obsidian`, `vscode`, `cursor`) the
 editor the project's reviews open in: it writes or replaces the top-level
@@ -292,6 +310,7 @@ that is not revisable prints its answer again.
 import contextlib
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -308,11 +327,18 @@ AGE_MARGIN_SECONDS = 0.2
 # its owner's turns and files still being written.
 QUIET_SUFFIXES = (".lock", ".tmp", ".owner", ".turn", ".woke", ".settled")
 ACK_SECONDS = 60
+# What a terminal takes as a command: ESC [ ... letter, ESC ] ... BEL or ESC \,
+# and ESC with one letter. One letter from \x90 to \x9f stands for ESC and the next.
+ESCAPE_SEQUENCES = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
+                              r"|(?:\x1b[]PX^_]|[\x90\x98\x9d-\x9f])[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)"
+                              r"|\x1b[ -/]*[0-~]")
+CONTROL_LETTERS = re.compile("[\x00-\x1f\x7f-\x9f]")
 NOT_SHOWN = "a page to read opens in the browser (compass review --editor web)"
 
 USAGE = ("usage: compass review <file>... [--why <path>=<line>]... [--title T] [--timeout S] [--no-wait]\n"
          "       compass review <file>... [--why <path>=<line>]... [--title T] --read-only\n"
          "       compass review --status [<id> [--json]]\n"
+         "       compass review --status --all [--json]\n"
          "       compass review --wait <id> [--timeout S]\n"
          "       compass review --cancel <id>\n"
          "       compass review --close <id>\n"
@@ -324,7 +350,8 @@ USAGE = ("usage: compass review <file>... [--why <path>=<line>]... [--title T] [
          "       compass review --editor <web|obsidian|vscode|cursor>\n"
          "       compass review --serve [--port N]\n"
          "       compass review --serve --detach [--port N]\n"
-         "       compass review --serve --stop\n")
+         "       compass review --serve --restart\n"
+         "       compass review --serve --stop [--all]\n")
 
 
 def _parse(args):
@@ -332,7 +359,7 @@ def _parse(args):
             "status": False, "status_id": None, "json": False, "install": False, "cancel": None, "rewait": None, "close": None,
             "editor": None, "selected": False, "reply": None, "progress": None,
             "tour": None, "propose": None, "step": None, "of": None,
-            "serve": False, "detach": False, "stop": False, "port": None, "read_only": False}
+            "serve": False, "detach": False, "stop": False, "restart": False, "all": False, "port": None, "read_only": False}
     i = 0
     while i < len(args):
         arg = args[i]
@@ -378,7 +405,7 @@ def _parse(args):
                 opts[arg[2:]] = int(args[i])
             except ValueError:
                 raise ValueError(f"{arg} needs a whole number, got {args[i]!r}")
-        elif arg in ("--serve", "--detach", "--stop"):
+        elif arg in ("--serve", "--detach", "--stop", "--restart", "--all"):
             opts[arg[2:]] = True
         elif arg == "--read-only":
             opts["read_only"] = True
@@ -428,15 +455,19 @@ def _parse(args):
                          "--tour, --propose-move and --serve are separate runs")
     if opts["status"] and opts["files"]:
         raise ValueError("--status takes one review id")
-    if opts["json"] and not (opts["status"] and opts["status_id"] is not None):
-        raise ValueError("--json goes with --status <id>")
-    if (opts["detach"] or opts["stop"] or opts["port"] is not None) and not opts["serve"]:
-        raise ValueError("--detach, --stop and --port go with --serve")
+    if opts["status_id"] is not None and opts["all"]:
+        raise ValueError("--status takes one review id or --all")
+    if opts["json"] and not (opts["status"] and (opts["status_id"] is not None or opts["all"])):
+        raise ValueError("--json goes with --status <id> or --status --all")
+    if (opts["detach"] or opts["stop"] or opts["restart"] or opts["port"] is not None) and not opts["serve"]:
+        raise ValueError("--detach, --stop, --restart and --port go with --serve")
+    if opts["all"] and not (opts["stop"] or opts["status"]):
+        raise ValueError("--all goes with --stop or --status")
     if opts["serve"] and (opts["files"] or opts["whys"] or opts["title"] is not None or opts["timeout"] is not None
                           or not opts["wait"] or opts["selected"] or opts["step"] is not None
                           or opts["of"] is not None):
-        raise ValueError("--serve takes --port, --detach and --stop only")
-    if opts["stop"] and (opts["detach"] or opts["port"] is not None):
+        raise ValueError("--serve takes --port, --detach, --restart and --stop only")
+    if opts["stop"] and (opts["detach"] or opts["restart"] or opts["port"] is not None):
         raise ValueError("--stop takes no other option")
     if (opts["step"] is not None or opts["of"] is not None) and opts["progress"] is None:
         raise ValueError("--step and --of go with --progress")
@@ -484,7 +515,7 @@ def get_address(vault, review_id):
     when no review service of `vault` answers."""
     import reviewserve
 
-    info = reviewserve.find_running(vault)
+    info = reviewserve.find_running(vault, takes_fixed=True)
     return "" if info is None else _format_address(info, review_id)
 
 
@@ -502,7 +533,7 @@ def _list_reviews(vault):
 
     rows = [("pending", request) for request in reviewlib.pending(vault)]
     rows += [("reading", request) for request in reviewlib.list_pages_to_read(vault)]
-    info = reviewserve.find_running(vault) if rows else None
+    info = reviewserve.find_running(vault, takes_fixed=True) if rows else None
     for word, request in rows:
         extra = len(reviewlib.request_files(request)) - 1
         more = f" (+{extra} more)" if extra > 0 else ""
@@ -521,7 +552,7 @@ def _live_parts(state, vault, review_id):
     import reviewserve
 
     live, why = dict(state["live"]), {}
-    info = reviewserve.find_running(vault)
+    info = reviewserve.find_running(vault, takes_fixed=True)
     if info is None:
         return live, {part: "no service" for part in live}, {"running": False}
     held = reviewserve.request_state(info, review_id)
@@ -584,6 +615,54 @@ def _status(review_id=None, as_json=False):
     else:
         print("\n".join(_state_lines(state, live, why, service, labels)))
     return 0
+
+
+def _status_all(as_json):
+    """`--status --all`: print the reviews of every project."""
+    import reviewmachine
+    import reviewprojects
+
+    # Adds the projects that `projects.json` lacks; the service reads only that file.
+    try:
+        reviewprojects.read()
+    except (OSError, ValueError, RuntimeError) as error:
+        reviewmachine.log(f"the project list is not brought up to date: {error}")
+    listed, why = reviewmachine.read_home_list()
+    if listed is None:
+        sys.stderr.write(f"compass review: no list of every project: {_one_line(why)}\n")
+        return 1
+    print(json.dumps(listed) if as_json else "\n".join(_list_lines(listed, time.time())))
+    return 0
+
+
+def _list_lines(listed, now):
+    """The text of `--status --all`, without the control letters of a name, a
+    title or a task."""
+    lines = []
+    for project in listed["projects"]:
+        state = "" if project["state"] == "present" else f" ({project['state']})"
+        lines.append(f"{project['name']} {project['path']}{state}")
+        lines += [f"  waiting {row['id']} {row['question']} ({_age(now - row['sent'])})" for row in project["waiting"]]
+        lines += [f"  ended {row['id']} {row['question']} ({_age(now - row['answered_at'])})"
+                  for row in project["ended"]]
+        lines += [f"  done {row['date']} {row['text']}" for row in project["tasks"]]
+        if project["answered"]:
+            lines.append(f"  answered and not over: {project['answered']}")
+    return [_strip_controls(line) for line in lines] or ["no project is listed"]
+
+
+def _strip_controls(text):
+    """`text` on one line, without its escape sequences and control letters."""
+    return CONTROL_LETTERS.sub(" ", ESCAPE_SEQUENCES.sub("", text))
+
+
+def _age(seconds):
+    """How long ago, in the largest whole unit."""
+    for unit, length in (("day", 86400), ("hour", 3600), ("minute", 60)):
+        count = int(seconds // length)
+        if count >= 1:
+            return f"{count} {unit}{'s' if count > 1 else ''} ago"
+    return "now"
 
 
 def _cancel(request_id):
@@ -1075,17 +1154,33 @@ def _is_last_open_row(compass_vault, request):
 
 
 def _serve(opts):
-    """`--serve`: run, start in the background, or stop the note service of the
-    project."""
+    """`--serve`: run, start in the background, restart or stop the note service
+    of the project."""
     try:
         vault = vaultlib.find_vault_root()
     except FileNotFoundError:
         sys.stderr.write("compass review: no .compass vault found\n")
         return 1
     import reviewserve
-    if opts["stop"]:
-        return reviewserve.stop_running(vault)
     import reviewmachine
+    if opts["stop"]:
+        if not opts["all"]:
+            return reviewserve.stop_running(vault)
+        running, why = reviewmachine.stop_all()
+        if why:
+            sys.stderr.write(f"compass review: {why}\n")
+            return 1
+        print("the review service stopped" if running else "no review service is running")
+        return 0
+    if opts["restart"]:
+        if not reviewmachine.is_selected():
+            sys.stderr.write(f"compass review: --restart replaces the machine's one service, which "
+                             f"{reviewmachine.SWITCH}=rust selects\n")
+            return 1
+        why = reviewmachine.restart()
+        if why:
+            sys.stderr.write(f"compass review: the service did not restart: {why}\n")
+            return 1
     if reviewmachine.is_selected():
         info = reviewmachine.start(vault)
         if info is None:
@@ -1220,6 +1315,8 @@ def run(args):
         return 1
     if opts["serve"]:
         return _serve(opts)
+    if opts["status"] and opts["all"]:
+        return _status_all(opts["json"])
     if opts["status"]:
         return _status(opts["status_id"], opts["json"])
     if opts["cancel"] is not None:

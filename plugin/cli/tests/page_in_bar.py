@@ -61,7 +61,7 @@ function pageInBar(options) {
     window: held.barWindow,
     document: { addEventListener(t, f) { held.barListeners[t] = f; }, createElement: () => held.makeLine(),
       body: { appendChild(line) { held.line = line; } }, querySelectorAll: (s) => (s === ".stage iframe" ? [frame] : []) },
-    EventSource: options.EventSource || EventSource, fetch: options.fetch, ...barClock,
+    ...barClock, EventSource: options.EventSource || EventSource, fetch: options.fetch,
   });
   if (!options.barLate) held.startBar();
   const CompassNotes = { boot(host) { held.layer = host; host.listen((m) => held.delivered.push(m)); } };
