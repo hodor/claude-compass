@@ -942,42 +942,7 @@ impl Project {
             at: held.sent as f64 / 1e9,
         };
         rows.waiting = waiting.into_iter().map(row).collect();
-        order::sort_by(&mut over, |a, b| b.0.total_cmp(&a.0));
-        let mut ended: Vec<(Row, Files)> = Vec::new();
-        for (written, name) in over {
-            if ended.len() >= most && ended.last().is_some_and(|(last, _)| last.at > written + CLOCK_SLACK) {
-                break;
-            }
-            let request = reader.request(name).filter(|request| !request.read_only);
-            let stem = stem_of(name);
-            reader.note_unknown(stem, &mut rows);
-            let Some(request) = request else {
-                continue;
-            };
-            let Some(id) = request.id.as_ref().and_then(Value::as_str) else {
-                continue;
-            };
-            let answers = reader.read_answers(name, &request);
-            let at = reader.find_last_written(&answers.files);
-            let opened = reader.take_opened();
-            reader.note_unknown(stem, &mut rows);
-            if at.is_none() {
-                // An answer that is still being written.
-                rows.files.extend(opened);
-                continue;
-            }
-            if let Some(at) = at.filter(|at| now - at <= window) {
-                let row = Row { stem: stem.to_string(), id: id.to_string(), title: read_title(&request, id), at };
-                let place = ended.partition_point(|(held, _)| newest_first(held, &row).is_lt());
-                ended.insert(place, (row, opened));
-                ended.truncate(most);
-            }
-        }
-        for (row, opened) in ended {
-            rows.until = rows.until.min(row.at + window);
-            rows.files.extend(opened);
-            rows.ended.push(row);
-        }
+        reader.add_ended(&mut rows, over, window, most);
         rows.is_whole = reader.is_whole;
         reader.forget_removed();
         Ok(rows)
@@ -1254,6 +1219,49 @@ impl<'a> Reader<'a> {
         self.is_deciding = is_deciding;
         if !self.is_whole {
             self.later = None;
+        }
+    }
+
+    /// Adds the newest `most` of the reviews `over` to `rows`, those answered in
+    /// the last `window` seconds. Each is given with the time of its last answer
+    /// file and the name of its request file.
+    #[inline(never)]
+    fn add_ended(&mut self, rows: &mut Rows, mut over: Vec<(f64, &str)>, window: f64, most: usize) {
+        order::sort_by(&mut over, |a, b| b.0.total_cmp(&a.0));
+        let mut ended: Vec<(Row, Files)> = Vec::new();
+        for (written, name) in over {
+            if ended.len() >= most && ended.last().is_some_and(|(last, _)| last.at > written + CLOCK_SLACK) {
+                break;
+            }
+            let request = self.request(name).filter(|request| !request.read_only);
+            let stem = stem_of(name);
+            self.note_unknown(stem, rows);
+            let Some(request) = request else {
+                continue;
+            };
+            let Some(id) = request.id.as_ref().and_then(Value::as_str) else {
+                continue;
+            };
+            let answers = self.read_answers(name, &request);
+            let at = self.find_last_written(&answers.files);
+            let opened = self.take_opened();
+            self.note_unknown(stem, rows);
+            if at.is_none() {
+                // An answer that is still being written.
+                rows.files.extend(opened);
+                continue;
+            }
+            if let Some(at) = at.filter(|at| self.now - at <= window) {
+                let row = Row { stem: stem.to_string(), id: id.to_string(), title: read_title(&request, id), at };
+                let place = ended.partition_point(|(held, _)| newest_first(held, &row).is_lt());
+                ended.insert(place, (row, opened));
+                ended.truncate(most);
+            }
+        }
+        for (row, opened) in ended {
+            rows.until = rows.until.min(row.at + window);
+            rows.files.extend(opened);
+            rows.ended.push(row);
         }
     }
 

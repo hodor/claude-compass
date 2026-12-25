@@ -253,6 +253,7 @@ impl Vault {
             && self.answers.iter().all(|answer| !places && is_old(answer) || answer.is_same())
     }
 
+    #[inline(never)]
     fn read(&mut self) {
         let Ok(place) = find_place(&self.folder) else {
             self.seen.clear();
